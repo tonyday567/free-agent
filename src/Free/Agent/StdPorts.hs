@@ -4,7 +4,7 @@
 -- | Process ports: stdin / stdout / stderr as free dual poles.
 --
 -- A 'StdPorts' handle is a persistent child process viewed through three
--- independent 'Circuit.Machine' seats plus a close action.  Pipes all the way
+-- independent 'Circuit.Channel' seats plus a close action.  Pipes all the way
 -- down: no FIFO, no log files, no byte-offset polling.
 --
 -- Internal I/O is 'ByteString'.  Constructors take encode/decode adapters:
@@ -62,8 +62,7 @@ module Free.Agent.StdPorts
 where
 
 import Circuit.Category (K (..))
-import Circuit.Body (Poles (..))
-import Circuit.Machine (Moore (Moore))
+import Circuit.Channel (Channel (Channel), Moore, Poles (..))
 import Circuit.Syntax (Syntax (Lift))
 import Circuit.Trace (FreeTrace)
 import Circuit.Traced (trace)
@@ -92,8 +91,8 @@ import Prelude hiding (read)
 
 -- $setup
 --
--- >>> import Circuit.Machine (MooreT (..), scan)
--- >>> import Circuit.Machine (Poles (..))
+-- >>> import Circuit.Channel (scanM)
+-- >>> import Circuit.Channel (Poles (..))
 -- >>> import Circuit.Category (K (..))
 -- >>> import Data.Text.Encoding (decodeUtf8)
 
@@ -337,10 +336,10 @@ sink q = runK (commit q)
 -- the same stateless grammar.  This is the level-0 mark machine made
 -- literal; 'pumpFrames' is merely its IO interpretation at a 'Handle'.
 --
--- >>> scan (MooreT (frameAgent lineMarks decodeUtf8)) [Just "a\n", Just "b", Nothing]
--- [["a"],[],["b"]]
+-- >>> scanM (BS.empty, []) (frameAgent lineMarks decodeUtf8) [Just "a\n", Just "b", Nothing]
+-- [[],["a"],[],["b"]]
 frameAgent :: ProcMarks -> (BS.ByteString -> a) -> Moore (,) (BS.ByteString, [a]) (->) (Maybe BS.ByteString) [a]
-frameAgent marks decode = Moore (\i -> step ((BS.empty, []), i)) step snd
+frameAgent marks decode = Channel step (\st -> ((), snd st))
   where
     step ((buf, _), i) = case i of
       Just chunk ->
@@ -356,7 +355,7 @@ frameAgent marks decode = Moore (\i -> step ((BS.empty, []), i)) step snd
 
 -- | One body step: the observation of the post-step state, with the state.
 runCell :: Moore (,) s (->) i o -> s -> i -> (o, s)
-runCell (Moore _ k o) s i = let s' = k (s, i) in (o s', s')
+runCell (Channel k o) s i = let s' = k (s, i) in (snd (o s'), s')
 
 -- | The pumper: the IO interpretation of 'frameAgent' at a 'Handle'.
 -- Blocking reads deliver percepts; payloads are sunk into the queue as

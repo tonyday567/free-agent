@@ -24,8 +24,7 @@ module Free.Agent.Agent
 where
 
 import Circuit.Category (K (..))
-import Circuit.Body (Body (Body))
-import Circuit.Machine (Moore (Moore))
+import Circuit.Channel (Body, Channel (Channel), Moore)
 import Circuit.Post
   ( Inbox,
     Log,
@@ -38,7 +37,7 @@ import Circuit.Post
     unconsInbox,
     watch,
   )
-import Circuit.Stream (Cons, Snoc (..), These (..), Uncons (..))
+import Circuit.Channel (Cons, Snoc (..), These (..), Uncons (..))
 import Circuit.Traced (trace)
 import Control.Monad (foldM)
 import Data.Map qualified as Map
@@ -48,7 +47,7 @@ import Data.Text (Text)
 type Name = Text
 
 -- | A batch-committed, independently-emitting agent.
-type Agent s = Body (,) (,) (AgentChannel s) (AgentChannel s) (K IO) (Post Text Text) [Post Text Text]
+type Agent s = (K IO (Post Text Text) (AgentChannel s), Body (,) (,) (AgentChannel s) (AgentChannel s) (K IO) (Post Text Text) [Post Text Text])
 
 -- | Client state and lifecycle in the same value.
 data AgentChannel s = AgentChannel
@@ -66,7 +65,7 @@ data Lifecycle
 -- | Drain ordered emissions through the first 'Done'. The final emission is
 -- always performed, even when the incoming channel already reports 'Done'.
 drainAgent :: Agent s -> AgentChannel s -> IO (AgentChannel s, [Post Text Text])
-drainAgent (Body _ _ emit') = go
+drainAgent (_, Channel _ emit') = go
   where
     go channel = do
       (channel', posts) <- runK emit' channel
@@ -79,7 +78,7 @@ drainAgent (Body _ _ emit') = go
 -- event and therefore no output.
 runAgent :: Agent s -> [Post Text Text] -> IO [Post Text Text]
 runAgent _ [] = pure []
-runAgent agent@(Body birth commit' _) (first : rest) = do
+runAgent agent@(birth, Channel commit' _) (first : rest) = do
   born <- runK birth first
   committed <- foldM (\channel post_ -> runK commit' (channel, post_)) born rest
   snd <$> drainAgent agent committed
@@ -88,24 +87,25 @@ runAgent agent@(Body birth commit' _) (first : rest) = do
 -- the action's posts beside 'Done'.
 ioAgent :: ([Post Text Text] -> IO [Post Text Text]) -> Agent [Post Text Text]
 ioAgent action =
-  Body
-    (K (\post_ -> pure (AgentChannel [post_] Continue)))
-    (K (\(AgentChannel pending _, post_) -> pure (AgentChannel (pending <> [post_]) Continue)))
-    ( K $ \(AgentChannel pending _) -> do
-        posts <- action pending
-        pure (AgentChannel [] Done, posts)
-    )
+  ( K (\post_ -> pure (AgentChannel [post_] Continue)),
+    Channel
+      (K (\(AgentChannel pending _, post_) -> pure (AgentChannel (pending <> [post_]) Continue)))
+      ( K $ \(AgentChannel pending _) -> do
+          posts <- action pending
+          pure (AgentChannel [] Done, posts)
+      )
+  )
 
 -- | A pure monomial agent used by the meeting witness.
 type PureAgent s a b = Body (,) (,) s s (->) a b
 
 -- | A history agent: cons each input and observe a function of the history.
 tape :: ([i] -> o) -> Moore (,) [i] (->) i o
-tape f = Moore (\i -> [i]) (\(hist, i) -> i : hist) f
+tape f = Channel (\(hist, i) -> i : hist) (\hist -> ((), f hist))
 
 -- | Adapt a Moore cell into a pure agent over the same state.
 cellToAgent :: Moore (,) s (->) a b -> PureAgent s a b
-cellToAgent (Moore j k e) = Body j k (\s -> (s, e s))
+cellToAgent (Channel k e) = Channel k (\s -> (s, snd (e s)))
 
 -- Internal pure-meeting state. Only 'loop' exposes the scheduler; its result
 -- is pattern-matched opaquely by the Q7 witness.
@@ -261,6 +261,6 @@ meetingPass roster (states, lg, derivs) = foldl' meetingStep (states, lg, derivs
         states'
 
 run1 :: PureAgent s i o -> s -> i -> (o, s)
-run1 (Body _ k e) s i =
+run1 (Channel k e) s i =
   let (s', o) = e (k (s, i))
    in (o, s')

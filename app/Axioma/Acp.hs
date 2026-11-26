@@ -8,7 +8,7 @@ where
 
 import Axioma.Common (assert, mkPost, tempRoot)
 import Circuit.Category (K (..))
-import Circuit.Body (Body (Body))
+import Circuit.Channel (Channel (..))
 import Circuit.Parser.Framing (decodeRow)
 import Circuit.Parser.Json (Json (..), decodeJson)
 import Circuit.Post (Post (..))
@@ -174,7 +174,7 @@ acpBodyWitness = do
   assert "quiet construction retains SessionId without sending a prompt" $
     dshSession constructed == "body-session"
       && not ("session/prompt" `T.isInfixOf` quietTranscript)
-  let Body initialise commitBody emitBody = dshBody (pure constructed) 2_000_000 (pure ())
+  let (initialise, Channel commitBody emitBody) = dshBody (pure constructed) 2_000_000 (pure ())
       step observer channel = do
         (next, emission) <- runK emitBody channel
         _ <- observeAcpEmission observer emission

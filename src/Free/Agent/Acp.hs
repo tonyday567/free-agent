@@ -72,7 +72,7 @@ module Free.Agent.Acp
 where
 
 import Circuit.Category (K (..))
-import Circuit.Body (Body (Body), Poles (..))
+import Circuit.Channel (Body, Channel (Channel), Poles (..))
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Circuit.Syntax (eval)
 import Control.Exception (SomeException, try)
@@ -577,17 +577,15 @@ data AcpEmission
   deriving (Show)
 
 -- | The decomposed dsh ACP machine. Its acquisition action constructs a live
--- client and session quietly. 'init' seeds that channel with its first
--- 'DshAct' through the same commit function as every later act. The supplied
--- post-prompt action is runner-local and is neither act nor channel state.
-type DshBody = Body (,) (,) DshChannel DshChannel (K IO) DshAct AcpEmission
+-- client and session quietly. The first 'DshAct' and every later act use the
+-- same commit function. The supplied post-prompt action is runner-local.
+type DshBody = (K IO DshAct DshChannel, Body (,) (,) DshChannel DshChannel (K IO) DshAct AcpEmission)
 
 dshBody :: IO DshChannel -> Int -> IO () -> DshBody
 dshBody acquire micros afterPrompt =
-  Body
-    (K $ \act -> acquire >>= (`commitAct` act))
-    (K (uncurry commitAct))
-    (K emitPrompt)
+  ( K $ \act -> acquire >>= (`commitAct` act),
+    Channel (K (uncurry commitAct)) (K emitPrompt)
+  )
   where
     commitAct channel act = case act of
       Cancel ->
@@ -682,7 +680,7 @@ acpPromptWithResponse = acpPromptWithResponseOnSend (pure ())
 -- cancellation installation ordered after prompt submission.
 acpPromptWithResponseOnSend :: IO () -> AcpClient -> Int -> SessionId -> Text -> IO (Maybe Json, PromptResult)
 acpPromptWithResponseOnSend onSend client micros sid promptText = do
-  let Body initialise _ emitBody = dshBody (pure (DshChannel client sid AcpDone [])) micros onSend
+  let (initialise, Channel _ emitBody) = dshBody (pure (DshChannel client sid AcpDone [])) micros onSend
   channel <- runK initialise (Prompt promptText)
   collect emitBody channel
   where

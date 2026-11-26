@@ -36,7 +36,7 @@ module Free.Agent.Gateway
 where
 
 import Free.Agent.StdPorts (frameAgent, sseMarks)
-import Circuit.Machine (Moore (Moore))
+import Circuit.Channel (Channel (..), Moore)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Exception (throwIO)
 import Data.ByteString qualified as BS
@@ -55,7 +55,7 @@ import Prelude
 -- | Run one tick of a body: step the state, read the output at the new
 -- state (post-step convention, matching 'scan').
 runCell :: Moore (,) s (->) a b -> s -> a -> (b, s)
-runCell (Moore _ k o) s i = let s' = k (s, i) in (o s', s')
+runCell (Channel k o) s i = let s' = k (s, i) in (snd (o s'), s')
 
 -- ---------------------------------------------------------------------------
 -- Configuration

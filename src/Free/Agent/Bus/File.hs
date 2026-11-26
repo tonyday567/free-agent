@@ -37,7 +37,7 @@ module Free.Agent.Bus.File
   )
 where
 
-import Circuit.Machine (Moore (Moore))
+import Circuit.Channel (Channel (..), Moore)
 import Circuit.Parser.Framing (Stored)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Circuit.Post (PostId)
@@ -121,7 +121,7 @@ newtype Decision = Decision {decisionBody :: Text}
 -- is inert. Time is a percept: the pump feeds ticks, no wall clock
 -- lives here.
 quiesceAgent :: Int -> Moore (,) Int (->) QEvent (Maybe Decision)
-quiesceAgent n = Moore (\i -> step (0, i)) step decide
+quiesceAgent n = Channel step (\count -> ((), decide count))
   where
     step (count, i) = case i of
       Tick -> min n (count + 1)
@@ -135,11 +135,11 @@ quiesceAgent n = Moore (\i -> step (0, i)) step decide
 
 -- | One machine tick: the next state.
 stepQ :: Moore (,) Int (->) QEvent (Maybe Decision) -> Int -> QEvent -> Int
-stepQ (Moore _ k _) s i = k (s, i)
+stepQ (Channel k _) s i = k (s, i)
 
 -- | The observation at a state.
 observeQ :: Moore (,) Int (->) QEvent (Maybe Decision) -> Int -> Maybe Decision
-observeQ (Moore _ _ o) s = o s
+observeQ (Channel _ o) s = snd (o s)
 
 -- | Path to the cursor file for an agent.
 --

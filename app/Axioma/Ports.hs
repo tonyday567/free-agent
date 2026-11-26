@@ -9,9 +9,9 @@ module Axioma.Ports
 where
 
 import Axioma.Common (assert)
-import Circuit.Body (Poles (commit, emit))
+import Circuit.Channel (Poles (commit, emit))
 import Circuit.Category (K (..))
-import Circuit.Machine (Moore (Moore))
+import Circuit.Channel (Channel (Channel), Moore)
 import Circuit.Syntax (eval)
 import Control.Monad (void)
 import Data.ByteString qualified as BS
@@ -153,6 +153,6 @@ shellConfig script =
     }
 
 runCell :: Moore (,) s (->) a b -> s -> a -> (b, s)
-runCell (Moore _ step output) state input =
+runCell (Channel step output) state input =
   let next = step (state, input)
-   in (output next, next)
+   in (snd (output next), next)

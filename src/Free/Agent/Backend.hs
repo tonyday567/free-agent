@@ -45,9 +45,8 @@ module Free.Agent.Backend
   )
 where
 
-import Circuit.Body (Body (Body))
 import Circuit.Category (K (..))
-import Circuit.Machine (Moore (Moore))
+import Circuit.Channel (Channel (..), Moore)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Applicative ((<|>))
 import Control.Concurrent (Chan, MVar, forkIO, modifyMVar, newChan, newEmptyMVar, newMVar, putMVar, readChan, readMVar, writeChan)
@@ -678,8 +677,8 @@ jsonField _ _ = Nothing
 -- Gateway SSE ---------------------------------------------------------------
 
 runCell :: Moore (,) s (->) a b -> s -> a -> (b, s)
-runCell (Moore _ step output) state input =
-  let next = step (state, input) in (output next, next)
+runCell (Channel step output) state input =
+  let next = step (state, input) in (snd (output next), next)
 
 runGateway :: Text -> GatewayClient -> SessionState -> Active -> BackendRequest -> IO BackendOutcome
 runGateway systemPrompt client state _ request = do
@@ -826,7 +825,7 @@ runAcp micros systemPrompt client sid cancellable cardState state turn request =
               writeIORef (activeCancel turn) cancelPrompt
               cancelledNow <- readIORef (activeCancelled turn)
               when cancelledNow cancelPrompt
-          Body initialise _ emitFrame = dshBody (pure (DshChannel client sid AcpDone [])) micros installCancel
+          (initialise, Channel _ emitFrame) = dshBody (pure (DshChannel client sid AcpDone [])) micros installCancel
           drive channel = do
             (next, emission) <- runK emitFrame channel
             case emission of

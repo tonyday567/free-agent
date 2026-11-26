@@ -37,7 +37,7 @@ where
 import Free.Agent.Agent (Name)
 import Circuit.Post (Post (..), PostId, coneByIndex, deliversTo, mkPost, sortNub)
 import Free.Agent.Cli (synthesisPosts)
-import Circuit.Machine (Moore (Moore))
+import Circuit.Channel (Channel (..), Moore)
 import Data.List (inits, intersect)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -58,15 +58,15 @@ data AgentBox where
 -- | One batch step: commit the input and its ids, emit the answer
 -- (post-input timing — output is read from the state after consuming the input).
 runAgentBox :: AgentBox -> [Post Text Text] -> [PostId] -> ([Post Text Text], AgentBox)
-runAgentBox (AgentBox s (Moore j k o)) ins ids =
+runAgentBox (AgentBox s (Channel k o)) ins ids =
   let s' = k (s, (ins, ids))
-   in (o s', AgentBox s' (Moore j k o))
+   in (snd (o s'), AgentBox s' (Channel k o))
 
 -- | Lift an agent that ignores ids into one that accepts the boxed
 -- @(posts, ids)@ input.  This is the minimal adapter for existing agents
 -- that do not need provenance.
 withIds :: Moore (,) s (->) [Post Text Text] [Post Text Text] -> Moore (,) s (->) ([Post Text Text], [PostId]) [Post Text Text]
-withIds (Moore j k o) = Moore (\(ins, _ids) -> j ins) (\(s, (ins, _ids)) -> k (s, ins)) o
+withIds (Channel k o) = Channel (\(s, (ins, _ids)) -> k (s, ins)) o
 
 -- | The quoter's output at a state: one honest synthesis post per non-empty
 -- batch, quoting what it saw.
@@ -84,12 +84,11 @@ quoterOut who tag batch batchIds = case batch of
 -- emit answers it.
 quoter :: Name -> Text -> Moore (,) ([Post Text Text], [PostId], [Post Text Text], [PostId]) (->) ([Post Text Text], [PostId]) [Post Text Text]
 quoter who tag =
-  Moore
-    (\(ins, insIds) -> (reverse ins, reverse insIds, ins, insIds))
+  Channel
     ( \((hist, histIds, _batch, _batchIds), (ins, insIds)) ->
         (reverse ins ++ hist, reverse insIds ++ histIds, ins, insIds)
     )
-    (\(_, _, batch, batchIds) -> quoterOut who tag batch batchIds)
+    (\(_, _, batch, batchIds) -> ((), quoterOut who tag batch batchIds))
 
 -- | Run @n@ rounds over a roster.  Every box sees the previous round's
 -- concatenated outputs (round 1 sees the seed).  Returns the rounds.

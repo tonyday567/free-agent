@@ -13,7 +13,7 @@ module Axioma.Common
 where
 
 import Circuit.Diagram (SDiagram (..))
-import Circuit.Machine (Moore (Moore), MooreT (..), scan)
+import Circuit.Channel (Channel (..), Moore, scanM)
 import Circuit.Post (Post (..))
 import Control.Monad (unless)
 import Data.Text (Text)
@@ -29,15 +29,15 @@ assert msg ok = do
   putStrLn ("  " <> T.unpack (resultWord defaultProtocol (if ok then Pass else Fail)) <> " " <> msg)
   unless ok exitFailure
 
--- | The list runner: 'scan' over a seeded 'MooreT' (post-step
--- convention — output read from the state after each input).
+-- | The list runner: post-commit observations only, dropping the canonical
+-- initial observation.
 iterateAgent :: Moore (,) s (->) i o -> s -> [i] -> [o]
-iterateAgent (Moore _ k o) s0 = scan (MooreT (Moore (\i -> k (s0, i)) k o))
+iterateAgent machine s0 = drop 1 . scanM s0 machine
 
 -- | The Eval-shaped reading of a body state: emit, and the step
 -- function as an input-indexed state update.
 runMono :: Moore (,) s (->) i o -> s -> (o, i -> s)
-runMono (Moore _ k o) s = (o s, \i -> k (s, i))
+runMono (Channel k o) s = (snd (o s), \i -> k (s, i))
 
 mkPost :: Text -> [Text] -> Text -> Post Text Text
 mkPost f t b = Post f Nothing t [] b
