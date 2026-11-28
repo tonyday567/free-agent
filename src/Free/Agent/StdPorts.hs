@@ -64,7 +64,7 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel), Moore, Poles, commit, emit)
 import Circuit.Syntax (Syntax (Lift))
-import Circuit.Tensor (Const (..), unConst)
+import Circuit.Tensor (Const (..))
 import Circuit.Trace (FreeTrace)
 import Circuit.Traced (trace)
 import Control.Applicative ((<|>))
@@ -95,7 +95,7 @@ import Prelude hiding (read)
 -- >>> import Circuit.Channel (scanM)
 -- >>> :set -XOverloadedStrings
 -- >>> import Circuit.Channel (commit, emit)
--- >>> import Circuit.Tensor (Const (..), unConst)
+-- >>> import Circuit.Tensor (Const (..))
 -- >>> import Data.ByteString qualified as BS
 -- >>> import Circuit.Category (K (..))
 -- >>> import Data.Text.Encoding (decodeUtf8)
@@ -401,7 +401,7 @@ pumpFrames marks decode h ph snk = go (BS.empty, [])
 --
 -- >>> pp <- echo pure :: IO (StdPorts String String ())
 -- >>> runK (commit (stdIn pp)) (Const "hi")
--- >>> unConst <$> runK (emit (stdOut pp)) ()
+-- >>> payload <$> runK (emit (stdOut pp)) ()
 -- Payload "hi"
 echo :: (a -> IO a) -> IO (StdPorts a a ())
 echo f = do

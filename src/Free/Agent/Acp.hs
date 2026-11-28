@@ -75,7 +75,7 @@ import Circuit.Category (K (..))
 import Circuit.Channel (Body, Channel (Channel), commit, emit)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Circuit.Syntax (eval)
-import Circuit.Tensor (Const (..), unConst)
+import Circuit.Tensor (Const (..))
 import Control.Exception (SomeException, try)
 import Control.Monad (forM_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
@@ -297,7 +297,7 @@ acpSendValue c v = do
 -- the stream ended before the next payload.
 acpReadLine :: AcpClient -> IO Text
 acpReadLine c = do
-  f <- unConst <$> runK (emit (stdOut (acpPorts c))) ()
+  f <- payload <$> runK (emit (stdOut (acpPorts c))) ()
   case f of
     Ports.Payload t -> do
       logFrame c "recv" t
