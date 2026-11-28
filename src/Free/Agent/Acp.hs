@@ -72,9 +72,10 @@ module Free.Agent.Acp
 where
 
 import Circuit.Category (K (..))
-import Circuit.Channel (Body, Channel (Channel), Poles (..))
+import Circuit.Channel (Body, Channel (Channel), commit, emit)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Circuit.Syntax (eval)
+import Circuit.Tensor (Const (..), unConst)
 import Control.Exception (SomeException, try)
 import Control.Monad (forM_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
@@ -289,14 +290,14 @@ acpSendValue :: AcpClient -> Json -> IO ()
 acpSendValue c v = do
   let line = decodeUtf8 (encodeJson v)
   logFrame c "send" line
-  runK (commit (stdIn (acpPorts c))) line
+  runK (commit (stdIn (acpPorts c))) (Const line)
 
 -- | Read the next stdout line, blocking until a complete line frame
 -- arrives, logging raw frames.  The child's death is an 'IOException' —
 -- the stream ended before the next payload.
 acpReadLine :: AcpClient -> IO Text
 acpReadLine c = do
-  f <- runK (emit (stdOut (acpPorts c))) ()
+  f <- unConst <$> runK (emit (stdOut (acpPorts c))) ()
   case f of
     Ports.Payload t -> do
       logFrame c "recv" t

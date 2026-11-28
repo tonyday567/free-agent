@@ -9,10 +9,10 @@ module Axioma.Ports
 where
 
 import Axioma.Common (assert)
-import Circuit.Channel (Poles (commit, emit))
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (Channel), Moore)
+import Circuit.Channel (Channel (Channel), Moore, commit, emit)
 import Circuit.Syntax (eval)
+import Circuit.Tensor (Const (..), unConst)
 import Control.Monad (void)
 import Data.ByteString qualified as BS
 import Data.Maybe (isJust)
@@ -70,7 +70,7 @@ portsTopic = do
   -- S2: death is content — a dead child delivers its exit code.
   do
     pp <- runK (eval (openStdPorts id id (shellConfig "exit 3"))) ()
-    m <- timeout 5_000_000 (runK (emit (stdOut pp)) ())
+    m <- timeout 5_000_000 (unConst <$> runK (emit (stdOut pp)) ())
     assert "S2 a dead child delivers the terminal frame with exit 3" $
       m == Just (Exited (ExitFailure 3))
     stdClose pp
@@ -89,7 +89,7 @@ portsTopic = do
   -- S5: a dribbled frame arrives whole, exactly once.
   do
     pp <- runK (eval (openStdPorts id id (shellConfig "printf 'par'; sleep 0.2; printf 'tial\\n'; exec sleep 5"))) ()
-    f1 <- timeout 5_000_000 (runK (emit (stdOut pp)) ())
+    f1 <- timeout 5_000_000 (unConst <$> runK (emit (stdOut pp)) ())
     assert "S5 a dribbled frame arrives whole, exactly once" $
       f1 == Just (Payload "partial")
     stdClose pp
@@ -97,26 +97,26 @@ portsTopic = do
   -- S6: honest doubles — block, die, zero frames, two frames.
   do
     pp <- Ports.echo pure :: IO (StdPorts String String ())
-    mBlocked <- timeout 200_000 (runK (emit (stdOut pp)) ())
+    mBlocked <- timeout 200_000 (unConst <$> runK (emit (stdOut pp)) ())
     assert "S6 a read before any write blocks" $ mBlocked == Nothing
-    runK (commit (stdIn pp)) "hi"
-    f <- runK (emit (stdOut pp)) ()
+    runK (commit (stdIn pp)) (Const "hi")
+    f <- unConst <$> runK (emit (stdOut pp)) ()
     assert "S6 the echo replies after the write" $ f == Payload "hi"
 
     sp <- scriptedDouble [Quiet, Reply2 (++ "1") (++ "2"), Die (ExitFailure 7)]
-    runK (commit (stdIn sp)) "a"
-    mq <- timeout 200_000 (runK (emit (stdOut sp)) ())
+    runK (commit (stdIn sp)) (Const "a")
+    mq <- timeout 200_000 (unConst <$> runK (emit (stdOut sp)) ())
     assert "S6 Quiet answers nothing (the read blocks)" $ mq == Nothing
-    runK (commit (stdIn sp)) "b"
-    g1 <- runK (emit (stdOut sp)) ()
-    g2 <- runK (emit (stdOut sp)) ()
+    runK (commit (stdIn sp)) (Const "b")
+    g1 <- unConst <$> runK (emit (stdOut sp)) ()
+    g2 <- unConst <$> runK (emit (stdOut sp)) ()
     assert "S6 Reply2 emits two frames for one token" $
       [g1, g2] == [Payload "b1", Payload "b2"]
-    runK (commit (stdIn sp)) "c"
-    g3 <- runK (emit (stdOut sp)) ()
+    runK (commit (stdIn sp)) (Const "c")
+    g3 <- unConst <$> runK (emit (stdOut sp)) ()
     assert "S6 Die delivers the terminal frame once" $ g3 == Exited (ExitFailure 7)
-    runK (commit (stdIn sp)) "d"
-    mAfter <- timeout 200_000 (runK (emit (stdOut sp)) ())
+    runK (commit (stdIn sp)) (Const "d")
+    mAfter <- timeout 200_000 (unConst <$> runK (emit (stdOut sp)) ())
     assert "S6 reads block after death" $ mAfter == Nothing
 
   putStrLn "merged stdio (S4)"
@@ -131,13 +131,13 @@ portsTopic = do
             )
         )
         ()
-    f1 <- timeout 5_000_000 (runK (emit (stdOut pp)) ())
+    f1 <- timeout 5_000_000 (unConst <$> runK (emit (stdOut pp)) ())
     assert "S4 merged: stderr rides the same pipe, ordered before stdout" $
       f1 == Just (Payload "b")
-    f2 <- timeout 5_000_000 (runK (emit (stdOut pp)) ())
+    f2 <- timeout 5_000_000 (unConst <$> runK (emit (stdOut pp)) ())
     assert "S4 merged: the stdout follow-up arrives second" $
       f2 == Just (Payload "a")
-    mErr <- timeout 200_000 (runK (emit (stdErr pp)) ())
+    mErr <- timeout 200_000 (unConst <$> runK (emit (stdErr pp)) ())
     assert "S4 merged: the stderr pole has nothing of its own" $ mErr == Nothing
     stdClose pp
 

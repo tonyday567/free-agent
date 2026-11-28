@@ -37,8 +37,8 @@ import Circuit.Post
     unconsInbox,
     watch,
   )
-import Circuit.Channel (Cons, Snoc (..), These (..), Uncons (..))
 import Circuit.Traced (trace)
+import Circuit.Uncons (Cons, Snoc (..), These (..), Uncons (..))
 import Control.Monad (foldM)
 import Data.Map qualified as Map
 import Data.Text (Text)
@@ -141,7 +141,7 @@ seedInbox subs lg = foldl' (flip appendInbox) (emptyInbox @Name @a @f subs) (wat
 
 turnAs ::
   forall a s f.
-  (Cons f (Post Name a), Uncons f (Post Name a)) =>
+  (Snoc f (Post Name a), Cons f (Post Name a), Uncons f (Post Name a)) =>
   Name ->
   PureAgent s (Post Name a) [Post Name a] ->
   AgentState s f ->
@@ -158,7 +158,7 @@ turnAs who sys st log0 =
           let (os, seen') = run1 sys (asCarrier st) p
            in (AgentState seen' rest, foldl' (flip post) log0 os, Just (Derivation who p os []))
 
-hasPending :: forall a s f. (Uncons f (Post Name a)) => AgentState s f -> Bool
+hasPending :: forall a s f. (Snoc f (Post Name a), Uncons f (Post Name a)) => AgentState s f -> Bool
 hasPending st = case unconsInbox @Name @a (asInbox st) of That _ -> False; _ -> True
 
 streamLength :: forall f a. (Uncons f a) => f -> Int

@@ -62,8 +62,9 @@ module Free.Agent.StdPorts
 where
 
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (Channel), Moore, Poles (..))
+import Circuit.Channel (Channel (Channel), Moore, Poles, commit, emit)
 import Circuit.Syntax (Syntax (Lift))
+import Circuit.Tensor (Const (..), unConst)
 import Circuit.Trace (FreeTrace)
 import Circuit.Traced (trace)
 import Control.Applicative ((<|>))
@@ -92,7 +93,10 @@ import Prelude hiding (read)
 -- $setup
 --
 -- >>> import Circuit.Channel (scanM)
--- >>> import Circuit.Channel (Poles (..))
+-- >>> :set -XOverloadedStrings
+-- >>> import Circuit.Channel (commit, emit)
+-- >>> import Circuit.Tensor (Const (..), unConst)
+-- >>> import Data.ByteString qualified as BS
 -- >>> import Circuit.Category (K (..))
 -- >>> import Data.Text.Encoding (decodeUtf8)
 
@@ -245,16 +249,17 @@ openStdPorts encode decode cfg = trace (Lift (K step))
             qOut <- openFIFO :: IO (Poles () (K IO) (Frame a) (Frame a))
             outTid <- forkIO (pumpFrames (procMarks cfg) decode readEnd ph (sink qOut))
             let writeIn =
-                  K $ \a -> do
+                  K $ \(Const a) -> do
                     BS.hPutStr stdinH (encode a <> "\n")
                     hFlush stdinH
-                noWrite = K $ \_ -> pure ()
-                blockForever = K $ \_ -> forever (threadDelay maxBound)
+                noWrite = K $ \(Const _) -> pure ()
+                noRead = K $ \() -> pure (Const ())
+                blockForever = K $ \() -> Const <$> forever (threadDelay maxBound)
                 ports =
                   StdPorts
-                    { stdIn = Poles writeIn writeIn noWrite,
-                      stdOut = Poles noWrite noWrite (emit qOut),
-                      stdErr = Poles noWrite noWrite blockForever,
+                    { stdIn = Channel writeIn noRead,
+                      stdOut = Channel noWrite (emit qOut),
+                      stdErr = Channel noWrite blockForever,
                       stdClose = do
                         void $ try @IOException (hClose stdinH)
                         terminateProcess ph
@@ -287,15 +292,16 @@ openStdPorts encode decode cfg = trace (Lift (K step))
             errTid <- forkIO (pumpFrames lineMarks decode stderrH ph (sink qErr))
 
             let writeIn =
-                  K $ \a -> do
+                  K $ \(Const a) -> do
                     BS.hPutStr stdinH (encode a <> "\n")
                     hFlush stdinH
-                noWrite = K $ \_ -> pure ()
+                noWrite = K $ \(Const _) -> pure ()
+                noRead = K $ \() -> pure (Const ())
                 ports =
                   StdPorts
-                    { stdIn = Poles writeIn writeIn noWrite,
-                      stdOut = Poles noWrite noWrite (emit qOut),
-                      stdErr = Poles noWrite noWrite (emit qErr),
+                    { stdIn = Channel writeIn noRead,
+                      stdOut = Channel noWrite (emit qOut),
+                      stdErr = Channel noWrite (emit qErr),
                       stdClose = do
                         void $ try @IOException (hClose stdinH)
                         terminateProcess ph
@@ -312,22 +318,22 @@ openStdPorts encode decode cfg = trace (Lift (K step))
 openFIFO :: IO (Poles () (K IO) a a)
 openFIFO = do
   q <- newTQueueIO
-  let write = K (atomically . writeTQueue q)
-      read' = K (const (atomically (readTQueue q)))
-  pure (Poles write write read')
+  let write = K $ \(Const a) -> atomically (writeTQueue q a)
+      read' = K $ \() -> Const <$> atomically (readTQueue q)
+  pure (Channel write read')
 
 -- | A bounded diagnostic queue which drops the oldest value when full.
 openNewest :: Int -> IO (Poles () (K IO) a a)
 openNewest n = do
   q <- newTBQueueIO (fromIntegral n)
   let writeOne x = writeTBQueue q x <|> (tryReadTBQueue q *> writeTBQueue q x)
-      write = K (atomically . writeOne)
-      read' = K (const (atomically (readTBQueue q)))
-  pure (Poles write write read')
+      write = K $ \(Const a) -> atomically (writeOne a)
+      read' = K $ \() -> Const <$> atomically (readTBQueue q)
+  pure (Channel write read')
 
 -- | Commit one token to a queue end.
 sink :: Poles () (K IO) a a -> a -> IO ()
-sink q = runK (commit q)
+sink q = runK (commit q) . Const
 
 -- | The pumper as an agent: a Moore machine from maybe-chunks to frame
 -- lists.  The carrier is @(buffer, pending)@ — the unexplained suffix and
@@ -394,24 +400,25 @@ pumpFrames marks decode h ph snk = go (BS.empty, [])
 -- process to reap.  See 'scriptedDouble' for death, silence, and bursts.
 --
 -- >>> pp <- echo pure :: IO (StdPorts String String ())
--- >>> runK (commit (stdIn pp)) "hi"
--- >>> runK (emit (stdOut pp)) ()
+-- >>> runK (commit (stdIn pp)) (Const "hi")
+-- >>> unConst <$> runK (emit (stdOut pp)) ()
 -- Payload "hi"
 echo :: (a -> IO a) -> IO (StdPorts a a ())
 echo f = do
   q <- newTQueueIO
   let writeIn =
-        K $ \a -> do
+        K $ \(Const a) -> do
           result <- f a
           atomically (writeTQueue q (Payload result))
-      noWrite = K $ \_ -> pure ()
-      readOut = K $ \_ -> atomically (readTQueue q)
-      readErr = K $ \_ -> forever (threadDelay maxBound)
+      noWrite = K $ \(Const _) -> pure ()
+      noRead = K $ \() -> pure (Const ())
+      readOut = K $ \() -> Const <$> atomically (readTQueue q)
+      readErr = K $ \() -> Const <$> forever (threadDelay maxBound)
       ports =
         StdPorts
-          { stdIn = Poles writeIn writeIn noWrite,
-            stdOut = Poles noWrite noWrite readOut,
-            stdErr = Poles noWrite noWrite readErr,
+          { stdIn = Channel writeIn noRead,
+            stdOut = Channel noWrite readOut,
+            stdErr = Channel noWrite readErr,
             stdClose = pure (),
             stdProcess = Nothing
           }
@@ -462,15 +469,16 @@ scriptedDouble script = do
               (ReplyMany g : _) ->
                 atomically (mapM_ (writeTQueue q . Payload) (g a))
               [] -> pure ()
-      writeIn = K step
-      noWrite = K $ \_ -> pure ()
-      readOut = K $ \_ -> atomically (readTQueue q)
-      readErr = K $ \_ -> forever (threadDelay maxBound)
+      writeIn = K $ \(Const a) -> step a
+      noWrite = K $ \(Const _) -> pure ()
+      noRead = K $ \() -> pure (Const ())
+      readOut = K $ \() -> Const <$> atomically (readTQueue q)
+      readErr = K $ \() -> Const <$> forever (threadDelay maxBound)
       ports =
         StdPorts
-          { stdIn = Poles writeIn writeIn noWrite,
-            stdOut = Poles noWrite noWrite readOut,
-            stdErr = Poles noWrite noWrite readErr,
+          { stdIn = Channel writeIn noRead,
+            stdOut = Channel noWrite readOut,
+            stdErr = Channel noWrite readErr,
             stdClose = pure (),
             stdProcess = Nothing
           }
