@@ -11,6 +11,7 @@ import Axioma.Backend (backendTopic)
 import Axioma.Bus (busTopic)
 import Axioma.Delivery (deliveryTopic)
 import Axioma.DshAcp (dshAcpTopic)
+import Axioma.Flow (flowTopic)
 import Axioma.Halt (haltTopic)
 import Axioma.Interrupt (interruptTopic)
 import Axioma.Lifecycle (lifecycleTopic)
@@ -40,6 +41,7 @@ data Topic
   | Meeting
   | Ports
   | Bus
+  | Flow
   | Halt
   | Interrupt
   | Quiesce
@@ -62,6 +64,7 @@ topicName DshAcp = "dsh-acp"
 topicName Meeting = "meeting"
 topicName Ports = "ports"
 topicName Bus = "bus"
+topicName Flow = "flow"
 topicName Halt = "halt"
 topicName Interrupt = "interrupt"
 topicName Quiesce = "quiesce"
@@ -83,6 +86,7 @@ topicDesc DshAcp = "persistent dsh ACP configuration, resume, cancellation, term
 topicDesc Meeting = "meeting skeletons, panel meeting, replay, derivations as 2-cells"
 topicDesc Ports = "process framing, death-as-content, merged stdio, and honest doubles (S1-S6)"
 topicDesc Bus = "file-log kernel, CLI projections, and runtime witnesses"
+topicDesc Flow = "pure post-log classification, ancestry, slicing, statistics, and rendering"
 topicDesc Halt = "the halt form (Y1): a status label is content, a bare first line is control"
 topicDesc Interrupt = "the interrupted handler (Z1): an interrupted turn is not retried"
 topicDesc Quiesce = "tailLog draining + the quiescence Moore (Q1-Q5)"
@@ -139,6 +143,7 @@ runTopic DshAcp = dshAcpTopic
 runTopic Meeting = meetingTopic
 runTopic Ports = portsTopic
 runTopic Bus = busTopic
+runTopic Flow = flowTopic
 runTopic Halt = haltTopic
 runTopic Interrupt = interruptTopic
 runTopic Quiesce = quiesceTopic

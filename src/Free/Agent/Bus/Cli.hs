@@ -60,7 +60,6 @@ module Free.Agent.Bus.Cli
   )
 where
 
-import Bus.Flow (SliceMode (..), slicePosts)
 import Circuit.Parser.Framing (Stored, encodeRow)
 import Circuit.Parser.Json (Json (..), decodeJson)
 import Circuit.Post (Post (..), PostId, deliversTo, mkPost, sortNub)
@@ -87,6 +86,7 @@ import Free.Agent.Bus (postLocal, readLogStrict, readSince)
 import Free.Agent.Bus.File (Flow (Continue), Human (..), attachHuman, humanNames, readCursor, readCursorAll, readHuman, removeHuman, tailLog, writeCursor)
 import Free.Agent.Bus.Heartbeat (HbState (..), Heartbeat, hbPath, hbText, readHeartbeat)
 import Free.Agent.Cli.Config (rootOpt)
+import Free.Agent.Flow (SliceMode (..), slicePosts)
 import Free.Agent.Protocol (BlockLink (..), PostKind (..), Protocol, hasPostKind, kindWord, parseBlockLink, parsePostKind)
 import Free.Agent.Wake (admitPosts, quarantinedPosts)
 import Options.Applicative
@@ -826,7 +826,7 @@ isRootTask protocol stored = null (thread (stamped stored)) && hasPostKind proto
 -- | The thread view: the connected component of the given id under the
 -- schema's @thread@ field. Roots carry @thread = []@, replies cite their
 -- ancestors, so the root of a post is the least ancestor present in the
--- log — the same walk Bus.Flow uses to slice by thread.
+-- log — the same walk Free.Agent.Flow uses to slice by thread.
 runThreadView :: [Stored] -> PostId -> Depth -> IO ()
 runThreadView posts tid depth =
   case [vs | (_, vs) <- slicePosts ByThread posts, any ((== tid) . snd . stamp) vs] of
