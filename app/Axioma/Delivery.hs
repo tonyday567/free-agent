@@ -285,7 +285,7 @@ deliveryTopic = do
   -------------------------------------------------------------------------
   -- Intentional publication: only an explicit address publishes. Plain prose,
   -- LOCAL, public-looking text, and self commentary all stay local. Addressed
-  -- publication carries no inferred channel or ancestry.
+  -- publication carries no inferred extra audience or ancestry.
   -------------------------------------------------------------------------
   putStrLn "intentional reply-act publication"
   assert "unaddressed direct prose stays local" $
@@ -303,7 +303,6 @@ deliveryTopic = do
       [r] ->
         body r == "DONE\nsecond line"
           && to r == ["yang"]
-          && channel r == Nothing
           && thread r == []
           && replyWarning defaultProtocol "kimi1" "progress\n@yang: DONE\nsecond line"
             == Just "🟡 kimi1: @yang: begins at character offset 9, not 0; publishing addressed suffix"
@@ -332,12 +331,11 @@ deliveryTopic = do
         to r == ["bob"]
           && body r == "reply\n```text\n@carol: quoted\n```"
       _ -> False
-  assert "replyAct leaves channel and ancestry to deliberate citation" $
+  assert "replyAct leaves extra audience and ancestry to deliberate citation" $
     case replyAct defaultProtocol "kimi1" "@yang: explicit report" of
       [r] ->
         body r == "explicit report"
           && to r == ["yang"]
-          && channel r == Nothing
           && thread r == []
       _ -> False
   assert "an inline address does not manufacture a recipient" $
@@ -435,13 +433,12 @@ deliveryTopic = do
 
   -------------------------------------------------------------------------
   -- Wired Kimi batch delivery: three posts cause one Backend invocation.
-  -- Raw reply output is transcript evidence, never a manufactured bus post.
+  -- Reply output enters the log without an audience or ancestry.
   -------------------------------------------------------------------------
   putStrLn "wired Kimi batch locality"
   kimiRoot <- tempRoot "free-agent-kimi-batch"
   let fakeBin = kimiRoot </> "bin"
       fakeKimi = fakeBin </> "kimi"
-      promptFile = kimiRoot </> "prompt.md"
       kimiSessionFile = kimiRoot </> "session"
       kimiTranscriptLog = kimiRoot </> ".transcripts" </> "kimi1.jsonl"
       kimiDossier = kimiRoot </> "dossier"
@@ -452,12 +449,9 @@ deliveryTopic = do
           "kimi1",
           "--backend",
           "kimi",
-          "--prompt",
-          promptFile,
           "--session",
           kimiSessionFile
         ]
-  TIO.writeFile promptFile "You are a test seat."
   createDirectoryIfMissing True fakeBin
   TIO.writeFile fakeKimi $
     T.pack $
@@ -487,8 +481,11 @@ deliveryTopic = do
   content <- TIO.readFile (kimiRoot </> "log.jsonl")
   let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
       replies = [stamped s | s <- parsed, from (stamped s) == "kimi1"]
-  assert "raw Kimi reply output stays local without inferred audience or ancestry" $
-    null replies && length parsed == 4
+  assert "raw Kimi reply output is logged without inferred audience or ancestry" $
+    length replies == 1
+      && length parsed == 5
+      && all (\p -> null (to p) && null (thread p)) replies
+      && any (\p -> "@yang: kimi batch report" `T.isInfixOf` body p) replies
   firstCursor <- readCursor kimiRoot "kimi1"
   firstTransaction <- readTransaction kimiRoot "kimi1"
   assert "the wired quiet-capable batch commits before its halt" $
@@ -525,33 +522,33 @@ deliveryTopic = do
     length callsAfter == 2
       && case callsAfter of
         [_, checkCall] ->
-          "[post 4] yang: CHECK-CASE" `T.isInfixOf` checkCall
+          "[post 5] yang: CHECK-CASE" `T.isInfixOf` checkCall
             && not ("Harness notes:" `T.isInfixOf` checkCall)
         _ -> False
   checkContent <- TIO.readFile (kimiRoot </> "log.jsonl")
   let checkParsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines checkContent)
       checkReplies = [stamped s | s <- checkParsed, from (stamped s) == "kimi1"]
-  assert "plain singleton output also remains local" $
-    null checkReplies && length checkParsed == 6
+  assert "plain singleton output is also unaddressed and unthreaded" $
+    length checkReplies == 2
+      && length checkParsed == 8
+      && all (\p -> null (to p) && null (thread p)) checkReplies
   kimiStrandGone <- doesFileExist (strandNotePath kimiRoot "kimi1")
   assert "another Backend turn leaves no stranded note" $ not kimiStrandGone
   removePathForcibly kimiRoot
 
   -------------------------------------------------------------------------
   -- Wired Hermes batch capture: the Backend receives the whole mail batch
-  -- once. Raw reply text and usage remain transcript and file evidence; no
-  -- audience or ancestry is inferred from the committed input.
+  -- once. Raw reply text enters the log without an audience or ancestry; usage
+  -- remains transcript and file evidence.
   -------------------------------------------------------------------------
   putStrLn "wired Hermes batch capture"
   hermesRoot <- tempRoot "free-agent-hermes-batch"
   let hermesBin = hermesRoot </> "bin"
       fakeHermes = hermesBin </> "hermes"
-      hermesPromptFile = hermesRoot </> "prompt.md"
       hermesSessionFile = hermesRoot </> ".sessions" </> "hermes1.sid"
       hermesTranscriptLog = hermesRoot </> ".transcripts" </> "hermes1.jsonl"
       hermesDossier = hermesRoot </> "dossier"
       hermesNotes = hermesRoot </> "notes.md"
-  TIO.writeFile hermesPromptFile "You are a test seat."
   createDirectoryIfMissing True hermesBin
   TIO.writeFile fakeHermes $
     T.pack $
@@ -588,8 +585,6 @@ deliveryTopic = do
         "hermes1",
         "--backend",
         "hermes",
-        "--prompt",
-        hermesPromptFile,
         "--session",
         hermesSessionFile
       ]
@@ -600,8 +595,11 @@ deliveryTopic = do
   hermesContent <- TIO.readFile (hermesRoot </> "log.jsonl")
   let hermesParsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines hermesContent)
       hermesReplies = [stamped s | s <- hermesParsed, from (stamped s) == "hermes1"]
-  assert "raw Hermes reply output stays local without inferred audience or ancestry" $
-    null hermesReplies && length hermesParsed == 4
+  assert "raw Hermes reply output is logged without inferred audience or ancestry" $
+    length hermesReplies == 1
+      && length hermesParsed == 5
+      && all (\p -> null (to p) && null (thread p)) hermesReplies
+      && any (\p -> "@yang: hermes batch report" `T.isInfixOf` body p) hermesReplies
   hermesCursor <- readCursor hermesRoot "hermes1"
   hermesTransaction <- readTransaction hermesRoot "hermes1"
   assert "the wired Hermes batch writes its transaction before the halt" $

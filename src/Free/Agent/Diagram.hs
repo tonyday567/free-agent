@@ -7,8 +7,8 @@ where
 
 import Circuit.Poly.StringDiagram (SDiagram (..))
 import Circuit.Post (Post (..))
-import Data.Text (Text)
 import Data.List (delete, elemIndex, mapAccumL)
+import Data.Text (Text)
 import Data.Text qualified as T
 
 -- | The drawing skeleton of a conversation: each post is a box labelled by

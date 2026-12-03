@@ -33,14 +33,13 @@ seatTopic = do
     let h = mkHost "echo" (pure . map ("echo:" <>))
         sh :: Agent [Post Text Text]
         sh = hostBody h
-        p = (mkPost "human" ["echo"] "hi there") {channel = Just "ops"}
+        p = mkPost "human" ["ops"] "hi there"
     outs <- runAgent sh [p]
-    assert "host replies to sender without re-broadcasting the input channel" $
+    assert "host replies only to the sender" $
       map body outs == ["echo:hi", "echo:there"]
         && all (\x -> to x == ["human"]) outs
         && all (\x -> from x == "echo") outs
         && all (\x -> thread x == []) outs
-        && all (\x -> channel x == Nothing) outs
 
   do
     let h = mkHost "echo" (pure . map ("echo:" <>))

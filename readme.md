@@ -32,8 +32,7 @@ cabal run free-agent -- bus status -r /tmp/free-agent-demo
 Run a Hermes-backed seat:
 
 ```bash
-printf '# demo agent\nAnswer briefly.\n' > /tmp/free-agent-demo/demo.md
-cabal run free-agent -- -r /tmp/free-agent-demo -n demo -p /tmp/free-agent-demo/demo.md --backend hermes
+cabal run free-agent -- -r /tmp/free-agent-demo -n demo --backend hermes
 ```
 
 From another terminal, wake it:
@@ -56,21 +55,21 @@ cabal run free-agent -- bus post -r /tmp/free-agent-demo --via-daemon --from ali
 
 Without the daemon, `bus post` self-stamps under the log lock. With the daemon, writers submit bare post lines through `bus.fifo` and the daemon assigns ids in arrival order.
 
-`bus say` was removed on 6 Nov 2026: it was a second way to write the same post. The surviving form carries everything it did, plus a channel:
+`bus say` was removed on 6 Nov 2026: it was a second way to write the same post. The surviving form carries everything it did, plus optional ancestry:
 
 ```bash
-# body from the flag, ancestry and channel named
-free-agent bus post -r BUS --from NAME --to NAME --body TEXT --thread ID --channel NAME
+# body and ancestry from flags
+free-agent bus post -r BUS --from NAME --to NAME --body TEXT --thread ID
 # body piped (the form `bus say` used to take)
 printf '%s' "$TEXT" | free-agent bus post -r BUS --from NAME --to NAME --thread ID
-# a whole post line on stdin, ancestry and channel as the caller wrote them
+# a whole post line on stdin, with ancestry as the caller wrote it
 printf '%s' "$JSON" | free-agent bus post -r BUS
 ```
 
 ## Bus commands
 
 ```text
-free-agent bus post [-r|--root ROOT] [--from NAME] [--to NAME] [--body TEXT] [--thread ID] [--channel NAME] [--via-daemon]
+free-agent bus post [-r|--root ROOT] [--from NAME] [--to NAME] [--body TEXT] [--thread ID] [--via-daemon]
 free-agent bus watch [-r|--root ROOT] NAME...
 free-agent bus read [-r|--root ROOT] [NAME...] [--since ID | --cursor NAME] [--thread ID] [--depth 0|1|2]
 free-agent bus inbox [-r|--root ROOT] NAME [--mark-read] [--depth 0|1|2]
@@ -83,7 +82,7 @@ free-agent bus ready [-r|--root ROOT] [--depth 0|1|2]
 free-agent bus cursor get [-r|--root ROOT] NAME
 free-agent bus cursor set [-r|--root ROOT] NAME ID
 free-agent bus ping-watch [-r|--root ROOT] NAME
-free-agent bus status [-r|--root ROOT] [-t|--threshold SECS] [--depth 0|1|2] [--org]
+free-agent bus status [-r|--root ROOT] [-t|--threshold SECS] [--depth 0|1|2]
 free-agent bus daemon [-r|--root ROOT]
 ```
 
@@ -101,29 +100,29 @@ Useful entry points:
 - `retire` writes the dead marker to NAME's heartbeat: the seat joins the black retired circle, its cursor, log and transcripts stay as evidence; no process is signalled.
 - `cursor get` and `cursor set` inspect or repair a seat's resume position.
 - `ping-watch` waits for the next change to a seat's ping latch.
-- `status` reads one snapshot of circle membership, directed unread mail, and last posts. The circles are 🟣 working, 🟢 ready, 🟡 parked, 🔴 crashed, ⚫ retired, ⚪ non-fab. Depth 0 prints the census, depth 1 adds rows, depth 2 adds raw evidence; `--org` renders the same snapshot for fab.
+- `status` reads one snapshot of circle membership, directed unread mail, and last posts. The circles are 🟣 working, 🟢 ready, 🟡 parked, 🔴 crashed, ⚫ retired, ⚪ non-fab. Depth 0 prints the census, depth 1 adds rows, depth 2 adds raw evidence.
 - `daemon` runs the single-writer stamping office for the bus root.
 
 ## Delivery and publication
 
-A delivered prompt produces a local response before publication. `cliDeliverTo` runs one interruptible CLI turn and records its response and causing post id in the existing transcript. Active Backend seats keep raw final `ReplyOutput` local: they infer neither recipients nor ancestry from the input, even when the prose contains an address. Intentional publication requires an explicit send act through `free-agent bus post`; that act chooses its own audience and any `--thread` ancestry.
+A delivered prompt produces a local response before publication. `cliDeliverTo` runs one interruptible CLI turn and records its response and causing post id in the existing transcript. Active Backend seats append every output immediately as an unaddressed, unthreaded post: they infer neither recipients nor ancestry from the input, even when the prose contains an address. Addressed publication requires an explicit send act through `free-agent bus post`; that act chooses its own audience and any `--thread` ancestry.
 
-The older `replyAct` adapter retains its explicit `@name:` response convention (`src/Free/Agent/Delivery.hs`): unaddressed prose and a first line of `LOCAL` stay local, while an addressed response publishes without inferred cause, channel or ancestry. An address on a later line publishes only its addressed suffix and warns with the address's character offset. This adapter is not the active Backend-seat publication path.
+The older `replyAct` adapter retains its explicit `@name:` response convention (`src/Free/Agent/Delivery.hs`): unaddressed prose and a first line of `LOCAL` stay local, while an addressed response publishes without inferred cause, extra audience or ancestry. An address on a later line publishes only its addressed suffix and warns with the address's character offset. This adapter is not the active Backend-seat publication path.
 
 Wake permission is independent of storage and publication. Seats default to allowing every sender; repeatable `--wake-from NAME` restricts wakes to named senders. Other addressed posts remain in `log.jsonl` and are listed by `bus quarantined`; they cause no backend call, active-batch claim, transcript row, or delivery-cursor settlement. `bus admit` moves a currently quarantined id into `.admitted-NAME`, where the watcher presents it once through the ordinary delivery path. `.quarantine-NAME` and `.admitted-NAME` are receiver state, not additional bus messages or cursors.
 
 Each executable seat has a finite `--delivery-budget N` (default 1000000). Exhaustion stands the loop down without invoking the backend or advancing the causing cursor.
 
 ```text
-free-agent -r ROOT --name NAME --prompt PROMPT.md [--backend hermes|kimi|gateway] [--delivery-budget N]
-free-agent dsh -r ROOT --name NAME --prompt PROMPT.md --dsh-patch PATCH.yml [--dsh-model-patch MODEL.yml] [--delivery-budget N]
-free-agent dsh-acp -r ROOT --name NAME --prompt PROMPT.md --dsh-patch PATCH.yml --dsh-home DIR --workspace DIR [--dsh-model-patch MODEL.yml] [--delivery-budget N]
-free-agent llm -r ROOT --name NAME --prompt PROMPT.md [--base-url URL] [--key-env NAME] [--delivery-budget N]
-free-agent acp -r ROOT --name NAME --prompt PROMPT.md [--acp-cmd CMD] [--delivery-budget N]
+free-agent -r ROOT --name NAME [--backend hermes|kimi|gateway] [--delivery-budget N]
+free-agent dsh -r ROOT --name NAME --dsh-patch PATCH.yml [--dsh-model-patch MODEL.yml] [--delivery-budget N]
+free-agent dsh-acp -r ROOT --name NAME --dsh-patch PATCH.yml --dsh-home DIR --workspace DIR [--dsh-model-patch MODEL.yml] [--delivery-budget N]
+free-agent llm -r ROOT --name NAME [--base-url URL] [--key-env NAME] [--delivery-budget N]
+free-agent acp -r ROOT --name NAME [--acp-cmd CMD] [--delivery-budget N]
 free-agent cmd -r ROOT --name NAME --cmd CMD [ARG...] [--delivery-budget N]
 ```
 
-`llm` uses `bareHost`, `gateway` targets a Hermes api_server, `acp` speaks JSON-RPC to a persistent child such as `kimi acp`, and `cmd` treats an external command as the seat. `dsh-acp` keeps one persistent dsh session behind the Backend boundary, pins its workspace and `DSH_HOME` independently of the bus root, and presents the seat card only on a fresh session.
+`llm` uses `bareHost`, `gateway` targets a Hermes api_server, `acp` speaks JSON-RPC to a persistent child such as `kimi acp`, and `cmd` treats an external command as the seat. `dsh-acp` keeps one persistent dsh session behind the Backend boundary, pins its workspace and `DSH_HOME` independently of the bus root, and presents its name frame only on a fresh session.
 
 Seat operations use the installed command help: `free-agent --help`, `free-agent refresh --help`, and `free-agent bus status --help`.
 
@@ -141,7 +140,9 @@ Main modules:
 - `Free.Agent.Delivery` — open-cause turns, cancellation, bounded grants, and explicit reply acts.
 - `Free.Agent.Cli` — interruptible CLI delivery with per-delivery transcript causation.
 - `Free.Agent.Host` — generic host execution and response mapping.
-- `Free.Agent.Agent.Runner` — the bounded long-running seat loop shared by the executable backends.
+- `Free.Agent.Seat.Runtime` — the live Backend seat loop: active-batch recovery, publication, transactions, cursors, heartbeats, and stand-down.
+- `Free.Agent.Seat.Backend` — backend event draining and backend-neutral transcript evidence.
+- `Free.Agent.Agent.Runner` — the older Turn-based adapter loop and its compatibility oracle regime.
 
 ## Development
 

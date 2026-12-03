@@ -3,16 +3,18 @@
 -- | Same-name seat refresh: threshold and durable handoff preparation.
 module Free.Agent.Refresh
   ( refreshDue,
+    refreshExitCode,
+    refreshCadence,
     refreshRequestPath,
     writeRefreshRequest,
     preserveForRefresh,
   )
 where
 
-import Free.Agent.Agent (Name)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time (defaultTimeLocale, formatTime, getCurrentTime)
+import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, getCurrentTime)
+import Free.Agent.Agent (Name)
 import Free.Agent.Bus.File (readCursor)
 import System.Directory (createDirectoryIfMissing, renameFile)
 import System.FilePath ((</>))
@@ -25,6 +27,19 @@ import System.FilePath ((</>))
 -- True
 refreshDue :: Int -> Int -> Bool
 refreshDue threshold tokens = tokens >= threshold
+
+-- | Private supervisor exit asking its parent to preserve and refresh the
+-- current session. Other nonzero exits remain ordinary failures.
+refreshExitCode :: Int
+refreshExitCode = 75
+
+-- | Add one refresh to the newest-first history, retaining only the last 60
+-- seconds. The boolean is true when this refresh is the eleventh inside that
+-- window and the supervisor must stop rather than restart the child again.
+refreshCadence :: UTCTime -> [UTCTime] -> ([UTCTime], Bool)
+refreshCadence now recent =
+  let current = now : filter (addUTCTime (-60) now <) recent
+   in (current, length current > 10)
 
 refreshRequestPath :: FilePath -> Name -> FilePath
 refreshRequestPath root name = root </> (".refresh-" <> T.unpack name)

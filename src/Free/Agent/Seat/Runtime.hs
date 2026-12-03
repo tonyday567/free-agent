@@ -3,7 +3,7 @@
 -- | The live seat runtime over one Backend session. The bus remains ground;
 -- clients supply events and evidence, while this loop owns explicit posts,
 -- transcripts, transactions, cursors, heartbeats, and control marks.
-module Seat.Runtime
+module Free.Agent.Seat.Runtime
   ( Seat (..),
     runSeat,
   )
@@ -30,6 +30,7 @@ import Free.Agent.Bus.File
     QuiesceConfig (..),
     cursorPath,
     readCursor,
+    readTransaction,
     recoverTransaction,
     tailLogWithReview,
     writeCursor,
@@ -38,8 +39,8 @@ import Free.Agent.Bus.File
 import Free.Agent.Bus.Heartbeat (HbState (..), writeHeartbeat)
 import Free.Agent.Mark (Mark (..), controlMark, isEscalate, isHalt, markGlyph)
 import Free.Agent.Protocol (defaultProtocol, isSuppressedReply)
+import Free.Agent.Seat.Backend (appendBackendTranscript)
 import Free.Agent.Wake (clearAdmitted, quarantinePosts, readAdmitted, reviewAdmitted)
-import Seat.Backend (appendBackendTranscript, runBackendTurn)
 import System.Directory (doesFileExist, makeAbsolute, removeFile)
 import System.Environment (setEnv)
 import System.FilePath ((</>))
@@ -48,6 +49,12 @@ import System.IO.Error (isAlreadyExistsError)
 import System.Posix.IO (OpenMode (WriteOnly), closeFd, creat, defaultFileFlags, exclusive, openFd)
 import System.Posix.Process (getProcessID)
 import Text.Read (readMaybe)
+
+-- | Consecutive terminal non-deliveries tolerated before standing down.
+-- Completed turns reset this count; each ceiling or exhaustion commits its
+-- batch before the count increases.
+maxConsecutiveSkips :: Int
+maxConsecutiveSkips = 3
 
 data Seat = Seat
   { seatBudget :: Int,
@@ -62,11 +69,13 @@ data Seat = Seat
     seatAfterCompleted :: IO [Post Text Text]
   }
 
--- | What disk already knows about an input batch. An active marker, any
--- started-turn row, or published response makes automatic crash recovery
--- ambiguous: exactly-once cannot be reconstructed by invoking the opaque
--- client again. Failed/cancelled rows without an active marker are completed
--- terminal evidence, so a later explicit launch remains the declared retry.
+-- | What disk already knows about an input batch. An active marker or a
+-- settled-turn row makes automatic crash recovery ambiguous: exactly-once
+-- cannot be reconstructed by invoking the opaque client again. A threaded
+-- publication is useful forensic evidence but is not turn identity, because
+-- the agent can publish independently through its bus tool. Failed/cancelled
+-- rows without an active marker are completed terminal evidence, so a later
+-- explicit launch remains the declared retry.
 data BatchFootprint = BatchFootprint
   { footprintPublished :: [PostId],
     footprintTranscript :: [(PostId, Text)],
@@ -182,38 +191,44 @@ runSeat seat = do
                     if not claimed
                       then ambiguousBatch
                       else do
-                        result <- runBackendTurn session (BackendRequest prompt sessionChoice)
-                        case result of
+                        accepted <- sendSession session (BackendRequest prompt sessionChoice)
+                        case accepted of
                           Left err -> clearActive >> environmentFailed ("send refused: " <> T.pack (show err))
-                          Right (_, Unavailable why) -> clearActive >> environmentFailed why
-                          Right (_, outcome) -> do
-                            -- Raw reply output is local evidence. An intentional
-                            -- publication uses the bus-post tool path itself.
-                            ended <- getCurrentTime
-                            recordTranscript n outcome started ended
-                            case outcome of
-                              Ceiling {} -> pure ()
-                              Exhausted {} -> pure ()
-                              _ -> clearActive
-                            case outcome of
-                              Completed _ -> do
-                                extra <- seatAfterCompleted seat
-                                publish extra
-                                clearAdmitted root agentName batchIds
-                                writeTransaction root agentName nextCursor
-                                writeCursor root agentName nextCursor
-                                writeIORef skips 0
-                                pure $ if any ((== Just StandDown) . controlMark) extra then Halt else Continue
-                              Cancelled _ -> pure Halt
-                              Stale why _
-                                | sessionChoice == AutomaticSession -> do
-                                    TIO.putStrLn $ "🟡 " <> agentName <> " stale session on posts " <> ids <> "; one explicit fresh attempt: " <> T.take 200 why
-                                    attempt (n + 1) FreshSession
-                                | otherwise -> failedBatch ("stale fresh session: " <> why)
-                              Failed kind why _ -> failedBatch (outcomeDetail kind why)
-                              Ceiling why _ -> terminalBatch "tool-iteration ceiling" why
-                              Exhausted why _ -> terminalBatch "context exhaustion" why
-                              Interrupted why _ -> interruptedBatch why
+                          Right () -> drain n sessionChoice started
+
+              drain n sessionChoice started = do
+                event <- nextEvent session
+                case event of
+                  Output output -> do
+                    _ <- postLocal root (mkPost agentName [] (outputText output))
+                    drain n sessionChoice started
+                  Settled (Unavailable why) -> clearActive >> environmentFailed why
+                  Settled outcome -> do
+                    ended <- getCurrentTime
+                    recordTranscript n outcome started ended
+                    case outcome of
+                      Ceiling {} -> pure ()
+                      Exhausted {} -> pure ()
+                      _ -> clearActive
+                    case outcome of
+                      Completed _ -> do
+                        extra <- seatAfterCompleted seat
+                        publish extra
+                        clearAdmitted root agentName batchIds
+                        writeTransaction root agentName nextCursor
+                        writeCursor root agentName nextCursor
+                        writeIORef skips 0
+                        pure $ if any ((== Just StandDown) . controlMark) extra then Halt else Continue
+                      Cancelled _ -> pure Halt
+                      Stale why _
+                        | sessionChoice == AutomaticSession -> do
+                            TIO.putStrLn $ "🟡 " <> agentName <> " stale session on posts " <> ids <> "; one explicit fresh attempt: " <> T.take 200 why
+                            attempt (n + 1) FreshSession
+                        | otherwise -> failedBatch ("stale fresh session: " <> why)
+                      Failed kind why _ -> failedBatch (outcomeDetail kind why)
+                      Ceiling why _ -> terminalBatch "tool-iteration ceiling" why
+                      Exhausted why _ -> terminalBatch "context exhaustion" why
+                      Interrupted why _ -> interruptedBatch why
 
               clearActive = removeFile (activeBatchPath root agentName)
 
@@ -254,9 +269,10 @@ runSeat seat = do
                 clearActive
                 seen <- readIORef skips
                 writeIORef skips (seen + 1)
-                pure $ if seen + 1 >= 3 then Halt else Continue
+                pure $ if seen + 1 >= maxConsecutiveSkips then Halt else Continue
 
       recoverTransaction root agentName
+      recoverCommittedActive root agentName
       cursor <- readCursor root agentName
       TIO.putStrLn $ "   cursor: " <> T.pack (cursorPath root agentName) <> " @ " <> T.pack (show cursor)
       writeHeartbeat root agentName Wake
@@ -281,13 +297,17 @@ runSeat seat = do
 outcomeDetail :: FailureKind -> Text -> Text
 outcomeDetail kind why = T.pack (show kind) <> ": " <> why
 
--- Published output and a settled row make a crash ambiguous. Failed and
+-- An active marker and a settled row make a crash ambiguous. Failed and
 -- cancelled rows do not: a later explicit launch is the declared retry for an
--- interrupted or failed turn whose reply was never published.
+-- interrupted or failed turn whose reply was never settled. Publication alone
+-- is deliberately insufficient. The active marker is claimed before client
+-- invocation and cleared only after terminal evidence is appended, so it owns
+-- the ordinary crash window; a bus thread citation carries no such causation.
+-- If an operator deletes both active and settled evidence after a turn has
+-- published, no file-local predicate can recover that lost turn identity.
 footprintAmbiguous :: BatchFootprint -> Bool
 footprintAmbiguous footprint =
   footprintActive footprint
-    || not (null (footprintPublished footprint))
     || any ((== "settled") . snd) (footprintTranscript footprint)
 
 renderFootprint :: BatchFootprint -> Text
@@ -332,6 +352,27 @@ claimActiveBatch root agentName batchIds = do
 
 activeBatchPath :: FilePath -> Name -> FilePath
 activeBatchPath root agentName = root </> (".active-" <> T.unpack agentName)
+
+-- | Clear an active marker only when the committed transaction covers every
+-- id it names. A terminal ceiling/exhaustion writes transaction and cursor
+-- before removing its marker, so a crash in that last window otherwise blocks
+-- every later batch at exclusive claim. Missing, malformed, newer, and
+-- uncommitted markers stay intact for the ordinary ambiguity guard.
+recoverCommittedActive :: FilePath -> Name -> IO ()
+recoverCommittedActive root agentName = do
+  completed <- readTransaction root agentName
+  let path = activeBatchPath root agentName
+  exists <- doesFileExist path
+  if not exists
+    then pure ()
+    else do
+      content <- readFileStrict path
+      case (completed, readMaybe (T.unpack content) :: Maybe [PostId]) of
+        (Just nextCursor, Just activeIds)
+          | all (< nextCursor) activeIds -> do
+              _ <- try (removeFile path) :: IO (Either IOException ())
+              pure ()
+        _ -> pure ()
 
 readBatchFootprint :: FilePath -> Name -> [PostId] -> IO BatchFootprint
 readBatchFootprint root agentName ids = do

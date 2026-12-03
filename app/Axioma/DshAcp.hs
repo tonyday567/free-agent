@@ -9,9 +9,9 @@ where
 import Axioma.Common (assert, mkPost, tempRoot)
 import Circuit.Post qualified
 import Circuit.Shared (stamped)
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (forkIO, isEmptyMVar, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (bracket)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -77,6 +77,11 @@ fakeDsh root =
         "    *'\"method\":\"session/resume\"'*)",
         "      echo resume >> \"" <> root </> "methods" <> "\"",
         "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[]}}\\n' \"$id\" ;;",
+        "    *'\"method\":\"session/prompt\"'*'live-turn'*)",
+        "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionId\":\"fake-dsh-session\",\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"live-thought\"}}}}'",
+        "      sleep 1",
+        "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionId\":\"fake-dsh-session\",\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"live-reply\"}}}}'",
+        "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$id\" ;;",
         "    *'\"method\":\"session/prompt\"'*'cancel-turn'*)",
         "      touch \"" <> root </> "cancel-started" <> "\"",
         "      IFS= read -r cancelLine",
@@ -114,6 +119,31 @@ withFakePath root action =
   bracket (getEnv "PATH") (setEnv "PATH") $ \oldPath -> do
     setEnv "PATH" (root </> "bin" <> ":" <> oldPath)
     action
+
+seatBinary :: IO FilePath
+seatBinary = do
+  axiomaPath <- getExecutablePath
+  let built =
+        takeDirectory axiomaPath
+          </> ".."
+          </> ".."
+          </> ".."
+          </> "free-agent"
+          </> "build"
+          </> "free-agent"
+          </> "free-agent"
+  builtExists <- doesFileExist built
+  if builtExists
+    then pure built
+    else fromMaybe (takeDirectory axiomaPath </> "free-agent") <$> findExecutable "free-agent"
+
+waitForLogText :: FilePath -> Text -> IO ()
+waitForLogText root needle = go (400 :: Int)
+  where
+    go 0 = error ("timed out waiting for log text " <> T.unpack needle)
+    go n = do
+      content <- TIO.readFile (root </> "log.jsonl")
+      if needle `T.isInfixOf` content then pure () else threadDelay 20_000 >> go (n - 1)
 
 backendAt :: FilePath -> Backend
 backendAt root =
@@ -283,25 +313,10 @@ dshAcpTopic = do
   do
     root <- tempRoot "free-agent-dsh-acp-cli"
     writeFake root
-    TIO.writeFile (root </> "prompt.md") "CLI dsh card."
     writeCursor root "seat" 0
     _ <- postLocal root (mkPost "human" ["seat"] "first-turn")
     _ <- postLocal root (mkPost "runner" ["seat"] (markGlyph Landed))
-    axiomaPath <- getExecutablePath
-    let built =
-          takeDirectory axiomaPath
-            </> ".."
-            </> ".."
-            </> ".."
-            </> "free-agent"
-            </> "build"
-            </> "free-agent"
-            </> "free-agent"
-    builtExists <- doesFileExist built
-    bin <-
-      if builtExists
-        then pure built
-        else fromMaybe (takeDirectory axiomaPath </> "free-agent") <$> findExecutable "free-agent"
+    bin <- seatBinary
     (code, _, err) <-
       withFakePath root $
         readProcessWithExitCode
@@ -311,8 +326,6 @@ dshAcpTopic = do
             root,
             "--name",
             "seat",
-            "--prompt",
-            root </> "prompt.md",
             "--dsh-patch",
             root </> "base.yml",
             "--dsh-model-patch",
@@ -325,8 +338,60 @@ dshAcpTopic = do
           ""
     posts <- map stamped <$> readLogStrict (root </> "log.jsonl")
     let replies = [p | p <- posts, Circuit.Post.from p == "seat", not (null (Circuit.Post.to p))]
+        outputs = [p | p <- posts, Circuit.Post.from p == "seat", null (Circuit.Post.to p)]
     assert ("wired dsh-acp command exits cleanly" <> if code == ExitSuccess then "" else ": " <> err) $
       code == ExitSuccess
-    assert "wired dsh-acp raw reply output stays local without inferred audience or ancestry" $
-      null replies && length posts == 2
+    assert "wired dsh-acp raw reply output is logged without inferred audience or ancestry" $
+      null replies
+        && length outputs == 1
+        && length posts == 3
+        && all (\p -> null (Circuit.Post.thread p) && Circuit.Post.body p == "dsh-one") outputs
+    removePathForcibly root
+
+  -- A thought is public evidence while the turn is still running. The peer
+  -- pauses after thought so the log read happens before reply and settlement.
+  do
+    root <- tempRoot "free-agent-dsh-acp-live-log"
+    writeFake root
+    writeCursor root "seat" 0
+    _ <- postLocal root (mkPost "human" ["seat"] "live-turn")
+    _ <- postLocal root (mkPost "runner" ["seat"] (markGlyph Landed))
+    bin <- seatBinary
+    done <- newEmptyMVar
+    _ <-
+      forkIO $ do
+        (code, _, err) <-
+          withFakePath root $
+            readProcessWithExitCode
+              bin
+              [ "dsh-acp",
+                "--root",
+                root,
+                "--name",
+                "seat",
+                "--dsh-patch",
+                root </> "base.yml",
+                "--dsh-model-patch",
+                root </> "model.yml",
+                "--dsh-home",
+                root </> "home",
+                "--workspace",
+                root </> "workspace"
+              ]
+              ""
+        when (code /= ExitSuccess) (putStrLn err)
+        putMVar done code
+    waitForLogText root "live-thought"
+    stillRunning <- isEmptyMVar done
+    liveContent <- TIO.readFile (root </> "log.jsonl")
+    transcriptExists <- doesFileExist (root </> ".transcripts" </> "seat.jsonl")
+    assert "thought is readable before reply and settlement" $
+      stillRunning && not ("live-reply" `T.isInfixOf` liveContent) && not transcriptExists
+    code <- takeMVar done
+    posts <- map stamped <$> readLogStrict (root </> "log.jsonl")
+    let outputs = [p | p <- posts, Circuit.Post.from p == "seat", null (Circuit.Post.to p)]
+    assert ("live ACP seat exits after logging thought and reply" <> if code == ExitSuccess then "" else ": " <> show code) $
+      code == ExitSuccess
+        && map Circuit.Post.body outputs == ["live-thought", "live-reply"]
+        && all (null . Circuit.Post.thread) outputs
     removePathForcibly root

@@ -219,7 +219,7 @@ directPostTo grant deliver root post = do
 -- | Interpret a response as intentional publication. Only an explicit
 -- address chooses a recipient and publishes; unaddressed prose, including a
 -- first line of @LOCAL@, stays local. Publication carries no inferred cause,
--- channel, or ancestry. An agent that wants a thread cites a visible post id
+-- extra audience, or ancestry. An agent that wants a thread cites a visible post id
 -- through an explicit bus act. When a tool diff or other prefix precedes an
 -- address at the start of a later line, only the last non-self addressed
 -- suffix outside a fenced quotation is published; the prefix is not bus
@@ -229,7 +229,7 @@ replyAct :: Protocol -> Name -> Text -> [Post Text Text]
 replyAct protocol agent response =
   case parseAddress protocol response <|> parseLaterLineAddress protocol agent response of
     Nothing -> []
-    Just (recipient, replyBody) -> pure (Post agent Nothing [recipient] [] replyBody)
+    Just (recipient, replyBody) -> pure (Post agent [recipient] [] replyBody)
 
 -- | Publish an intentional response after making a misplaced address visible.
 replyActIO :: Protocol -> Name -> Text -> IO [Post Text Text]

@@ -9,7 +9,6 @@
 --   post [ROOT] [--from NAME] [--to NAME]... [--body TEXT]
 --   watch [ROOT] NAME [NAME...]
 --   read [ROOT] [NAME...] [--since ID | --cursor NAME] [--thread ID] [--depth 0|1|2]
---   org [ROOT] --thread ID
 --   inbox [ROOT] NAME [--mark-read] [--depth 0|1|2]
 --   quarantined [ROOT] NAME
 --   admit [ROOT] NAME ID...
@@ -18,13 +17,11 @@
 --   ready [ROOT] [--depth 0|1|2]
 --   cursor [ROOT] get NAME
 --   cursor [ROOT] set NAME ID
---   status [ROOT] [--threshold SECS] [--depth 0|1|2] [--org]
+--   status [ROOT] [--threshold SECS] [--depth 0|1|2]
 --
 -- @post@ is the only posting command: the body is @--body TEXT@ or piped on
 -- stdin with @--from@, and a whole post line on stdin is the JSON mode where
--- the caller states its own ancestry and channel. @--to@ and @--channel@ are
--- alternative addresses, never both: delivery follows the channel, so the
--- pair is refused rather than accepted with the addressee dropped.
+-- the caller states its own ancestry. Recipients are named by repeatable @--to@.
 --
 -- @inbox@ is the attached human's unread view: posts addressed to NAME at
 -- or after @.cursor-NAME@, printed, and — only with @--mark-read@ — the
@@ -45,19 +42,16 @@
 -- flag; the api never guesses the consumer.
 --
 -- @status@ reads one snapshot of heartbeats, pids, cursors, and the log:
--- circle membership, directed unread counts, and last-post anchors. @--org@
--- selects the Org renderer for @fab-open-status@, not another projection.
+-- circle membership, directed unread counts, and last-post anchors.
 module Free.Agent.Bus.Cli
   ( BusCommand (..),
     Since (..),
     Depth (..),
     SeatCircle (..),
-    addressConflict,
-    applyPostFlags,
+    applyThreadFlag,
     busParser,
     checkThreadId,
     depthOpt,
-    orgOpt,
     readyPosts,
     readyWarnings,
     runBusCommand,
@@ -68,18 +62,18 @@ where
 
 import Bus.Flow (SliceMode (..), slicePosts)
 import Circuit.Parser.Framing (Stored, encodeRow)
+import Circuit.Parser.Json (Json (..), decodeJson)
 import Circuit.Post (Post (..), PostId, deliversTo, mkPost, sortNub)
 import Circuit.Shared (stamp, stamped)
 import Control.Exception (IOException, SomeException, displayException, try)
 import Control.Monad (forM_, unless, when)
-import Data.Aeson (eitherDecodeStrict, withObject, (.!=), (.:), (.:?))
-import Data.Aeson.Types (parseEither)
-import Data.Char (isAlphaNum, isAsciiUpper, isDigit)
+import Data.Char (isAlphaNum)
 import Data.Foldable (traverse_)
 import Data.List (isPrefixOf, sort, sortOn)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Ord (Down (..))
+import Data.Scientific (base10Exponent, coefficient)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -87,6 +81,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
+import Data.Vector qualified as V
 import Free.Agent.Agent (Name)
 import Free.Agent.Bus (postLocal, readLogStrict, readSince)
 import Free.Agent.Bus.File (Flow (Continue), Human (..), attachHuman, humanNames, readCursor, readCursorAll, readHuman, removeHuman, tailLog, writeCursor)
@@ -99,7 +94,7 @@ import System.Directory (doesFileExist, listDirectory)
 import System.Environment (lookupEnv)
 import System.Exit (exitFailure)
 import System.FilePath ((</>))
-import System.IO (hIsTerminalDevice, stderr, stdin)
+import System.IO (hFlush, hIsTerminalDevice, stderr, stdin, stdout)
 import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.Posix.Signals (nullSignal, signalProcess)
 import System.Posix.Types (CPid)
@@ -112,10 +107,9 @@ data Since = SinceId PostId | SinceCursor Text
   deriving (Show)
 
 data BusCommand
-  = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) (Maybe PostId) (Maybe Text)
+  = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) (Maybe PostId)
   | WatchCommand FilePath [Text]
   | ReadCommand FilePath [Text] (Maybe Since) (Maybe PostId) Depth
-  | OrgCommand FilePath (Maybe PostId)
   | InboxCommand FilePath Text Bool Depth
   | QuarantinedCommand FilePath Text
   | AdmitCommand FilePath Text [PostId]
@@ -125,7 +119,7 @@ data BusCommand
   | ReadyCommand FilePath Depth
   | CursorGetCommand FilePath Text
   | CursorSetCommand FilePath Text PostId
-  | StatusCommand FilePath NominalDiffTime Depth Bool
+  | StatusCommand FilePath NominalDiffTime Depth
   deriving (Show)
 
 -- ---------------------------------------------------------------------------
@@ -176,68 +170,57 @@ threadOpt =
         )
     )
 
--- | @--channel NAME@: the channel is the address, and a post in a channel
--- needs no @--to@. Delivery follows the channel: 'deliversTo' matches a channel
--- post against a seat's subscriptions, and ignores its @to@ list.
-channelOpt :: Parser (Maybe Text)
-channelOpt =
-  optional
-    ( option
-        (T.pack <$> str)
-        ( long "channel"
-            <> metavar "NAME"
-            <> help "Channel name: the channel is the whole address, so it needs no --to"
-        )
-    )
-
 -- | The @--thread@ rule shared by the flag path and the JSON path, so the two
 -- paths agree on one thing: the parent must exist in the log. Ids are
 -- append-order, so a parent missing at write time is a typo, not a post still
 -- to come. The raw JSON path
 -- keeps the log's tolerance for a dangling link: that ancestry is the caller's
 -- own statement, while a flag is this tool's.
--- | Fold the @--thread@ and @--channel@ flags into a post. A flag is this
--- tool's statement, so it wins over whatever the JSON said; with neither flag
--- the post is exactly what the caller wrote, which is the compatibility rule
--- the JSON path relies on.
+-- | Fold the @--thread@ flag into a post. A flag is this tool's statement, so
+-- it wins over whatever the JSON said; without it the post is exactly what the
+-- caller wrote, which is the compatibility rule the JSON path relies on.
 -- | Parse the un-stamped JSON accepted by @bus post@ on stdin.
 parsePostText :: Text -> Either String (Post Text Text)
-parsePostText line =
-  eitherDecodeStrict (TE.encodeUtf8 line)
-    >>= parseEither
-      ( withObject "Post" $ \o ->
-          Post
-            <$> o .: "from"
-            <*> o .:? "channel"
-            <*> o .: "to"
-            <*> o .:? "thread" .!= []
-            <*> o .: "body"
-      )
+parsePostText line = decodeJson (TE.encodeUtf8 line) >>= decodePost
+  where
+    decodePost (JObject fields) =
+      Post
+        <$> requiredText "from" fields
+        <*> (requiredArray "to" fields >>= traverse jsonText)
+        <*> optionalThread fields
+        <*> requiredText "body" fields
+    decodePost _ = Left "post: expected object"
 
-applyPostFlags :: Maybe PostId -> Maybe Text -> Post Text a -> Post Text a
-applyPostFlags mthr mchan p =
-  p
-    { thread = maybe (thread p) pure mthr,
-      channel = mchan <|> channel p
-    }
+    requiredText key fields = requiredField key fields >>= jsonText
+    requiredArray key fields = requiredField key fields >>= jsonArray key
 
--- | A post addressed two ways at once. Delivery follows the channel
--- ('deliversTo' matches it before @to@), so a @--to@ list beside a
--- @--channel@ would be written to the log and silently dropped. Rather than
--- choosing for the caller, the pair is refused with a diagnostic that names
--- both addresses: an accepted-then-ignored addressee is the failure a seat
--- cannot see.
-addressConflict :: Maybe Text -> [Text] -> Maybe Text
-addressConflict mchan tos = case (mchan, filter (not . T.null) tos) of
-  (Just chan, named@(_ : _))
-    | not (T.null chan) ->
-        Just $
-          "🔴 post: --channel "
-            <> chan
-            <> " and --to "
-            <> T.intercalate " " named
-            <> " both name an address — delivery follows the channel, so the addressee would be dropped; pass one"
-  _ -> Nothing
+    optionalThread fields = case lookup "thread" fields of
+      Nothing -> Right []
+      Just JNull -> Right []
+      Just json -> jsonArray "thread" json >>= traverse jsonPostId
+
+    requiredField key fields =
+      maybe (Left (T.unpack key <> ": missing")) Right (lookup key fields)
+
+    jsonText (JString text) = Right text
+    jsonText _ = Left "post: expected string"
+
+    jsonArray _ (JArray items) = Right (V.toList items)
+    jsonArray key _ = Left (T.unpack key <> ": expected array")
+
+    jsonPostId (JNumber number)
+      | c < 0 = Left "thread: expected nonnegative integer"
+      | e >= 0 = Right (fromInteger (c * 10 ^ e))
+      | r == 0 = Right (fromInteger q)
+      | otherwise = Left "thread: expected nonnegative integer"
+      where
+        c = coefficient number
+        e = base10Exponent number
+        (q, r) = c `divMod` (10 ^ negate e)
+    jsonPostId _ = Left "thread: expected number"
+
+applyThreadFlag :: Maybe PostId -> Post Text a -> Post Text a
+applyThreadFlag mthr p = p {thread = maybe (thread p) pure mthr}
 
 checkThreadId :: FilePath -> PostId -> IO (Either Text ())
 checkThreadId root' tid = do
@@ -264,7 +247,7 @@ postCmd =
     <*> many
       ( option
           recipientReader
-          (long "to" <> metavar "NAME" <> help "Recipient name (repeatable, no commas); refused beside --channel, which is the whole address")
+          (long "to" <> metavar "NAME" <> help "Recipient name (repeatable, no commas)")
       )
     <*> optional
       ( option
@@ -272,7 +255,6 @@ postCmd =
           (long "body" <> metavar "TEXT" <> help "Post body")
       )
     <*> threadOpt
-    <*> channelOpt
 
 watchCmd :: Parser BusCommand
 watchCmd = WatchCommand <$> rootOpt <*> namesArg
@@ -285,9 +267,6 @@ readCmd = do
   thr <- threadOpt
   depth <- depthOpt (Depth 2)
   pure (ReadCommand root names since thr depth)
-
-orgCmd :: Parser BusCommand
-orgCmd = OrgCommand <$> rootOpt <*> threadOpt
 
 inboxCmd :: Parser BusCommand
 inboxCmd = do
@@ -378,19 +357,14 @@ thresholdOpt =
         _ -> Left ("expected a whole number of seconds, got: " ++ s)
 
 statusCmd :: Parser BusCommand
-statusCmd = StatusCommand <$> rootOpt <*> thresholdOpt <*> depthOpt (Depth 1) <*> orgOpt
-
--- | Org renders the same status snapshot for @fab-open-status@.
-orgOpt :: Parser Bool
-orgOpt = switch (long "org" <> help "Org status output for fab-open-status")
+statusCmd = StatusCommand <$> rootOpt <*> thresholdOpt <*> depthOpt (Depth 1)
 
 busParser :: Protocol -> Parser BusCommand
 busParser protocol =
   subparser
-    ( command "post" (info (postCmd <**> helper) (progDesc "Post flags or JSON; --thread carries reply ancestry, --channel names the channel; the body is --body or piped on stdin"))
+    ( command "post" (info (postCmd <**> helper) (progDesc "Post flags or JSON; --thread carries reply ancestry; the body is --body or piped on stdin"))
         <> command "watch" (info (watchCmd <**> helper) (progDesc "Watch the log for posts addressed to NAMEs"))
         <> command "read" (info (readCmd <**> helper) (progDesc "Read posts addressed to NAMEs, or a thread by id"))
-        <> command "org" (info (orgCmd <**> helper) (progDesc "Render a thread as an Org-mode conversation: * [#ID] with channel when present, ** sender LABEL per post"))
         <> command "inbox" (info (inboxCmd <**> helper) (progDesc "Print unread posts addressed to NAME; --mark-read advances .cursor-NAME to the last printed id"))
         <> command "quarantined" (info (quarantinedCmd <**> helper) (progDesc "Print stored posts currently refused a wake for NAME"))
         <> command "admit" (info (admitCmd <**> helper) (progDesc "Admit currently quarantined post IDs for one delivery to NAME"))
@@ -407,11 +381,10 @@ busParser protocol =
 -- ---------------------------------------------------------------------------
 
 runBusCommand :: Protocol -> BusCommand -> IO ()
-runBusCommand _ (PostCommand root mfrom mto mbody mthr mchan) =
-  runPost root mfrom mto mbody mthr mchan
+runBusCommand _ (PostCommand root mfrom mto mbody mthr) =
+  runPost root mfrom mto mbody mthr
 runBusCommand _ (WatchCommand root names) = runWatch root names
 runBusCommand _ (ReadCommand root names since thr depth) = runRead root names since thr depth
-runBusCommand _ (OrgCommand root thr) = runOrg root thr
 runBusCommand _ (InboxCommand root name markRead depth) = runInbox root name markRead depth
 runBusCommand _ (QuarantinedCommand root name) = runQuarantined root name
 runBusCommand _ (AdmitCommand root name ids) = runAdmit root name ids
@@ -421,7 +394,7 @@ runBusCommand _ (RetireCommand root name) = runRetire root name
 runBusCommand protocol (ReadyCommand root depth) = runReady protocol root depth
 runBusCommand _ (CursorGetCommand root name) = runCursorGet root name
 runBusCommand _ (CursorSetCommand root name pid) = runCursorSet root name pid
-runBusCommand _ (StatusCommand root threshold depth org) = runStatus root threshold depth org
+runBusCommand _ (StatusCommand root threshold depth) = runStatus root threshold depth
 
 -- ---------------------------------------------------------------------------
 -- act: post
@@ -459,18 +432,12 @@ requireBus root = do
 
 -- | One command on the act path: body as words or on stdin, sender and
 -- recipients defaulted, thread optional.
-runPost :: FilePath -> Maybe Text -> [Text] -> Maybe Text -> Maybe PostId -> Maybe Text -> IO ()
-runPost root mfrom mto mbody mthr mchan = do
+runPost :: FilePath -> Maybe Text -> [Text] -> Maybe Text -> Maybe PostId -> IO ()
+runPost root mfrom mto mbody mthr = do
   root' <- resolveRoot root
-  -- An addressee beside a channel would be written and then ignored; refuse it
-  -- here, where the flags are visible, rather than let the log carry a
-  -- delivery that cannot happen.
-  forM_ (addressConflict mchan mto) $ \why -> do
-    TIO.hPutStrLn stderr why
-    exitFailure
   -- Two modes, chosen by `--from`: the flag mode (the body is `--body` or piped
   -- stdin) and the JSON mode (a whole post line on stdin, which is the caller's
-  -- own statement of ancestry and channel). The old positional-body @say@ body
+  -- own statement of ancestry). The old positional-body @say@ body
   -- path lives here, so a caller that pipes text keeps working with one word
   -- changed.
   built <- case mfrom of
@@ -510,10 +477,6 @@ runPost root mfrom mto mbody mthr mchan = do
             TIO.putStrLn "🔴 invalid post JSON"
             exitFailure
           Right p -> pure p
-  forM_ mchan $ \c ->
-    when (T.null c) $ do
-      TIO.hPutStrLn stderr "🔴 post: empty channel name — omit --channel to address by --to"
-      exitFailure
   forM_ mthr $ \tid -> do
     verdict <- checkThreadId root' tid
     case verdict of
@@ -521,7 +484,7 @@ runPost root mfrom mto mbody mthr mchan = do
         TIO.hPutStrLn stderr ("🔴 post: " <> why)
         exitFailure
       Right () -> pure ()
-  stored <- postChecked root' (applyPostFlags mthr mchan built)
+  stored <- postChecked root' (applyThreadFlag mthr built)
   TIO.putStrLn (encodeRow stored)
 
 -- ---------------------------------------------------------------------------
@@ -541,6 +504,7 @@ runWatch root names = do
         _ -> highestId posts + 1
   tailLog path names start Nothing $ \batch -> do
     traverse_ (TIO.putStrLn . encodeRow) batch
+    hFlush stdout
     pure Continue
 
 -- | Strictly decode the complete log. A malformed row is an error, never an
@@ -871,86 +835,6 @@ runThreadView posts tid depth =
       TIO.putStrLn ("🔴 no post with id " <> T.pack (show tid))
       exitFailure
 
--- | Print a thread as an Org-mode conversation: @* [#ID]@ — the id asked
--- for, with the thread root's channel appended when one is present — then
--- one @** sender [#id] LABEL@ subheading per post, body beneath. The
--- label is the first ALL-CAPS word of the body when it is a post-type
--- token (NOTE, DONE, …); it is consumed from the body render, and a post
--- without one carries a blank label and renders its body whole.
-runOrg :: FilePath -> Maybe PostId -> IO ()
-runOrg root mThread = do
-  root' <- resolveRoot root
-  requireBus root'
-  case mThread of
-    Nothing -> do
-      TIO.putStrLn "🔴 org requires --thread ID"
-      exitFailure
-    Just tid -> do
-      posts <- loadPosts (root' </> "log.jsonl")
-      case [vs | (_, vs) <- slicePosts ByThread posts, any ((== tid) . snd . stamp) vs] of
-        (vs : _) -> TIO.putStr (renderOrgThread tid vs)
-        [] -> do
-          TIO.putStrLn ("🔴 no post with id " <> T.pack (show tid))
-          exitFailure
-
-renderOrgThread :: PostId -> [Stored] -> Text
-renderOrgThread tid posts =
-  heading
-    <> "\n"
-    <> T.intercalate "\n" (map renderOrgPost (sortOn (snd . stamp) posts))
-    <> "\n"
-  where
-    heading =
-      "* [#"
-        <> T.pack (show tid)
-        <> "]"
-        <> case rootChannel of
-          Just c -> " " <> c
-          Nothing -> ""
-    rootChannel =
-      case [channel p | stored <- posts, let p = stamped stored, null (thread p)] of
-        (Just c : _) -> Just c
-        _ -> Nothing
-
-renderOrgPost :: Stored -> Text
-renderOrgPost stored =
-  "** " <> from p <> " [#" <> T.pack (show (snd (stamp stored))) <> "]" <> label <> "\n" <> rest
-  where
-    p = stamped stored
-    (word, bodyText) = splitLabel (body p)
-    label = if T.null word then "" else " " <> word
-    -- A body line that would read as an Org headline or start with a
-    -- comma is escaped with a leading comma, the Org protection
-    -- convention; `,* not a headline', `,, literal comma'.  fab-send
-    -- unescapes, so a rendered post can be copied into a draft and the
-    -- stored body round-trips exactly.
-    rest = T.intercalate "\n" (map escape (T.lines bodyText))
-    escape l
-      | "*" `T.isPrefixOf` l = "," <> l
-      | "," `T.isPrefixOf` l = "," <> l
-      | otherwise = l
-
--- | Split a body into its post-type label and the remaining text. The
--- label is the first word of the first line when it is two or more ASCII
--- uppercase letters or digits; it is consumed, and everything else —
--- including any later lines — passes through verbatim. Any other body
--- carries a blank label and renders whole.
-splitLabel :: Text -> (Text, Text)
-splitLabel b =
-  case T.break (== '\n') b of
-    (line1, rest) ->
-      case T.break (== ' ') (T.stripStart line1) of
-        (w, afterW)
-          | isPostType w -> (w, T.dropWhile (== ' ') afterW <> rest)
-        _ -> ("", b)
-
--- | A post-type token: two or more ASCII uppercase letters or digits, the
--- shape of NOTE, TASK, DONE. Anything else is body text, not a label.
-isPostType :: Text -> Bool
-isPostType w =
-  let n = T.length w
-   in n >= 2 && T.all (\c -> isAsciiUpper c || isDigit c) w
-
 -- | Render a stored post at a cascade depth: the route, the line, the
 -- verbatim frame.
 renderStored :: Depth -> Stored -> Text
@@ -1107,19 +991,14 @@ readStatus root threshold = do
             ++ concat [[n | n <- to (stamped s), not (T.null n)] | s <- posts]
         )
 
-renderStatus :: Depth -> Bool -> StatusSnapshot -> Text
-renderStatus (Depth d) org snapshot =
-  T.intercalate "\n" (censusLine : body) <> "\n"
+renderStatus :: Depth -> StatusSnapshot -> Text
+renderStatus (Depth d) snapshot =
+  T.intercalate "\n" (statusHeader (snapshotLast snapshot) rows : body) <> "\n"
   where
     rows = snapshotRows snapshot
-    censusLine = (if org then "* " else "") <> statusHeader (snapshotLast snapshot) rows
     body
       | d <= 0 = []
-      | org = concatMap (renderOrgGroup d rows) (presentCircles rows)
-      | otherwise = concatMap (renderPlainRow d) rows
-
-presentCircles :: [StatusRow] -> [SeatCircle]
-presentCircles rows = [c | c <- [minBound .. maxBound], any ((== c) . statusCircle) rows]
+      | otherwise = concatMap (renderStatusRow d) rows
 
 statusHeader :: Maybe (Stored) -> [StatusRow] -> Text
 statusHeader mlast rows =
@@ -1135,16 +1014,8 @@ statusHeader mlast rows =
       Nothing -> "last —"
       Just s -> "last [#" <> T.pack (show (snd (stamp s))) <> "]"
 
-renderOrgGroup :: Int -> [StatusRow] -> SeatCircle -> [Text]
-renderOrgGroup d rows circle =
-  ("** " <> circleGlyph circle) : concatMap (renderOrgRow d) (filter ((== circle) . statusCircle) rows)
-
-renderOrgRow :: Int -> StatusRow -> [Text]
-renderOrgRow d row =
-  ("*** " <> statusLine row) : (if d >= 2 then statusEvidence row else [])
-
-renderPlainRow :: Int -> StatusRow -> [Text]
-renderPlainRow d row =
+renderStatusRow :: Int -> StatusRow -> [Text]
+renderStatusRow d row =
   (circleGlyph (statusCircle row) <> " " <> statusLine row) : (if d >= 2 then statusEvidence row else [])
 
 statusLine :: StatusRow -> Text
@@ -1172,8 +1043,7 @@ statusEvidence row =
 
 -- | Print the unified status snapshot. Depth 0 is the census, depth 1 adds
 -- seat rows, and depth 2 adds the heartbeat, cursor, and last-post evidence.
--- Org is a renderer of this same model, not a second status projection.
-runStatus :: FilePath -> NominalDiffTime -> Depth -> Bool -> IO ()
-runStatus root threshold depth org = do
+runStatus :: FilePath -> NominalDiffTime -> Depth -> IO ()
+runStatus root threshold depth = do
   snapshot <- readStatus root threshold
-  TIO.putStr (renderStatus depth org snapshot)
+  TIO.putStr (renderStatus depth snapshot)

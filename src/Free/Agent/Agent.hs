@@ -1,5 +1,4 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
@@ -80,7 +79,7 @@ runAgent :: Agent s -> [Post Text Text] -> IO [Post Text Text]
 runAgent _ [] = pure []
 runAgent agent@(birth, Channel commit' _) (first : rest) = do
   born <- runK birth first
-  committed <- foldM (\channel post_ -> runK commit' (channel, post_)) born rest
+  committed <- foldM (curry (runK commit')) born rest
   snd <$> drainAgent agent committed
 
 -- | A one-delivery agent from a batched IO action. The first emit returns

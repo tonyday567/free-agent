@@ -52,7 +52,6 @@ import Control.Applicative ((<|>))
 import Control.Concurrent (Chan, MVar, forkIO, modifyMVar, newChan, newEmptyMVar, newMVar, putMVar, readChan, readMVar, writeChan)
 import Control.Exception (AsyncException, IOException, SomeException, catch, displayException, fromException, onException, throwIO, try)
 import Control.Monad (foldM, forM_, unless, void, when)
-import Data.Aeson (FromJSON (parseJSON), decodeStrict, withObject, (.:!))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC8
 import Data.ByteString.Lazy qualified as BL
@@ -497,13 +496,24 @@ data RunReport = RunReport
     reportExitReason :: Maybe Text
   }
 
-instance FromJSON RunReport where
-  parseJSON = withObject "backend run report" $ \object ->
-    RunReport
-      <$> object .:! "session_id"
-      <*> (fromMaybe False <$> object .:! "partial")
-      <*> (fromMaybe False <$> object .:! "interrupted")
-      <*> object .:! "turn_exit_reason"
+decodeRunReport :: BS.ByteString -> Maybe RunReport
+decodeRunReport bytes = case decodeJson bytes of
+  Right (JObject fields) ->
+    Just
+      ( RunReport
+          (reportText "session_id" fields)
+          (fromMaybe False (reportBool "partial" fields))
+          (fromMaybe False (reportBool "interrupted" fields))
+          (reportText "turn_exit_reason" fields)
+      )
+  _ -> Nothing
+  where
+    reportText key fields = case lookup key fields of
+      Just (JString value) -> Just value
+      _ -> Nothing
+    reportBool key fields = case lookup key fields of
+      Just (JBool value) -> Just value
+      _ -> Nothing
 
 runProcess :: Cli -> SessionState -> Active -> BackendRequest -> IO BackendOutcome
 runProcess cli state turn request = do
@@ -612,7 +622,7 @@ readRunReport path = do
   result <- try @IOException (BS.readFile path)
   pure $ case result of
     Left _ -> (Nothing, Nothing)
-    Right bytes -> (Just (TE.decodeUtf8 bytes), decodeStrict bytes)
+    Right bytes -> (Just (TE.decodeUtf8 bytes), decodeRunReport bytes)
 
 emitText :: SessionState -> OutputChannel -> Text -> IO ()
 emitText state channel text =

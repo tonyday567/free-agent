@@ -69,12 +69,13 @@ library
     Free.Agent.Protocol
     Free.Agent.Query
     Free.Agent.Refresh
+    Free.Agent.Seat.Backend
+    Free.Agent.Seat.Runtime
     Free.Agent.StdPorts
     Free.Agent.Usage
     Free.Agent.Wake
 
   build-depends:
-    aeson >=2.2 && <3,
     base >=4.20 && <5,
     bus-flow >=0.1 && <0.2,
     bytestring >=0.11 && <0.13,
@@ -150,11 +151,7 @@ executable free-agent
   hs-source-dirs: app
   main-is: free-agent.hs
   ghc-options: -threaded
-  other-modules:
-    Paths_free_agent
-    Seat.Backend
-    Seat.Runtime
-
+  other-modules: Paths_free_agent
   autogen-modules: Paths_free_agent
   build-depends:
     base >=4.20 && <5,
@@ -174,7 +171,6 @@ executable free-agent-backend-conformance
   default-language: GHC2024
   hs-source-dirs: app
   main-is: backend-conformance.hs
-  other-modules: Seat.Backend
   ghc-options: -threaded
   build-depends:
     base >=4.20 && <5,

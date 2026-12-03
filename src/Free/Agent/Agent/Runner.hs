@@ -2,6 +2,10 @@
 
 -- | Generic batch-driven agent seat loop for the free-agent bus.
 --
+-- This is the older Turn-based adapter runtime retained for its callers and
+-- oracle regime. Executable Backend seats use Free.Agent.Seat.Runtime, whose
+-- active-batch and transcript evidence owns crash recovery.
+--
 -- Watches ROOT/log.jsonl for posts addressed to NAME(s), presents each drained
 -- mail batch to the supplied handler in one turn, and writes the returned
 -- explicit post acts. A completed turn writes a transaction marker before the

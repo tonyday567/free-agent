@@ -1,10 +1,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Backend acts at the seat boundary: drain events and retain transcript
--- evidence. Raw final reply output remains local seat output.
-module Seat.Backend
-  ( runBackendTurn,
-    drainBackend,
+-- evidence.
+module Free.Agent.Seat.Backend
+  ( drainBackend,
     appendBackendTranscript,
   )
 where
@@ -18,14 +17,6 @@ import Free.Agent.Backend
 import Free.Agent.Cli (TranscriptOutcome (..), TranscriptRecord (..), encodeTranscriptLine)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath (takeDirectory)
-
--- | Send one request and drain its outputs through the single terminal event.
-runBackendTurn :: Session -> BackendRequest -> IO (Either SendError ([BackendOutput], BackendOutcome))
-runBackendTurn session request = do
-  accepted <- sendSession session request
-  case accepted of
-    Left err -> pure (Left err)
-    Right () -> Right <$> drainBackend session
 
 -- | Read output events until 'Settled'. Output is never treated as an outcome.
 drainBackend :: Session -> IO ([BackendOutput], BackendOutcome)

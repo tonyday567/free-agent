@@ -24,7 +24,6 @@ import Axioma.Common (assert, mkPost, tempRoot)
 import Circuit.Parser.Framing (decodeRow)
 import Circuit.Post (Post (..), PostId)
 import Circuit.Shared (stamp, stamped)
-import Free.Agent.Mark (Mark (..), markGlyph)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (SomeException, fromException, throwIO, try)
 import Control.Monad (unless, void)
@@ -46,6 +45,7 @@ import Free.Agent.Delivery
     awaitTurn,
     newDeliveryGrant,
   )
+import Free.Agent.Mark (Mark (..), markGlyph)
 import System.Directory (doesDirectoryExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.Timeout (timeout)

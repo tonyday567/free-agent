@@ -19,8 +19,8 @@ import Free.Agent.Backend
 import Free.Agent.Bus (postLocal, readLogStrict)
 import Free.Agent.Bus.File (readCursor, readTransaction, writeCursor, writeTransaction)
 import Free.Agent.Protocol (ResultKind (..), defaultProtocol, resultWord)
+import Free.Agent.Seat.Backend (appendBackendTranscript)
 import Options.Applicative
-import Seat.Backend (appendBackendTranscript, drainBackend, runBackendTurn)
 import System.Directory (createDirectoryIfMissing, doesFileExist, getCurrentDirectory)
 import System.Environment (getEnv, setEnv)
 import System.Exit (exitFailure)
@@ -129,7 +129,7 @@ execute client root = do
   require "cancel act starts its own input" (accepted == Right ())
   waitForFile cancelMark
   won <- cancelSession session
-  (_, cancelOutcome) <- drainBackend session
+  (_, cancelOutcome) <- drainLogged root name session
   ended <- getCurrentTime
   appendBackendTranscript transcript (snd (stamp cancelCause)) started ended Nothing cancelOutcome
   require "cancel follows the declared cancellation capability" $
@@ -143,8 +143,11 @@ execute client root = do
 
   posts <- readLogStrict (root </> "log.jsonl")
   let replies = [stamped stored | stored <- posts, from (stamped stored) == name]
-  require "raw final reply outputs stay local without inferred recipients or ancestry" $
-    null replies && length posts == 3
+  require "raw final reply outputs are logged without inferred recipients or ancestry" $
+    length replies == 2
+      && length posts == 5
+      && map body replies == ["conformance-one", "@runner: conformance-two"]
+      && all (\p -> null (to p) && null (thread p)) replies
   transaction <- readTransaction root name
   cursor <- readCursor root name
   require "two completed turns commit twice; the final cursor is exact" $
@@ -164,15 +167,27 @@ execute client root = do
         reportCursor = cursor
       }
 
+drainLogged :: FilePath -> Text -> Session -> IO ([BackendOutput], BackendOutcome)
+drainLogged root name session = go []
+  where
+    go outputs = do
+      event <- nextEvent session
+      case event of
+        Output output -> do
+          _ <- postLocal root (mkPost name [] (outputText output))
+          go (output : outputs)
+        Settled outcome -> pure (reverse outputs, outcome)
+
 completedTurn :: FilePath -> FilePath -> Session -> Text -> Stored -> BackendRequest -> IO ([BackendOutput], BackendOutcome)
 completedTurn root transcript session name cause request = do
   started <- getCurrentTime
-  result <- runBackendTurn session request
-  case result of
+  accepted <- sendSession session request
+  case accepted of
     Left err -> do
       require "backend accepts the scripted input" False
       error ("send refused: " <> show err)
-    Right (outputs, outcome) -> do
+    Right () -> do
+      (outputs, outcome) <- drainLogged root name session
       ended <- getCurrentTime
       appendBackendTranscript transcript (snd (stamp cause)) started ended Nothing outcome
       case outcome of

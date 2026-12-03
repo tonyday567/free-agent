@@ -28,12 +28,12 @@ module Free.Agent.Bus.Heartbeat
   )
 where
 
-import Free.Agent.Agent (Name)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
+import Free.Agent.Agent (Name)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import System.Posix.Process (getProcessID)

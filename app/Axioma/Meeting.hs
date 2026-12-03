@@ -24,7 +24,7 @@ import Free.Agent.Agent (runAgent)
 import Free.Agent.Diagram (meetingSkeleton, skeletonLabels)
 import Free.Agent.Lineage (chaseLog, dParents, lineage, valid)
 import Free.Agent.Meeting (AgentBox (..), meetLog, quoter, unchanged)
-import Free.Agent.Query (queryBody, synthBody)
+import Free.Agent.Query (queryBody, replyPosts, synthBody)
 
 meetingTopic :: IO ()
 meetingTopic = do
@@ -157,6 +157,11 @@ meetingTopic = do
       case replies of
         [reply] -> thread reply == [1] && to reply == ["b"]
         _ -> False
+    assert "replyPosts without ancestry excludes the replier and preserves other recipients" $
+      let input = mkPost "query" ["query", "other"] "prompt"
+       in case replyPosts "query" [input] [] "response" of
+            [reply] -> to reply == ["other"] && thread reply == []
+            _ -> False
     synthesisAgent <- synthBody "query" [0, 1] pure
     syntheses <- runAgent synthesisAgent inputs
     assert "B24 synthBody passes the same ancestry through to synthesis" $

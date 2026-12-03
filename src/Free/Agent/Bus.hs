@@ -25,7 +25,6 @@ module Free.Agent.Bus
   )
 where
 
-import Free.Agent.Agent (Name)
 import Circuit.Parser.Framing (RowError (..), Stored, decodeLog, encodeRow)
 import Circuit.Post (Post, PostId, deliversTo)
 import Circuit.Shared (Stamped (..), stamp, stamped)
@@ -38,6 +37,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, getCurrentTime)
+import Free.Agent.Agent (Name)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
 import System.FilePath ((<.>), (</>))

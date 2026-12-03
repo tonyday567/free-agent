@@ -31,6 +31,7 @@ module Free.Agent.Cli
   )
 where
 
+import Circuit.Parser.Json (Json (..), decodeJson)
 import Circuit.Post (Post (..), PostId, mkPost, sortNub, synthesis)
 import Control.Concurrent
   ( MVar,
@@ -45,7 +46,6 @@ import Control.Concurrent
   )
 import Control.Exception (IOException, SomeException, catch, displayException, onException, throwIO, try)
 import Control.Monad (void, when)
-import Data.Aeson (FromJSON (parseJSON), decodeStrict, withObject, (.:!))
 import Data.ByteString qualified as BS
 import Data.Char (chr, ord)
 import Data.Foldable (for_)
@@ -719,13 +719,24 @@ data SessionReport = SessionReport
     srExitReason :: Maybe Text
   }
 
-instance FromJSON SessionReport where
-  parseJSON = withObject "CLI session report" $ \o ->
-    SessionReport
-      <$> o .:! "session_id"
-      <*> (fromMaybe False <$> o .:! "partial")
-      <*> (fromMaybe False <$> o .:! "interrupted")
-      <*> o .:! "turn_exit_reason"
+decodeSessionReport :: BS.ByteString -> Maybe SessionReport
+decodeSessionReport bytes = case decodeJson bytes of
+  Right (JObject fields) ->
+    Just
+      ( SessionReport
+          (reportText "session_id" fields)
+          (fromMaybe False (reportBool "partial" fields))
+          (fromMaybe False (reportBool "interrupted" fields))
+          (reportText "turn_exit_reason" fields)
+      )
+  _ -> Nothing
+  where
+    reportText key fields = case lookup key fields of
+      Just (JString value) -> Just value
+      _ -> Nothing
+    reportBool key fields = case lookup key fields of
+      Just (JBool value) -> Just value
+      _ -> Nothing
 
 -- | Keep session bookkeeping in the raw evidence without adding it to the
 -- agent's response. A missing or malformed report yields no synthetic id.
@@ -737,7 +748,7 @@ readSessionReport path =
   catch
     ( do
         contents <- BS.readFile path
-        pure $ maybe "" reportNote (decodeStrict contents)
+        pure $ maybe "" reportNote (decodeSessionReport contents)
     )
     (\(_ :: IOException) -> pure "")
   where

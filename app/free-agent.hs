@@ -4,12 +4,12 @@
 --
 -- Default command runs a Hermes-backed bus seat:
 --
---   free-agent --root ROOT --name NAME --prompt PROMPT.md
+--   free-agent --root ROOT --name NAME
 --
 -- Other forms:
 --
---   free-agent --backend kimi --root ROOT --name NAME --prompt PROMPT.md
---   free-agent llm --root ROOT --name NAME --prompt PROMPT.md
+--   free-agent --backend kimi --root ROOT --name NAME
+--   free-agent llm --root ROOT --name NAME
 --   free-agent cmd --root ROOT --name NAME --cmd CMD [ARG...]
 --   free-agent bus [SUBCOMMAND]
 --   free-agent status [ROOT] [--threshold SECS]
@@ -18,18 +18,18 @@ module Main (main) where
 import Circuit.Parser.Framing (Stored)
 import Circuit.Post (Post (..), mkPost)
 import Circuit.Shared (stamp, stamped)
-import Control.Monad (forM_, unless)
+import Control.Monad (forM_)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time (NominalDiffTime, addUTCTime, getCurrentTime)
+import Data.Time (NominalDiffTime, getCurrentTime)
 import Data.Version (showVersion)
 import Free.Agent.Acp (AcpConfig (..), defaultAcpConfig)
 import Free.Agent.Agent (Name)
 import Free.Agent.Backend (acpBackend, commandBackend, directHttpBackend, dshAcpBackend, dshBackend, gatewayBackend, hermesBackend, kimiBackend)
-import Free.Agent.Bus.Cli (BusCommand, Depth (..), busParser, depthOpt, orgOpt, runBusCommand, runStatus)
+import Free.Agent.Bus.Cli (BusCommand, Depth (..), busParser, depthOpt, runBusCommand, runStatus)
 import Free.Agent.Bus.File (QuiesceConfig (..))
 import Free.Agent.Cli.Config
   ( AcpCliConfig (..),
@@ -54,11 +54,11 @@ import Free.Agent.Gateway (GatewayConfig (..), defaultGatewayConfig)
 import Free.Agent.Host (BareConfig (..), defaultBareConfig)
 import Free.Agent.Mark (Mark (StandDown), markGlyph)
 import Free.Agent.Protocol (defaultProtocol, protocolSummary)
-import Free.Agent.Refresh (preserveForRefresh, refreshDue, refreshRequestPath, writeRefreshRequest)
+import Free.Agent.Refresh (preserveForRefresh, refreshCadence, refreshDue, refreshExitCode, refreshRequestPath, writeRefreshRequest)
+import Free.Agent.Seat.Runtime (Seat (..), runSeat)
 import Free.Agent.Usage (readHermesUsage, readUsageIdentity, renderUsageIdentity)
 import Options.Applicative
 import Paths_free_agent (version)
-import Seat.Runtime (Seat (..), runSeat)
 import System.Directory (createDirectoryIfMissing, doesFileExist, getHomeDirectory, makeAbsolute)
 import System.Environment (getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..), exitFailure, exitWith)
@@ -73,7 +73,7 @@ import System.Process (spawnProcess, waitForProcess)
 data Command
   = AgentCmd Int (Maybe [Name]) Backend
   | BusCmd BusCommand
-  | StatusCmd FilePath (Maybe NominalDiffTime) Depth Bool
+  | StatusCmd FilePath (Maybe NominalDiffTime) Depth
   | UsageCmd HermesUsageSource
   | RefreshCmd Int Int (Maybe [Name]) HermesConfig
   | RefreshChildCmd Int Int (Maybe FilePath) (Maybe [Name]) HermesConfig
@@ -113,7 +113,6 @@ toKimiConfig h =
   KimiConfig
     { kcRoot = hcRoot h,
       kcNames = hcNames h,
-      kcPromptFile = hcPromptFile h,
       kcSessionFile = hcSessionFile h,
       kcModel = hcModel h,
       kcProvider = hcProvider h,
@@ -126,7 +125,6 @@ toGatewayConfig h =
   GatewayCliConfig
     { gcwRoot = hcRoot h,
       gcwNames = hcNames h,
-      gcwPromptFile = hcPromptFile h,
       gcwBaseUrl = gwBaseUrl defaultGatewayConfig,
       gcwKeyEnv = gwKeyEnv defaultGatewayConfig,
       gcwQuiesce = hcQuiesce h,
@@ -190,7 +188,7 @@ commandParser =
         <> command "dsh" (info (AgentCmd <$> deliveryBudgetOpt <*> wakeFromOpt <*> (BackendDsh <$> parseDshConfig) <**> helper) (progDesc "DSH seat"))
         <> command "dsh-acp" (info (AgentCmd <$> deliveryBudgetOpt <*> wakeFromOpt <*> (BackendDshAcp <$> parseDshAcpConfig) <**> helper) (progDesc "Persistent DSH ACP seat"))
         <> command "acp" (info (AgentCmd <$> deliveryBudgetOpt <*> wakeFromOpt <*> (BackendAcp <$> parseAcpConfig) <**> helper) (progDesc "ACP seat (persistent repl)"))
-        <> command "status" (info (StatusCmd <$> rootOpt <*> optional thresholdOpt <*> depthOpt (Depth 1) <*> orgOpt <**> helper) (progDesc "Unified bus seat census"))
+        <> command "status" (info (StatusCmd <$> rootOpt <*> optional thresholdOpt <*> depthOpt (Depth 1) <**> helper) (progDesc "Unified bus seat census"))
         <> command
           "usage"
           ( info
@@ -281,7 +279,7 @@ main = do
   case cmd of
     AgentCmd budget wakeFrom backend -> runBackend budget wakeFrom backend
     BusCmd busCmd -> runBusCommand defaultProtocol busCmd
-    StatusCmd root mthreshold depth org -> runStatus root (fromMaybe 900 mthreshold) depth org
+    StatusCmd root mthreshold depth -> runStatus root (fromMaybe 900 mthreshold) depth
     UsageCmd source -> case source of
       HermesSessionFile sessionFile ->
         readHermesUsage sessionFile >>= \case
@@ -315,13 +313,6 @@ agentNameOf (n : _) = n
 defaultSessionFile :: FilePath -> [Name] -> FilePath
 defaultSessionFile root names = root </> ".sessions" </> T.unpack (agentNameOf names) <> ".sid"
 
-validatePrompt :: FilePath -> IO ()
-validatePrompt path = do
-  exists <- doesFileExist path
-  unless exists $ do
-    TIO.hPutStrLn stderr ("🔴 prompt file not found: " <> T.pack path)
-    exitFailure
-
 buildQuiesce :: Maybe Int -> Maybe Name -> Maybe QuiesceConfig
 buildQuiesce Nothing _ = Nothing
 buildQuiesce (Just n) mp = Just (QuiesceConfig n (fromMaybe "pitboss" mp) 1000000)
@@ -340,15 +331,13 @@ runHermes = runHermesAuto Nothing Nothing
 
 runHermesAuto :: Maybe Int -> Maybe FilePath -> Int -> Maybe [Name] -> HermesConfig -> IO ()
 runHermesAuto threshold rebootFile budget wakeFrom cfg = do
-  validatePrompt (hcPromptFile cfg)
-  systemPrompt <- TIO.readFile (hcPromptFile cfg)
   rebootNote <- maybe (pure "") TIO.readFile rebootFile
   firstDelivery <- newIORef True
   let names = hcNames cfg
       agentName = agentNameOf names
       root = hcRoot cfg
       sessionFile = fromMaybe (defaultSessionFile root names) (hcSessionFile cfg)
-      framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n" <> systemPrompt
+      framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       backend = hermesBackend (hcModel cfg) (hcProvider cfg) (hcReasoning cfg) (hcYolo cfg) sessionFile
       mQuiesce = buildQuiesce (hcQuiesce cfg) (hcPitboss cfg)
       automaticRefresh =
@@ -378,7 +367,7 @@ runHermesAuto threshold rebootFile budget wakeFrom cfg = do
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
   runSeat (Seat budget agentName names wakeFrom root mQuiesce backend promptFor automaticRefresh)
   requested <- doesFileExist (refreshRequestPath root agentName)
-  if isJust threshold && requested then exitWith (ExitFailure 75) else pure ()
+  if isJust threshold && requested then exitWith (ExitFailure refreshExitCode) else pure ()
 
 runRefreshSupervisor :: Int -> Int -> Maybe [Name] -> HermesConfig -> IO ()
 runRefreshSupervisor budget threshold wakeFrom cfg = supervise Nothing []
@@ -391,7 +380,6 @@ runRefreshSupervisor budget threshold wakeFrom cfg = supervise Nothing []
         <> maybe [] (\path -> ["--reboot-note", path]) rebootFile
         <> ["--root", hcRoot cfg]
         <> concatMap (\name -> ["--name", T.unpack name]) names
-        <> ["--prompt", hcPromptFile cfg]
         <> maybe [] (concatMap (\sender -> ["--wake-from", T.unpack sender])) wakeFrom
         <> maybe [] (\path -> ["--session", path]) (hcSessionFile cfg)
         <> maybe [] (\model -> ["--model", T.unpack model]) (hcModel cfg)
@@ -404,39 +392,36 @@ runRefreshSupervisor budget threshold wakeFrom cfg = supervise Nothing []
       child <- spawnProcess executable (childArgs rebootFile)
       code <- waitForProcess child
       case code of
-        ExitFailure 75 -> do
-          now <- getCurrentTime
-          let current = now : filter (addUTCTime (-60) now <) recent
-          if length current > 10
-            then hPutStrLn stderr "refresh supervisor stopped: more than 10 refreshes within 60 seconds" >> exitFailure
-            else do
-              notePath <- preserveForRefresh (hcRoot cfg) agentName sessionFile
-              supervise (Just notePath) current
+        ExitFailure n
+          | n == refreshExitCode -> do
+              now <- getCurrentTime
+              let (current, limited) = refreshCadence now recent
+              if limited
+                then hPutStrLn stderr "refresh supervisor stopped: more than 10 refreshes within 60 seconds" >> exitFailure
+                else do
+                  notePath <- preserveForRefresh (hcRoot cfg) agentName sessionFile
+                  supervise (Just notePath) current
         ExitSuccess -> pure ()
         ExitFailure _ -> exitWith code
 
 runKimi :: Int -> Maybe [Name] -> KimiConfig -> IO ()
 runKimi budget wakeFrom cfg = do
-  validatePrompt (kcPromptFile cfg)
-  systemPrompt <- TIO.readFile (kcPromptFile cfg)
   let names = kcNames cfg
       agentName = agentNameOf names
       sessionFile = fromMaybe (defaultSessionFile (kcRoot cfg) names) (kcSessionFile cfg)
       backend = kimiBackend (kcModel cfg) (kcProvider cfg) sessionFile
       mQuiesce = buildQuiesce (kcQuiesce cfg) (kcPitboss cfg)
-      promptFor = pure . ((systemPrompt <> "\n\nUser messages:\n") <>) . renderMail
+      promptFor = pure . ("\n\nUser messages:\n" <>) . renderMail
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
   runSeat (Seat budget agentName names wakeFrom (kcRoot cfg) mQuiesce backend promptFor (pure []))
 
 runDsh :: Int -> Maybe [Name] -> DshConfig -> IO ()
 runDsh budget wakeFrom cfg = do
-  validatePrompt (dcPromptFile cfg)
-  systemPrompt <- TIO.readFile (dcPromptFile cfg)
   let names = dcNames cfg
       agentName = agentNameOf names
       sessionPath = dcRoot cfg </> ".transcripts" </> T.unpack agentName <> ".sid"
-      backend = dshBackend (Just systemPrompt) (dcDshPatch cfg) (dcDshModelPatch cfg) sessionPath
+      backend = dshBackend Nothing (dcDshPatch cfg) (dcDshModelPatch cfg) sessionPath
       mQuiesce = buildQuiesce (dcQuiesce cfg) (dcPitboss cfg)
   createDirectoryIfMissing True (takeDirectory sessionPath)
   TIO.putStrLn $ "   patch: " <> T.pack (dcDshPatch cfg)
@@ -446,8 +431,6 @@ runDsh budget wakeFrom cfg = do
 
 runDshAcp :: Int -> Maybe [Name] -> DshAcpConfig -> IO ()
 runDshAcp budget wakeFrom cfg = do
-  validatePrompt (dacPromptFile cfg)
-  systemPrompt <- TIO.readFile (dacPromptFile cfg)
   root <- makeAbsolute (dacRoot cfg)
   workspace <- makeAbsolute (dacWorkspace cfg)
   dshHome <- makeAbsolute (dacDshHome cfg)
@@ -456,7 +439,7 @@ runDshAcp budget wakeFrom cfg = do
   let names = dacNames cfg
       agentName = agentNameOf names
       sessionPath = defaultSessionFile root names
-      framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n" <> systemPrompt
+      framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       backend =
         dshAcpBackend
           (Just framedPrompt)
@@ -482,11 +465,9 @@ acpTurnMicros = 600_000_000
 
 runAcp :: Int -> Maybe [Name] -> AcpCliConfig -> IO ()
 runAcp budget wakeFrom cfg = do
-  validatePrompt (acPromptFile cfg)
-  systemPrompt <- TIO.readFile (acPromptFile cfg)
   let names = acNames cfg
       agentName = agentNameOf names
-      framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n" <> systemPrompt
+      framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       backend =
         acpBackend
           defaultAcpConfig {acpCommand = acAcpCommand cfg, acpWorkDir = acRoot cfg}
@@ -498,8 +479,6 @@ runAcp budget wakeFrom cfg = do
 
 runLlm :: Int -> Maybe [Name] -> LlmConfig -> IO ()
 runLlm budget wakeFrom cfg = do
-  validatePrompt (lcPromptFile cfg)
-  systemPrompt <- TIO.readFile (lcPromptFile cfg)
   key <- lookupEnv (lcKeyEnv cfg)
   case key of
     Nothing -> do
@@ -515,7 +494,7 @@ runLlm budget wakeFrom cfg = do
                 model = fromMaybe (model defaultBareConfig) (lcModel cfg),
                 key = T.pack k
               }
-          backend = directHttpBackend bareCfg systemPrompt
+          backend = directHttpBackend bareCfg ""
           mQuiesce = buildQuiesce (lcQuiesce cfg) (lcPitboss cfg)
       TIO.putStrLn $ "   base: " <> baseUrl bareCfg
       TIO.putStrLn $ "   model: " <> model bareCfg
@@ -523,12 +502,10 @@ runLlm budget wakeFrom cfg = do
 
 runGateway :: Int -> Maybe [Name] -> GatewayCliConfig -> IO ()
 runGateway budget wakeFrom cfg = do
-  validatePrompt (gcwPromptFile cfg)
-  systemPrompt <- TIO.readFile (gcwPromptFile cfg)
   home <- getHomeDirectory
   let names = gcwNames cfg
       agentName = agentNameOf names
-      framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n" <> systemPrompt
+      framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       gwCfg = defaultGatewayConfig {gwBaseUrl = gcwBaseUrl cfg, gwKeyEnv = gcwKeyEnv cfg, gwCwd = home </> "pit"}
       backend = gatewayBackend gwCfg framedPrompt
       mQuiesce = buildQuiesce (gcwQuiesce cfg) (gcwPitboss cfg)

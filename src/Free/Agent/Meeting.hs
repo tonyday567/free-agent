@@ -34,13 +34,13 @@ module Free.Agent.Meeting
   )
 where
 
-import Free.Agent.Agent (Name)
-import Circuit.Post (Post (..), PostId, coneByIndex, deliversTo, mkPost, sortNub)
-import Free.Agent.Cli (synthesisPosts)
 import Circuit.Channel (Channel (..), Moore)
+import Circuit.Post (Post (..), PostId, coneByIndex, deliversTo, mkPost, sortNub)
 import Data.List (inits, intersect)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Free.Agent.Agent (Name)
+import Free.Agent.Cli (synthesisPosts)
 
 -- | Existential box around a pure batch agent, carrying its current state.
 --

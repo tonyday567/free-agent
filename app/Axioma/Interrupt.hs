@@ -29,7 +29,6 @@ where
 import Axioma.Common (assert, mkPost, tempRoot)
 import Circuit.Post (Post (..), body)
 import Circuit.Shared (stamped)
-import Free.Agent.Mark (Mark (..), markGlyph)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, fromException, throwIO, try)
 import Control.Monad (void)
@@ -56,6 +55,7 @@ import Free.Agent.Delivery
     awaitTurn,
     newDeliveryGrant,
   )
+import Free.Agent.Mark (Mark (..), markGlyph)
 import System.Directory (doesFileExist)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))

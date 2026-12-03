@@ -21,7 +21,6 @@ module Free.Agent.Cli.Config
     parseAcpConfig,
     rootOpt,
     namesOpt,
-    promptOpt,
     sessionOpt,
     modelOpt,
     providerOpt,
@@ -59,7 +58,6 @@ data Backend
 data HermesConfig = HermesConfig
   { hcRoot :: FilePath,
     hcNames :: [Name],
-    hcPromptFile :: FilePath,
     hcSessionFile :: Maybe FilePath,
     hcModel :: Maybe Text,
     hcProvider :: Maybe Text,
@@ -73,7 +71,6 @@ data HermesConfig = HermesConfig
 data KimiConfig = KimiConfig
   { kcRoot :: FilePath,
     kcNames :: [Name],
-    kcPromptFile :: FilePath,
     kcSessionFile :: Maybe FilePath,
     kcModel :: Maybe Text,
     kcProvider :: Maybe Text,
@@ -85,7 +82,6 @@ data KimiConfig = KimiConfig
 data DshConfig = DshConfig
   { dcRoot :: FilePath,
     dcNames :: [Name],
-    dcPromptFile :: FilePath,
     dcDshPatch :: FilePath,
     dcDshModelPatch :: Maybe FilePath,
     dcQuiesce :: Maybe Int,
@@ -98,7 +94,6 @@ data DshConfig = DshConfig
 data DshAcpConfig = DshAcpConfig
   { dacRoot :: FilePath,
     dacNames :: [Name],
-    dacPromptFile :: FilePath,
     dacDshPatch :: FilePath,
     dacDshModelPatch :: Maybe FilePath,
     dacDshHome :: FilePath,
@@ -111,7 +106,6 @@ data DshAcpConfig = DshAcpConfig
 data LlmConfig = LlmConfig
   { lcRoot :: FilePath,
     lcNames :: [Name],
-    lcPromptFile :: FilePath,
     lcModel :: Maybe Text,
     lcBaseUrl :: Text,
     lcKeyEnv :: String,
@@ -133,7 +127,6 @@ data CommandConfig = CommandConfig
 data GatewayCliConfig = GatewayCliConfig
   { gcwRoot :: FilePath,
     gcwNames :: [Name],
-    gcwPromptFile :: FilePath,
     gcwBaseUrl :: Text,
     gcwKeyEnv :: String,
     gcwQuiesce :: Maybe Int,
@@ -146,7 +139,6 @@ data GatewayCliConfig = GatewayCliConfig
 data AcpCliConfig = AcpCliConfig
   { acRoot :: FilePath,
     acNames :: [Name],
-    acPromptFile :: FilePath,
     -- | The ACP executable (default @kimi@; invoked as @kimi acp@).
     acAcpCommand :: FilePath,
     acQuiesce :: Maybe Int,
@@ -163,7 +155,6 @@ defaultLlmConfig =
   LlmConfig
     { lcRoot = "bus/",
       lcNames = [],
-      lcPromptFile = "",
       lcModel = Nothing,
       lcBaseUrl = "https://api.deepseek.com/v1",
       lcKeyEnv = "DEEPSEEK_API_KEY",
@@ -196,15 +187,6 @@ namesOpt =
             <> metavar "NAME"
             <> help "Subscriber name (repeatable)"
         )
-    )
-
-promptOpt :: Parser FilePath
-promptOpt =
-  strOption
-    ( long "prompt"
-        <> short 'p'
-        <> metavar "PROMPT.md"
-        <> help "System prompt markdown file"
     )
 
 sessionOpt :: Parser (Maybe FilePath)
@@ -294,7 +276,6 @@ parseHermesConfig =
   HermesConfig
     <$> rootOpt
     <*> namesOpt
-    <*> promptOpt
     <*> sessionOpt
     <*> modelOpt
     <*> providerOpt
@@ -310,7 +291,6 @@ parseDshConfig =
   DshConfig
     <$> rootOpt
     <*> namesOpt
-    <*> promptOpt
     <*> dshPatchOpt
     <*> optional dshModelPatchOpt
     <*> quiesceOpt
@@ -334,7 +314,6 @@ parseDshAcpConfig =
   DshAcpConfig
     <$> rootOpt
     <*> namesOpt
-    <*> promptOpt
     <*> dshPatchOpt
     <*> optional dshModelPatchOpt
     <*> dshHomeOpt
@@ -372,7 +351,6 @@ parseLlmConfig =
   LlmConfig
     <$> rootOpt
     <*> namesOpt
-    <*> promptOpt
     <*> modelOpt
     <*> baseUrlOpt
     <*> keyEnvOpt
@@ -455,7 +433,6 @@ parseAcpConfig =
   AcpCliConfig
     <$> rootOpt
     <*> namesOpt
-    <*> promptOpt
     <*> acpCmdOpt
     <*> quiesceOpt
     <*> pitbossOpt

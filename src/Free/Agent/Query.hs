@@ -36,7 +36,7 @@ replyPosts who ins ids reply =
     (_, r) | T.null r -> []
     (Nothing, _) -> []
     (Just lastIn, r) ->
-      let to' = from lastIn : filter (/= who) (to lastIn)
+      let to' = filter (/= who) (from lastIn : to lastIn)
        in case listToMaybe (reverse ids) of
             Just parentId -> [replyTo who parentId lastIn r]
             Nothing -> [mkPost who to' r]

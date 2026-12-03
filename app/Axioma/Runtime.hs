@@ -18,7 +18,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Free.Agent.Bus (postLocal, readLogStrict)
-import Free.Agent.Bus.File (readCursor, readTransaction, writeCursor)
+import Free.Agent.Bus.File (readCursor, readTransaction, writeCursor, writeTransaction)
 import Free.Agent.Bus.Heartbeat (HbState (..), readHeartbeat)
 import Free.Agent.Mark (Mark (..), markGlyph)
 import Free.Agent.Wake (quarantinePath, quarantinedPosts)
@@ -60,8 +60,6 @@ kimiArgs root name =
     T.unpack name,
     "--backend",
     "kimi",
-    "--prompt",
-    root </> "prompt.md",
     "--session",
     root </> ".sessions" </> T.unpack name <> ".sid"
   ]
@@ -71,7 +69,6 @@ writeSeat root name source = do
   let bin = root </> "bin"
   createDirectoryIfMissing True bin
   createDirectoryIfMissing True (root </> ".sessions")
-  TIO.writeFile (root </> "prompt.md") "Runtime witness seat."
   TIO.writeFile (root </> "bin" </> "kimi") source
   setFileMode (root </> "bin" </> "kimi") 0o755
   writeCursor root name 0
@@ -168,7 +165,6 @@ runB17Trial bin trial = do
       calls = root </> "calls"
       transcript = root </> ".transcripts" </> "seat.jsonl"
   TIO.writeFile (root </> "log.jsonl") ""
-  TIO.writeFile (root </> "prompt.md") "B17 synchronized same-name witness."
   TIO.writeFile participant $
     "#!/bin/sh\nprintf 'call\\n' >> '"
       <> T.pack calls
@@ -252,7 +248,7 @@ b17TrialClosed :: B17Trial -> Bool
 b17TrialClosed result =
   b17Calls result == 1
     && b17Rows result == 1
-    && b17Replies result == 0
+    && b17Replies result == 1
     && b17Notices result == 1
     && b17Exits result == [0, 0]
     && b17Transaction result == Just 1
@@ -262,6 +258,33 @@ b17TrialClosed result =
 runtimeTopic :: IO ()
 runtimeTopic = do
   putStrLn "live Backend-seat settlement"
+
+  -- Seats, including a supervised refresh child, need no system-prompt file.
+  -- The removed flags fail at parsing rather than becoming backend input.
+  do
+    bin <- seatBinary
+    helpRuns <-
+      forM [[], ["cmd"], ["dsh"], ["dsh-acp"], ["llm"], ["acp"], ["refresh"], ["refresh-child"]] $ \args ->
+        readProcessWithExitCode bin (args <> ["--help"]) ""
+    let helpText = T.pack (concatMap (\(_, out, err) -> out <> err) helpRuns)
+    assert "seat and refresh help expose no system-prompt file option" $
+      all (\(code, _, _) -> code == ExitSuccess) helpRuns
+        && not ("--prompt" `T.isInfixOf` helpText || "PROMPT.md" `T.isInfixOf` helpText)
+    root <- tempRoot "free-agent-no-prompt"
+    legacyRuns <-
+      forM ["--prompt", "-p"] $ \flag ->
+        readProcessWithExitCode bin ["--root", root, "--name", "seat", flag, root </> "missing-prompt.md"] ""
+    seatLog <- doesFileExist (root </> "log.jsonl")
+    assert "legacy prompt flags are rejected without creating a seat" $
+      all (\(code, _, _) -> code /= ExitSuccess) legacyRuns && not seatLog
+    (refreshCode, _, refreshErr) <-
+      readProcessWithExitCode
+        bin
+        ["refresh", "--root", root, "--name", "seat", "--quiesce", "1"]
+        ""
+    assert ("refresh and its child start without a prompt file" <> if refreshCode == ExitSuccess then "" else ": " <> refreshErr) $
+      refreshCode == ExitSuccess
+    removePathForcibly root
 
   -- Default allow remains compatible: no wake restriction flag, one ordinary
   -- sender, one backend invocation.
@@ -275,6 +298,33 @@ runtimeTopic = do
     cursor <- readCursor root "seat"
     assert ("default wake policy exits cleanly" <> if code == ExitSuccess then "" else ": " <> err) $
       code == ExitSuccess && length calls == 1 && cursor == 2
+    removePathForcibly root
+
+  -- A threaded post is public evidence, not proof that this delivery ran.
+  -- In particular, an agent's independent publication must not make a later
+  -- input ambiguous when no active marker or settled transcript exists.
+  do
+    root <- tempRoot "free-agent-runtime-independent-publication"
+    writeSeat root "seat" (successSource root "after-independent-publication")
+    cause <- postLocal root (mkPost "human" ["seat"] "work beside an independent publication")
+    _ <-
+      postLocal
+        root
+        (mkPost "seat" ["human"] "independent earlier publication")
+          { thread = [snd (stamp cause)]
+          }
+    _ <- postLocal root (mkPost "runner" ["seat"] (markGlyph Landed))
+    (code, _, err) <- runKimi root "seat"
+    calls <- T.lines <$> callLog root
+    posts <- logPosts root
+    cursor <- readCursor root "seat"
+    transaction <- readTransaction root "seat"
+    assert ("an independent threaded publication does not block delivery" <> if code == ExitSuccess then "" else ": " <> err) $
+      code == ExitSuccess
+        && length calls == 1
+        && cursor == 3
+        && transaction == Just 1
+        && not (any (\p -> from p == "seat" && "ambiguous recovery" `T.isInfixOf` body p) posts)
     removePathForcibly root
 
   -- A restricted receiver quarantines a disallowed sender without invoking or
@@ -339,14 +389,15 @@ runtimeTopic = do
       admittedActive <- doesFileExist active
       admittedPosts <- logPosts root
       emptyQuarantine <- runBus bin root "quarantined" ["seat"]
-      assert "explicit admission delivers the stored post once without cursor regression or raw publication" $
+      assert "explicit admission delivers once and logs both outputs without an audience" $
         admitCode == ExitSuccess
           && length admittedCalls == 2
           && admittedCursor == 2
           && admittedTransaction == Just 2
           && length (filter (not . T.null) (T.lines admittedTranscript)) == 2
           && not admittedActive
-          && length admittedPosts == 2
+          && length admittedPosts == 4
+          && length [p | p <- admittedPosts, from p == "seat", null (to p), null (thread p)] == 2
           && emptyQuarantine == (ExitSuccess, "", "")
           && T.null (T.pack admitErr)
 
@@ -386,8 +437,8 @@ runtimeTopic = do
         && not active
     removePathForcibly root
 
-  -- Channel and multi-sender input supplies no implicit audience or ancestry.
-  -- A deliberate bus-post act chooses both; raw final prose remains local.
+  -- Multi-sender input supplies no implicit audience or ancestry. A deliberate
+  -- bus-post act chooses both; raw reply output stays unaddressed.
   do
     root <- tempRoot "free-agent-runtime-audience"
     bin <- seatBinary
@@ -400,26 +451,27 @@ runtimeTopic = do
                   ]
               )
     writeSeat root "ops" source
-    _ <- postLocal root (mkPost "tony" [] "channel question") {channel = Just "ops"}
+    _ <- postLocal root (mkPost "tony" ["ops"] "channel question")
     _ <- postLocal root (mkPost "alex" ["ops"] "direct question")
     _ <- postLocal root (mkPost "runner" ["ops"] (markGlyph Landed))
     (code, _, err) <- runKimi root "ops"
     posts <- logPosts root
     let replies = [p | p <- posts, from p == "ops", not (null (to p))]
+        outputs = [p | p <- posts, from p == "ops", null (to p)]
     transcript <- TIO.readFile (root </> ".transcripts" </> "ops.jsonl")
-    assert ("channel/multi-sender seat exits cleanly" <> if code == ExitSuccess then "" else ": " <> err) $
+    assert ("multi-sender seat exits cleanly" <> if code == ExitSuccess then "" else ": " <> err) $
       code == ExitSuccess
-    assert "explicit bus post chooses its audience and ancestry; raw reply prose stays local" $
-      case replies of
-        [reply] ->
-          channel reply == Nothing
-            && to reply == ["tony", "alex"]
+    assert "explicit bus post chooses its audience and ancestry; raw reply output stays unaddressed" $
+      case (replies, outputs) of
+        ([reply], [output]) ->
+          to reply == ["tony", "alex"]
             && thread reply == [1]
             && body reply == "intentional report"
             && deliversTo reply ["tony"]
             && deliversTo reply ["alex"]
-            && length posts == 4
-            && not (any ((== "@tony: raw local reply") . body) posts)
+            && null (thread output)
+            && "@tony: raw local reply" `T.isInfixOf` body output
+            && length posts == 5
             && "@tony: raw local reply" `T.isInfixOf` transcript
         _ -> False
     removePathForcibly root
@@ -446,6 +498,7 @@ runtimeTopic = do
     sid <- T.strip <$> TIO.readFile (root </> ".sessions" </> "seat.sid")
     cursor <- readCursor root "seat"
     posts <- logPosts root
+    let outputs = [p | p <- posts, from p == "seat", null (to p), null (thread p)]
     assert ("stale recovery exits cleanly" <> if code == ExitSuccess then "" else ": " <> err) $
       code == ExitSuccess
     assert "stale recovery makes one resumed refusal and one fresh success" $
@@ -453,10 +506,11 @@ runtimeTopic = do
         && case calls of
           [resumed, fresh] -> "-r old-sid" `T.isInfixOf` resumed && not ("-r old-sid" `T.isInfixOf` fresh)
           _ -> False
-    assert "stale recovery rotates the sid and commits the recovered turn without a raw reply post" $
+    assert "stale recovery rotates the sid and logs both attempts without an audience" $
       sid == "new-sid"
         && cursor == 2
-        && not (any (\p -> from p == "seat" && body p == "recovered") posts)
+        && length outputs == 2
+        && any (\p -> "recovered" `T.isInfixOf` body p) outputs
     removePathForcibly root
 
   -- Interruption leaves the batch unsettled. A later explicit launch is the
@@ -481,6 +535,30 @@ runtimeTopic = do
       secondCode == ExitSuccess
         && length calls == 2
         && not ("ambiguous recovery" `T.isInfixOf` content)
+    removePathForcibly root
+
+  -- A terminal skip can commit its transaction and cursor, then crash before
+  -- removing the active marker. Startup must clear only that committed marker;
+  -- leaving it would make every later batch fail the exclusive active claim.
+  do
+    root <- tempRoot "free-agent-runtime-committed-active"
+    writeSeat root "seat" (successSource root "after-committed-active")
+    _ <- postLocal root (mkPost "human" ["seat"] "terminal batch committed before crash")
+    TIO.writeFile (root </> ".active-seat") "[0]"
+    writeTransaction root "seat" 1
+    _ <- postLocal root (mkPost "human" ["seat"] "mail after the committed terminal batch")
+    _ <- postLocal root (mkPost "runner" ["seat"] (markGlyph Landed))
+    (code, _, err) <- runKimi root "seat"
+    calls <- T.lines <$> callLog root
+    posts <- logPosts root
+    cursor <- readCursor root "seat"
+    active <- doesFileExist (root </> ".active-seat")
+    assert ("startup reconciles a committed active marker without blocking later mail" <> if code == ExitSuccess then "" else ": " <> err) $
+      code == ExitSuccess
+        && length calls == 1
+        && cursor == 3
+        && not active
+        && not (any (\p -> from p == "seat" && "ambiguous recovery" `T.isInfixOf` body p) posts)
     removePathForcibly root
 
   -- Kill the seat after the child starts but before any Backend outcome.
@@ -533,27 +611,27 @@ runtimeTopic = do
     (firstCode, _, _) <- runKimi root "seat"
     firstCalls <- T.lines <$> callLog root
     firstPosts <- logPosts root
-    let firstReplies = [p | p <- firstPosts, from p == "seat", body p == "raw-local-once"]
+    let firstReplies = [p | p <- firstPosts, from p == "seat", null (to p), null (thread p), "raw-local-once" `T.isInfixOf` body p]
     firstCursor <- readCursor root "seat"
     removeDirectory (root </> ".transaction-seat")
     (secondCode, _, _) <- runKimi root "seat"
     secondCalls <- T.lines <$> callLog root
     secondPosts <- logPosts root
-    let secondReplies = [p | p <- secondPosts, from p == "seat", body p == "raw-local-once"]
-    assert "forced post-turn crash leaves raw output local and no cursor" $
+    let secondReplies = [p | p <- secondPosts, from p == "seat", null (to p), null (thread p), "raw-local-once" `T.isInfixOf` body p]
+    assert "forced post-turn crash retains unaddressed output and no cursor" $
       firstCode /= ExitSuccess
         && length firstCalls == 1
-        && null firstReplies
+        && length firstReplies == 1
         && firstCursor == 0
-    assert "ambiguous restart does not manufacture publication or repeat invocation" $
+    assert "ambiguous restart retains the original output without repeating invocation" $
       secondCode == ExitSuccess
         && length secondCalls == 1
-        && null secondReplies
+        && length secondReplies == 1
         && any (\p -> from p == "seat" && "ambiguous recovery" `T.isInfixOf` body p) secondPosts
     removePathForcibly root
 
   -- Terminal evidence is not optional: if its append fails, settlement stops
-  -- and the surviving active marker prevents a replay. Raw output stays local.
+  -- and the surviving active marker prevents a replay. Raw output remains logged.
   do
     root <- tempRoot "free-agent-runtime-transcript-crash"
     writeSeat root "seat" (successSource root "raw-local")
@@ -570,10 +648,10 @@ runtimeTopic = do
     cursor <- readCursor root "seat"
     transaction <- readTransaction root "seat"
     content <- TIO.readFile (root </> "log.jsonl")
-    assert "failed transcript evidence leaves raw output local and a dead heartbeat" $
+    assert "failed transcript evidence retains unaddressed raw output and a dead heartbeat" $
       firstCode /= ExitSuccess
         && length firstCalls == 1
-        && not (any (\p -> from p == "seat" && body p == "raw-local") firstPosts)
+        && any (\p -> from p == "seat" && null (to p) && null (thread p) && "raw-local" `T.isInfixOf` body p) firstPosts
         && fmap (\(state, _, _) -> state) heartbeat == Just Dead
     assert "missing terminal evidence recovers as ambiguous without another invocation" $
       secondCode == ExitSuccess
@@ -640,7 +718,7 @@ runtimeTopic = do
         && length calls == 3
         && cursor == 2
         && transaction == Just 1
-        && not (any (\p -> from p == "seat" && body p == "recovered") posts)
+        && any (\p -> from p == "seat" && null (to p) && null (thread p) && "recovered" `T.isInfixOf` body p) posts
     removePathForcibly root
 
   -- Startup and spawn availability are environment failures, not fabricated
@@ -652,7 +730,7 @@ runtimeTopic = do
     (startupCode, _, startupErr) <-
       readProcessWithExitCode
         bin
-        ["acp", "--root", root, "--name", "seat", "--prompt", root </> "prompt.md", "--acp-cmd", root </> "missing-acp"]
+        ["acp", "--root", root, "--name", "seat", "--acp-cmd", root </> "missing-acp"]
         ""
     startupLog <- doesFileExist (root </> "log.jsonl")
     assert "backend startup failure is a loud non-zero diagnostic before the tail loop" $
@@ -664,7 +742,7 @@ runtimeTopic = do
     (code, _, _) <-
       readProcessWithExitCode
         bin
-        ["cmd", "--root", root, "--name", "seat", "--prompt", root </> "prompt.md", "--cmd", root </> "missing-command"]
+        ["cmd", "--root", root, "--name", "seat", "--cmd", root </> "missing-command"]
         ""
     cursor <- readCursor root "seat"
     transaction <- readTransaction root "seat"
@@ -738,7 +816,7 @@ runtimeTopic = do
     assert "active-watcher failure keeps an unaddressed notice and stdout/stderr tails" $
       case notices of
         [notice] ->
-          channel notice == Nothing
+          null (to notice)
             && "\"outcome\":\"failed\"" `T.isInfixOf` transcript
             && "\"exit_code\":3" `T.isInfixOf` transcript
             && "STDOUT-TAIL-MARKER" `T.isInfixOf` transcript
@@ -747,7 +825,7 @@ runtimeTopic = do
     removePathForcibly root
 
   -- Two already-ready processes with one name race the same input. A trial
-  -- fails on duplicate compute; raw output cannot publish or wake a receiver.
+  -- fails on duplicate compute; raw output is unaddressed and wakes no receiver.
   -- Twenty bounded trials retain every per-trial root and measurement.
   do
     bin <- seatBinary
@@ -759,5 +837,5 @@ runtimeTopic = do
         result <- runB17Trial bin trial
         putStrLn (renderB17Trial trial result)
         pure result
-    assert "B17 synchronized same-name trials allow one invocation, row, no raw reply, and settlement" $
+    assert "B17 synchronized same-name trials allow one invocation, row, unaddressed reply, and settlement" $
       all b17TrialClosed results

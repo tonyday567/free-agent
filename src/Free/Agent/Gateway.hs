@@ -35,7 +35,6 @@ module Free.Agent.Gateway
   )
 where
 
-import Free.Agent.StdPorts (frameAgent, sseMarks)
 import Circuit.Channel (Channel (..), Moore)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Exception (throwIO)
@@ -47,6 +46,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8)
 import Free.Agent.Host (BodyMode (..), Host (..))
+import Free.Agent.StdPorts (frameAgent, sseMarks)
 import Network.HTTP.Client
 import Network.HTTP.Types (RequestHeaders, statusCode)
 import System.Environment (lookupEnv)

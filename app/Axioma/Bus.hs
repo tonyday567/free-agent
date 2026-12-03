@@ -1,5 +1,4 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE PatternSynonyms #-}
 
 -- | File-log, CLI, and runtime witnesses.
 module Axioma.Bus
@@ -9,7 +8,7 @@ where
 
 import Axioma.Common (assert, mkPost, tempRoot)
 import Circuit.Parser.Framing (RowError (..), Stored, decodeRow)
-import Circuit.Post (Post (..), PostId, deliversTo, mkChannelPost, watch)
+import Circuit.Post (Post (..), PostId, deliversTo, watch)
 import Circuit.Shared (Stamped (..), stamp, stamped)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, bracket, evaluate, try)
@@ -26,7 +25,7 @@ import Free.Agent.Agent (PureAgent, cellToAgent, loop, tape)
 import Free.Agent.Agent.Runner (runAgentLoop)
 import Free.Agent.Bus (decodeLogStrict, postLocal, readFileStrict)
 import Free.Agent.Bus.Claim (claimTask, listClaims)
-import Free.Agent.Bus.Cli (BusCommand (..), Depth (..), SeatCircle (..), Since (..), addressConflict, applyPostFlags, busParser, checkThreadId, readyPosts, readyWarnings, runBusCommand, runStatus, seatCircle)
+import Free.Agent.Bus.Cli (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyThreadFlag, busParser, checkThreadId, readyPosts, readyWarnings, runBusCommand, runStatus, seatCircle)
 import Free.Agent.Bus.File (QuiesceConfig (..), readCursor, readTransaction, writeCursor, writeTransaction)
 import Free.Agent.Bus.Heartbeat (HbState (..), hbPath, parseHb, readHeartbeat, writeHeartbeat)
 import Free.Agent.Delivery (Invocation (..), Turn, TurnResult (..), deliverTo, newDeliveryGrant, replyAct)
@@ -38,9 +37,9 @@ import System.Directory (doesFileExist, removePathForcibly)
 import System.Environment (getExecutablePath, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
-import System.IO (IOMode (WriteMode), hClose, hFlush, stdout, withFile)
+import System.IO (IOMode (WriteMode), hClose, hFlush, hGetLine, stdout, withFile)
 import System.Posix.Process (getProcessID)
-import System.Process (CreateProcess (..), createProcess, getPid, proc, readProcessWithExitCode, terminateProcess, waitForProcess)
+import System.Process (CreateProcess (..), StdStream (CreatePipe), createProcess, getPid, proc, readProcessWithExitCode, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 
 parseTimeText :: Text -> Maybe UTCTime
@@ -58,13 +57,13 @@ runTestAgent agentName names root mQuiesce handle = do
   grant <- newDeliveryGrant 100
   runAgentLoop agentName names root mQuiesce grant handle
 
-captureStatus :: FilePath -> Bool -> Depth -> IO Text
-captureStatus root org depth = do
+captureStatus :: FilePath -> Depth -> IO Text
+captureStatus root depth = do
   hFlush stdout
   bracket (hDuplicate stdout) restore $ \_ -> do
     withFile (root </> "status.out") WriteMode $ \h -> do
       hDuplicateTo h stdout
-      runStatus root 0 depth org
+      runStatus root 0 depth
       hFlush stdout
     readFileStrict (root </> "status.out")
   where
@@ -87,8 +86,8 @@ busTopic = do
   -------------------------------------------------------------------------
   putStrLn "bus malformed-row decode"
   do
-    let line0 = "{\"id\":0,\"ts\":\"2026-11-12T05:00:00\",\"from\":\"a\",\"channel\":null,\"to\":[\"b\"],\"thread\":[],\"body\":\"hi\"}\n"
-        bad = "{\"id\":1,\"ts\":\"2026-08-07T01:01:14.369092+00:00\",\"from\":\"a\",\"channel\":null,\"to\":[\"b\"],\"thread\":[],\"body\":\"x\"}\n"
+    let line0 = "{\"id\":0,\"ts\":\"2026-11-12T05:00:00\",\"from\":\"a\",\"to\":[\"b\"],\"thread\":[],\"body\":\"hi\"}\n"
+        bad = "{\"id\":1,\"ts\":\"2026-08-07T01:01:14.369092+00:00\",\"from\":\"a\",\"to\":[\"b\"],\"thread\":[],\"body\":\"x\"}\n"
     assert "a clean log decodes as one post" $
       case decodeLogStrict line0 of
         Right [_] -> True
@@ -103,7 +102,7 @@ busTopic = do
     -- The CLI refuses loudly: a malformed row exits non-zero rather than
     -- masquerading as an empty inbox (the B12 failure the probe showed).
     cliRoot <- tempRoot "free-agent-b12-cli"
-    TIO.writeFile (cliRoot </> "log.jsonl") ("{\"id\":0,\"ts\":\"BROKEN\",\"from\":\"a\",\"channel\":null,\"to\":[\"b\"],\"thread\":[],\"body\":\"x\"}\n")
+    TIO.writeFile (cliRoot </> "log.jsonl") ("{\"id\":0,\"ts\":\"BROKEN\",\"from\":\"a\",\"to\":[\"b\"],\"thread\":[],\"body\":\"x\"}\n")
     refused <- try @SomeException (runBusCommand defaultProtocol (ReadCommand cliRoot ["b"] (Just (SinceId 0)) Nothing (Depth 2)))
     assert "a malformed row makes bus read exit non-zero" (isLeft refused)
     removePathForcibly cliRoot
@@ -209,6 +208,28 @@ busTopic = do
     removePathForcibly busRoot
     removePathForcibly badRoot
 
+  putStrLn "bus watch flushes addressed rows to a pipe"
+  do
+    root <- tempRoot "free-agent-watch-pipe"
+    TIO.writeFile (root </> "log.jsonl") ""
+    freeAgentBin <- seatBinary
+    (_, Just pipe, _, handle) <-
+      createProcess
+        (proc freeAgentBin ["bus", "watch", "--root", root, "repl"])
+          { std_out = CreatePipe
+          }
+    threadDelay 200_000
+    _ <- postLocal root (mkPost "alice" ["repl"] "watched")
+    line <- timeout 5_000_000 (hGetLine pipe)
+    terminateProcess handle
+    _ <- waitForProcess handle
+    hClose pipe
+    assert "watch emits and flushes an addressed post to its pipe" $
+      case line of
+        Just row -> "watched" `T.isInfixOf` T.pack row
+        Nothing -> False
+    removePathForcibly root
+
   -------------------------------------------------------------------------
   -- Heartbeat evidence maps to the six status circles.
   -------------------------------------------------------------------------
@@ -259,7 +280,7 @@ busTopic = do
     removePathForcibly root
 
   -------------------------------------------------------------------------
-  -- One status snapshot drives census, plain rows, and Org groups.
+  -- One status snapshot drives census, rows, and raw evidence.
   -------------------------------------------------------------------------
   putStrLn "bus unified status"
   do
@@ -289,37 +310,31 @@ busTopic = do
       ("idle " <> T.pack (iso8601Show (addUTCTime (-7200) now)) <> " " <> T.pack (show pid) <> "\n")
     before <- readFileStrict (root </> "log.jsonl")
     cursorBefore <- readCursor root "busy"
-    plain <- captureStatus root False (Depth 1)
-    org <- captureStatus root True (Depth 1)
-    census <- captureStatus root True (Depth 0)
-    detailed <- captureStatus root False (Depth 2)
+    plain <- captureStatus root (Depth 1)
+    census <- captureStatus root (Depth 0)
+    detailed <- captureStatus root (Depth 2)
     after <- readFileStrict (root </> "log.jsonl")
     cursorAfter <- readCursor root "busy"
     let header = "🟣 1 🟢 1 🟡 1 🔴 1 ⚫ 1 ⚪ 3 | last [#3]"
-        orgRows = [line | line <- T.lines org, "*** " `T.isPrefixOf` line]
     assert "plain census has exact circles, counts, and last anchor" $
       take 1 (T.lines plain) == [header]
-    assert "Org census has exact circles, counts, and last anchor" $
-      ("* " <> header) `T.isPrefixOf` org
     assert "plain rows carry circle, directed unread, and last post" $
       "🟣 busy (1) post [#3]" `elem` T.lines plain
-    assert "Org rows carry directed unread, not raw cursor positions" $
-      "*** busy (1) post [#3]" `elem` orgRows
     assert "explicitly retired membership remains visible" $
-      "** ⚫" `elem` T.lines org && "*** retired (0) post [#0]" `elem` orgRows
+      "⚫ retired (0) post [#0]" `elem` T.lines plain
     assert "a participant without a heartbeat is non-fab" $
-      "*** participant (0) post [#1]" `elem` orgRows
+      "⚪ participant (0) post [#1]" `elem` T.lines plain
     assert "a cursor-only name is non-fab" $
-      "*** unknown (0) no posts" `elem` orgRows
+      "⚪ unknown (0) no posts" `elem` T.lines plain
     assert "a sender without a heartbeat is non-fab" $
-      "*** alice (0) post [#3]" `elem` orgRows
-    assert "all eight members occur exactly once" $ length orgRows == 8
+      "⚪ alice (0) post [#3]" `elem` T.lines plain
+    assert "status contains the census and all eight members exactly once" $ length (T.lines plain) == 9
     assert "the cursor summary and repeated state prose are gone" $
-      not ("cursor summary" `T.isInfixOf` org)
-        && not ("cursor [#" `T.isInfixOf` org)
-        && not ("no heartbeat" `T.isInfixOf` org)
-        && not (" — idle" `T.isInfixOf` org)
-    assert "depth zero is exactly the census" $ T.lines census == ["* " <> header]
+      not ("cursor summary" `T.isInfixOf` plain)
+        && not ("cursor [#" `T.isInfixOf` plain)
+        && not ("no heartbeat" `T.isInfixOf` plain)
+        && not (" — idle" `T.isInfixOf` plain)
+    assert "depth zero is exactly the census" $ T.lines census == [header]
     assert "depth two retains raw diagnostic evidence" $
       "    cursor: 3" `elem` T.lines detailed
         && any ("    hb: working " `T.isPrefixOf`) (T.lines detailed)
@@ -339,7 +354,7 @@ busTopic = do
   putStrLn "bus task READY view"
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped (ts, i) (Post f Nothing audience ancestors text)
+          Just ts -> Stamped (ts, i) (Post f audience ancestors text)
           Nothing -> error "bad READY fixture timestamp"
         readyIds = map (snd . stamp) . readyPosts defaultProtocol
         posts =
@@ -370,7 +385,7 @@ busTopic = do
 
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped (ts, i) (Post f Nothing audience ancestors text)
+          Just ts -> Stamped (ts, i) (Post f audience ancestors text)
           Nothing -> error "bad custom protocol fixture timestamp"
         custom =
           defaultProtocol
@@ -407,7 +422,7 @@ busTopic = do
 
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped (ts, i) (Post f Nothing audience ancestors text)
+          Just ts -> Stamped (ts, i) (Post f audience ancestors text)
           Nothing -> error "bad READY conflict fixture timestamp"
         readyIds = map (snd . stamp) . readyPosts defaultProtocol
         posts =
@@ -424,7 +439,7 @@ busTopic = do
 
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped (ts, i) (Post f Nothing audience ancestors text)
+          Just ts -> Stamped (ts, i) (Post f audience ancestors text)
           Nothing -> error "bad ancestry fixture timestamp"
         readyIds = map (snd . stamp) . readyPosts defaultProtocol
         offer = stored 30 "moka" [] [] "TASK · parcel alpha"
@@ -482,30 +497,12 @@ busTopic = do
         _ -> False
 
   -------------------------------------------------------------------------
-  -- address conflict: a channel beside an addressee is refused by name,
-  -- because delivery follows the channel and the addressee would vanish.
-  -------------------------------------------------------------------------
-  do
-    assert "a channel beside an addressee is refused, naming both" $
-      case addressConflict (Just "card:loom/runner-ux.md") ["scully"] of
-        Just why ->
-          "card:loom/runner-ux.md" `T.isInfixOf` why
-            && "scully" `T.isInfixOf` why
-            && "🔴" `T.isInfixOf` why
-        Nothing -> False
-    assert "a channel alone is an address" $ addressConflict (Just "card:x") [] == Nothing
-    assert "an addressee alone is an address" $ addressConflict Nothing ["scully"] == Nothing
-    assert "an empty --to list beside a channel is no address" $
-      addressConflict (Just "card:x") ["", ""] == Nothing
-    assert "an empty channel is no address" $ addressConflict (Just "") ["scully"] == Nothing
-
-  -------------------------------------------------------------------------
   -- READY lint distance: a stray below its resembling offers must not
   -- underflow the Natural subtraction in the closest-id tie-break.
   -------------------------------------------------------------------------
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped (ts, i) (Post f Nothing audience ancestors text)
+          Just ts -> Stamped (ts, i) (Post f audience ancestors text)
           Nothing -> error "bad READY distance fixture timestamp"
         near = stored 42 "moka" [] [] "TASK · omega parcel"
         far = stored 43 "moka" [] [] "TASK · sigma parcel"
@@ -864,13 +861,12 @@ busTopic = do
         replies = [stamped s | s <- parsed, from (stamped s) == "quiet"]
     assert "LOCAL response text publishes no reply act" $ replies == []
     let acts = replyAct defaultProtocol "quiet" "@human: acknowledged"
-    assert "an addressed response publishes without inferred ancestry or channel" $
+    assert "an addressed response publishes without inferred ancestry or extra audience" $
       case acts of
         [reply] ->
           to reply == ["human"]
             && body reply == "acknowledged"
             && thread reply == []
-            && channel reply == Nothing
         _ -> False
     removePathForcibly root
 
@@ -899,19 +895,22 @@ busTopic = do
       invocationCount == 0 && cursor == 0
     removePathForcibly root
 
-  putStrLn "bus post flags (--thread, --channel)"
+  putStrLn "bus post --thread"
   do
     root <- tempRoot "free-agent-post-flags"
     _ <- postLocal root (mkPost "human" ["seat"] "parent")
-    -- The flag interface: both flags reach the command record.
     let parseFlags = execParserPure defaultPrefs (info (busParser defaultProtocol) mempty)
-    assert "post --thread and --channel reach the command record" $
-      case parseFlags ["post", "--root", root, "--from", "seat", "--body", "reply", "--thread", "0", "--channel", "ops"] of
-        Success (PostCommand _ (Just "seat") _ (Just "reply") (Just 0) (Just "ops")) -> True
+    assert "post --thread reaches the command record" $
+      case parseFlags ["post", "--root", root, "--from", "seat", "--body", "reply", "--thread", "0"] of
+        Success (PostCommand _ (Just "seat") _ (Just "reply") (Just 0)) -> True
         _ -> False
-    assert "post without the flags stays a root with no channel" $
+    assert "post without --thread stays a root" $
       case parseFlags ["post", "--root", root, "--from", "seat", "--body", "reply"] of
-        Success (PostCommand _ _ _ _ Nothing Nothing) -> True
+        Success (PostCommand _ _ _ _ Nothing) -> True
+        _ -> False
+    assert "post rejects the removed --channel flag" $
+      case parseFlags ["post", "--root", root, "--from", "seat", "--body", "reply", "--channel", "ops"] of
+        Failure _ -> True
         _ -> False
     -- `bus say` was removed: post is the surviving command, and it takes the
     -- piped body say used to take (the parser allows --from with no --body).
@@ -921,14 +920,13 @@ busTopic = do
         _ -> False
     assert "post accepts --from with no --body, which is the piped-body form" $
       case parseFlags ["post", "--root", root, "--from", "seat", "--to", "human"] of
-        Success (PostCommand _ (Just "seat") ["human"] Nothing Nothing Nothing) -> True
+        Success (PostCommand _ (Just "seat") ["human"] Nothing Nothing) -> True
         _ -> False
-    -- help names both flags, so the interface is discoverable, not just parsed.
-    assert "post --help names --thread and --channel" $
+    assert "post --help names --thread and not --channel" $
       case parseFlags ["post", "--help"] of
         Failure f ->
           let (msg, _) = renderFailure f "free-agent"
-           in "--thread" `T.isInfixOf` T.pack msg && "--channel" `T.isInfixOf` T.pack msg
+           in "--thread" `T.isInfixOf` T.pack msg && not ("--channel" `T.isInfixOf` T.pack msg)
         _ -> False
     -- A joined recipient is a sender error, not two addresses and not a post.
     freeAgentBin <- seatBinary
@@ -942,28 +940,23 @@ busTopic = do
     assert "bus post refuses a recipient containing a comma" $ commaCode /= ExitSuccess
     assert "the comma refusal names the offending recipient" $ "a,b" `T.isInfixOf` T.pack commaError
     assert "the comma refusal happens before anything lands" $ afterRefused == beforeRefused
-    -- The effect: a flag post lands ancestry and a channel in the log, and the
-    -- channel addresses it (an empty --to still delivers to a subscriber).
-    runBusCommand defaultProtocol (PostCommand root (Just "seat") [] (Just "reply") (Just 0) (Just "ops"))
+    runBusCommand defaultProtocol (PostCommand root (Just "seat") ["ops"] (Just "reply") (Just 0))
     content <- TIO.readFile (root </> "log.jsonl")
     let landed = map stamped (mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content))
         replyPost = last landed
     assert "post --thread stores one ancestry edge to the named post" $
       thread replyPost == [0]
-    assert "post --channel stores the channel" $ channel replyPost == Just "ops"
-    assert "a channel post addresses by channel: it delivers to a subscriber and not to its --to list" $
+    assert "post delivers to its audience and not to its sender" $
       deliversTo replyPost ["ops"] && not (deliversTo replyPost ["seat"])
     -- One rule for every post: the parent must exist.
     present <- checkThreadId root 0
     missing <- checkThreadId root 99
     assert "the shared --thread rule accepts an existing id and refuses a typo" $
       present == Right () && case missing of Left _ -> True; Right _ -> False
-    -- Compatibility: no flags means the JSON post is untouched; a flag wins.
-    let jsonPost = mkChannelPost "a" "old" ["b"] "body"
-    assert "no flags leave a JSON post's ancestry and channel untouched" $
-      applyPostFlags Nothing Nothing jsonPost == jsonPost
-    assert "a channel flag overrides the JSON channel and a thread flag sets one edge" $
-      channel (applyPostFlags Nothing (Just "new") jsonPost) == Just "new"
-        && thread (applyPostFlags (Just 4) Nothing jsonPost) == [4]
-        && to (applyPostFlags (Just 4) (Just "new") jsonPost) == ["b"]
+    let jsonPost = mkPost "a" ["old"] "body"
+    assert "no thread flag leaves a JSON post untouched" $
+      applyThreadFlag Nothing jsonPost == jsonPost
+    assert "a thread flag sets one edge without changing the audience" $
+      thread (applyThreadFlag (Just 4) jsonPost) == [4]
+        && to (applyThreadFlag (Just 4) jsonPost) == ["old"]
     removePathForcibly root

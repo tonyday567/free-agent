@@ -84,7 +84,6 @@ acpTopic = do
   do
     root <- tempRoot "free-agent-r2a-acp"
     let script = root </> "fake-acp.sh"
-        promptFile = root </> "prompt.md"
         peer =
           unlines
             [ "#!/bin/sh",
@@ -97,7 +96,6 @@ acpTopic = do
               "  esac",
               "done"
             ]
-    TIO.writeFile promptFile "You are a test seat."
     TIO.writeFile script (T.pack peer)
     setFileMode script 0o755
     writeCursor root "acp1" 0
@@ -122,7 +120,7 @@ acpTopic = do
         (code, _out, err) <-
           readProcessWithExitCode
             bin
-            ["acp", "--root", root, "--name", "acp1", "--prompt", promptFile, "--acp-cmd", script]
+            ["acp", "--root", root, "--name", "acp1", "--acp-cmd", script]
             ""
         when (code /= ExitSuccess) (putStrLn err)
         putMVar done code
@@ -132,8 +130,11 @@ acpTopic = do
     content <- TIO.readFile (root </> "log.jsonl")
     let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
         replies = [stamped s | s <- parsed, from (stamped s) == "acp1"]
-    assert "R2a raw acp reply output stays local without inferred audience or ancestry" $
-      code == ExitSuccess && null replies && length parsed == 2
+    assert "R2a raw acp reply output is logged without inferred audience or ancestry" $
+      code == ExitSuccess
+        && length replies == 1
+        && length parsed == 3
+        && all (\p -> null (to p) && null (thread p) && body p == "@acp1: acp ack: ok") replies
     removePathForcibly root
 
 acpBodyWitness :: IO ()
