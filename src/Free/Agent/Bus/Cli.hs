@@ -62,8 +62,8 @@ where
 
 import Circuit.Parser.Framing (Stored, encodeRow)
 import Circuit.Parser.Json (Json (..), decodeJson)
-import Circuit.Post (Post (..), PostId, deliversTo, mkPost, sortNub)
-import Circuit.Shared (stamp, stamped)
+import Circuit.Post (Post (..), Stamp, deliversTo, mkPost)
+import Circuit.Shared (stamped)
 import Control.Exception (IOException, SomeException, displayException, try)
 import Control.Monad (forM_, unless, when)
 import Data.Char (isAlphaNum)
@@ -81,7 +81,7 @@ import Data.Text.IO qualified as TIO
 import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.Vector qualified as V
-import Free.Agent.Agent (Name)
+import Free.Agent.Agent (Name, Pending)
 import Free.Agent.Bus (postLocal, readLogStrict, readSince)
 import Free.Agent.Bus.File (Flow (Continue), Human (..), attachHuman, humanNames, readCursor, readCursorAll, readHuman, removeHuman, tailLog, writeCursor)
 import Free.Agent.Bus.Heartbeat (HbState (..), Heartbeat, hbPath, hbText, readHeartbeat)
@@ -103,22 +103,22 @@ import System.Posix.Types (CPid)
 newtype Depth = Depth Int
   deriving (Eq, Show)
 
-data Since = SinceId PostId | SinceCursor Text
+data Since = SinceId Stamp | SinceCursor Text
   deriving (Show)
 
 data BusCommand
-  = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) (Maybe PostId)
+  = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) (Maybe Stamp)
   | WatchCommand FilePath [Text]
-  | ReadCommand FilePath [Text] (Maybe Since) (Maybe PostId) Depth
+  | ReadCommand FilePath [Text] (Maybe Since) (Maybe Stamp) Depth
   | InboxCommand FilePath Text Bool Depth
   | QuarantinedCommand FilePath Text
-  | AdmitCommand FilePath Text [PostId]
+  | AdmitCommand FilePath Text [Stamp]
   | AttachCommand FilePath Text
   | DetachCommand FilePath Text
   | RetireCommand FilePath Text
   | ReadyCommand FilePath Depth
   | CursorGetCommand FilePath Text
-  | CursorSetCommand FilePath Text PostId
+  | CursorSetCommand FilePath Text Stamp
   | StatusCommand FilePath NominalDiffTime Depth
   deriving (Show)
 
@@ -159,7 +159,7 @@ depthOpt dflt =
       [(n, "")] | n >= (0 :: Int) && n <= 2 -> Right (Depth n)
       _ -> Left ("expected 0, 1 or 2, got: " ++ s)
 
-threadOpt :: Parser (Maybe PostId)
+threadOpt :: Parser (Maybe Stamp)
 threadOpt =
   optional
     ( option
@@ -180,24 +180,29 @@ threadOpt =
 -- it wins over whatever the JSON said; without it the post is exactly what the
 -- caller wrote, which is the compatibility rule the JSON path relies on.
 -- | Parse the un-stamped JSON accepted by @bus post@ on stdin.
-parsePostText :: Text -> Either String (Post Text Text)
+parsePostText :: Text -> Either String (Pending Text Text)
 parsePostText line = decodeJson (TE.encodeUtf8 line) >>= decodePost
   where
-    decodePost (JObject fields) =
-      Post
-        <$> requiredText "from" fields
-        <*> (requiredArray "to" fields >>= traverse jsonText)
-        <*> optionalThread fields
-        <*> requiredText "body" fields
+    decodePost (JObject fields) = do
+      authors <- requiredAuthors fields
+      routes <- requiredArray "to" fields >>= traverse jsonText
+      provenance <- optionalThread fields
+      content <- requiredText "body" fields
+      pure (\newStamp -> Post newStamp authors routes provenance content)
     decodePost _ = Left "post: expected object"
 
     requiredText key fields = requiredField key fields >>= jsonText
     requiredArray key fields = requiredField key fields >>= jsonArray key
+    requiredAuthors fields =
+      requiredField "from" fields >>= \case
+        JString author -> pure [author]
+        JArray authors -> traverse jsonText (V.toList authors)
+        _ -> Left "from: expected string or array"
 
-    optionalThread fields = case lookup "thread" fields of
+    optionalThread fields = case lookup "edge" fields <|> lookup "thread" fields of
       Nothing -> Right []
       Just JNull -> Right []
-      Just json -> jsonArray "thread" json >>= traverse jsonPostId
+      Just json -> jsonArray "edge" json >>= traverse jsonStamp
 
     requiredField key fields =
       maybe (Left (T.unpack key <> ": missing")) Right (lookup key fields)
@@ -208,7 +213,7 @@ parsePostText line = decodeJson (TE.encodeUtf8 line) >>= decodePost
     jsonArray _ (JArray items) = Right (V.toList items)
     jsonArray key _ = Left (T.unpack key <> ": expected array")
 
-    jsonPostId (JNumber number)
+    jsonStamp (JNumber number)
       | c < 0 = Left "thread: expected nonnegative integer"
       | e >= 0 = Right (fromInteger (c * 10 ^ e))
       | r == 0 = Right (fromInteger q)
@@ -217,19 +222,19 @@ parsePostText line = decodeJson (TE.encodeUtf8 line) >>= decodePost
         c = coefficient number
         e = base10Exponent number
         (q, r) = c `divMod` (10 ^ negate e)
-    jsonPostId _ = Left "thread: expected number"
+    jsonStamp _ = Left "thread: expected number"
 
-applyThreadFlag :: Maybe PostId -> Post Text a -> Post Text a
-applyThreadFlag mthr p = p {thread = maybe (thread p) pure mthr}
+applyThreadFlag :: Maybe Stamp -> Post Text a -> Post Text a
+applyThreadFlag mthr p = p {edge = maybe (edge p) pure mthr}
 
-checkThreadId :: FilePath -> PostId -> IO (Either Text ())
+checkThreadId :: FilePath -> Stamp -> IO (Either Text ())
 checkThreadId root' tid = do
   exists <- doesFileExist (root' </> "log.jsonl")
   if not exists
     then pure (Right ())
     else do
       posts <- loadPosts (root' </> "log.jsonl")
-      let ids = map (snd . stamp) posts
+      let ids = map (stamp . stamped) posts
       pure $
         if tid `elem` ids
           then Right ()
@@ -410,7 +415,7 @@ resolveRoot root = do
     _ -> root
 
 -- | Post to a root, refusing loudly when there is no bus there.
-postChecked :: FilePath -> Post Text Text -> IO (Stored)
+postChecked :: FilePath -> Pending Text Text -> IO (Stored)
 postChecked root p = do
   requireBus root
   postLocal root p
@@ -432,7 +437,7 @@ requireBus root = do
 
 -- | One command on the act path: body as words or on stdin, sender and
 -- recipients defaulted, thread optional.
-runPost :: FilePath -> Maybe Text -> [Text] -> Maybe Text -> Maybe PostId -> IO ()
+runPost :: FilePath -> Maybe Text -> [Text] -> Maybe Text -> Maybe Stamp -> IO ()
 runPost root mfrom mto mbody mthr = do
   root' <- resolveRoot root
   -- Two modes, chosen by `--from`: the flag mode (the body is `--body` or piped
@@ -465,7 +470,7 @@ runPost root mfrom mto mbody mthr = do
       when (T.null bodyText) $ do
         TIO.hPutStrLn stderr "🔴 post: empty body"
         exitFailure
-      pure (mkPost fromName mto bodyText)
+      pure (\newStamp -> mkPost newStamp [fromName] mto bodyText)
     Nothing -> case mbody of
       Just _ -> do
         TIO.putStrLn "🔴 post requires either --from (with --body or a piped body) or JSON on stdin"
@@ -476,7 +481,7 @@ runPost root mfrom mto mbody mthr = do
           Left _ -> do
             TIO.putStrLn "🔴 invalid post JSON"
             exitFailure
-          Right p -> pure p
+          Right pending -> pure pending
   forM_ mthr $ \tid -> do
     verdict <- checkThreadId root' tid
     case verdict of
@@ -484,7 +489,7 @@ runPost root mfrom mto mbody mthr = do
         TIO.hPutStrLn stderr ("🔴 post: " <> why)
         exitFailure
       Right () -> pure ()
-  stored <- postChecked root' (applyThreadFlag mthr built)
+  stored <- postChecked root' (applyThreadFlag mthr . built)
   TIO.putStrLn (encodeRow stored)
 
 -- ---------------------------------------------------------------------------
@@ -516,7 +521,7 @@ loadPosts = readLogStrict
 -- | Read a thread (all posts sharing a root id with the given post), or
 -- posts addressed to NAMEs. A thread view ignores NAMEs. A path that is not
 -- a bus is refused like every other command refuses it.
-runRead :: FilePath -> [Text] -> Maybe Since -> Maybe PostId -> Depth -> IO ()
+runRead :: FilePath -> [Text] -> Maybe Since -> Maybe Stamp -> Depth -> IO ()
 runRead root names since mThread depth = do
   root' <- resolveRoot root
   requireBus root'
@@ -563,7 +568,7 @@ runQuarantined root name = do
 
 -- | Move currently quarantined ids into the receiver's admitted set. This
 -- writes no bus post and changes no cursor; the live watcher reviews the set.
-runAdmit :: FilePath -> Text -> [PostId] -> IO ()
+runAdmit :: FilePath -> Text -> [Stamp] -> IO ()
 runAdmit root name ids = do
   root' <- resolveRoot root
   requireBus root'
@@ -574,8 +579,8 @@ runAdmit root name ids = do
       TIO.putStrLn ("✓ admitted for " <> name <> ": " <> T.intercalate "," (map (T.pack . show) admitted))
 
 -- | The highest id in a non-empty set of stored posts.
-highestId :: [Stored] -> PostId
-highestId = maximum . map (snd . stamp)
+highestId :: [Stored] -> Stamp
+highestId = maximum . map (stamp . stamped)
 
 -- | Record NAME as the human attached to this root: write the per-root
 -- @.human-NAME@ marker carrying @root@, @name@, @attached_at@ and the
@@ -680,7 +685,7 @@ readyPosts protocol posts = filter isReady [task | task <- posts, isRootTask pro
     index = componentIndex posts
     -- Target id to the blockers that cite it, built once: scanning the
     -- whole log for a @LINK@ per task is the quadratic this hoist removes.
-    blockersByTarget = Map.fromListWith (++) [(linkTarget link, [linkBlocker link]) | stored <- posts, Just link <- [parseBlockLink protocol (body (stamped stored))]]
+    blockersByTarget = Map.fromListWith (++) [(linkTarget link, [linkBlocker link]) | stored <- posts, Just link <- [parseBlockLink protocol (post (stamped stored))]]
 
     -- Root-TASK ids whose owner has posted a DONE in the task's own
     -- component: a blocker id is resolved exactly when it names such a
@@ -689,7 +694,7 @@ readyPosts protocol posts = filter isReady [task | task <- posts, isRootTask pro
     -- blocker-heavy witness caught in @any@ over every post per blocker.
     resolvedTaskIds =
       Set.fromList
-        [ snd (stamp task)
+        [ stamp (stamped task)
         | task <- posts,
           isRootTask protocol task,
           let component = componentOf index task,
@@ -699,7 +704,7 @@ readyPosts protocol posts = filter isReady [task | task <- posts, isRootTask pro
     isReady task =
       let component = componentOf index task
           owner = taskOwner protocol task component
-          blockers = blockersFor (snd (stamp task))
+          blockers = blockersFor (stamp (stamped task))
        in owner == Nothing
             && not (taskComplete protocol owner component)
             && all blockerResolved blockers
@@ -719,7 +724,7 @@ readyWarnings protocol posts =
     Just offer <- [resemblingOffer stray offers]
   ]
   where
-    hasKind kind stored = hasPostKind protocol kind (body (stamped stored))
+    hasKind kind stored = hasPostKind protocol kind (post (stamped stored))
     -- Shared across strays: recomputing the components and the offer set
     -- per stray turned a page of lint into minutes on a long log. The
     -- component index is built once here and reused for every offer lookup.
@@ -727,7 +732,7 @@ readyWarnings protocol posts =
     offerComponents = map (componentOf index) (taskOffers posts)
     -- Every post id held by a task-offer component, so a stray CLAIM/DONE
     -- outside all of them is one Set test instead of a per-offer scan.
-    offerComponentIds = Set.fromList [snd (stamp p) | comp <- offerComponents, p <- comp]
+    offerComponentIds = Set.fromList [stamp (stamped p) | comp <- offerComponents, p <- comp]
     offers = openOffers posts
 
     taskOffers = filter (\task -> isRootTask protocol task && null (to (stamped task)))
@@ -740,12 +745,12 @@ readyWarnings protocol posts =
         )
         . taskOffers
 
-    outside stray = snd (stamp stray) `Set.notMember` offerComponentIds
+    outside stray = stamp (stamped stray) `Set.notMember` offerComponentIds
 
     warning stray offer =
-      let strayId = T.pack (show (snd (stamp stray)))
-          offerId = T.pack (show (snd (stamp offer)))
-          kind = maybe "" (kindWord protocol) (parsePostKind protocol (body (stamped stray)))
+      let strayId = T.pack (show (stamp (stamped stray)))
+          offerId = T.pack (show (stamp (stamped offer)))
+          kind = maybe "" (kindWord protocol) (parsePostKind protocol (post (stamped stray)))
        in "🟡 post "
             <> strayId
             <> " "
@@ -753,7 +758,7 @@ readyWarnings protocol posts =
             <> " is outside every open offer component; resembles offer "
             <> offerId
             <> " — re-post from the bus root you queried: bus post --from "
-            <> from (stamped stray)
+            <> T.intercalate "," (from (stamped stray))
             <> " --thread "
             <> offerId
             <> " --body "
@@ -763,7 +768,7 @@ readyWarnings protocol posts =
 -- partial: @abs (a - b)@ throws underflow when @a < b@ instead of
 -- returning the distance, so the difference is taken in the larger
 -- direction.
-idDistance :: PostId -> PostId -> PostId
+idDistance :: Stamp -> Stamp -> Stamp
 idDistance a b
   | a >= b = a - b
   | otherwise = b - a
@@ -779,15 +784,15 @@ resemblingOffer stray offers =
       explicitId || sharedTokens > 0
     ]
   where
-    strayId = snd (stamp stray)
-    strayTokens = bodyTokens (body (stamped stray))
+    strayId = stamp (stamped stray)
+    strayTokens = bodyTokens (post (stamped stray))
     resemblance offer =
       let (explicitId, sharedTokens) = scores offer
-       in (Down explicitId, Down sharedTokens, idDistance strayId (snd (stamp offer)))
+       in (Down explicitId, Down sharedTokens, idDistance strayId (stamp (stamped offer)))
 
     scores offer =
-      let offerId = snd (stamp offer)
-          offerTokens = bodyTokens (body (stamped offer))
+      let offerId = stamp (stamped offer)
+          offerTokens = bodyTokens (post (stamped offer))
        in (T.pack (show offerId) `elem` strayTokens, length (filter (`elem` offerTokens) strayTokens))
 
     bodyTokens = T.words . T.toLower . T.map (\c -> if isAlphaNum c then c else ' ')
@@ -795,42 +800,43 @@ resemblingOffer stray offers =
 -- | The thread component holding a post, looked up by post id from a
 -- partition built once by 'componentIndex'. The fallback to @[task]@ keeps
 -- the prior behaviour when a post belongs to no slice.
-componentOf :: Map.Map PostId [Stored] -> Stored -> [Stored]
+componentOf :: Map.Map Stamp [Stored] -> Stored -> [Stored]
 componentOf index task =
-  case Map.lookup (snd (stamp task)) index of
-    Just vs -> sortOn (snd . stamp) vs
+  case Map.lookup (stamp (stamped task)) index of
+    Just vs -> sortOn (stamp . stamped) vs
     Nothing -> [task]
 
 -- | Post-id to thread-component index. 'slicePosts' 'ByThread' already
 -- groups every post by its thread root; flattening it into a @Map@ turns
 -- each READY component lookup from a whole-log re-slice into a single
 -- logarithmic lookup, which is what keeps @bus ready@ linear on long logs.
-componentIndex :: [Stored] -> Map.Map PostId [Stored]
+componentIndex :: [Stored] -> Map.Map Stamp [Stored]
 componentIndex posts =
-  Map.fromList [(snd (stamp p), vs) | (_, vs) <- slicePosts ByThread posts, p <- vs]
+  Map.fromList [(stamp (stamped p), vs) | (_, vs) <- slicePosts ByThread posts, p <- vs]
 
 taskOwner :: Protocol -> Stored -> [Stored] -> Maybe Name
 taskOwner protocol task component =
   case to (stamped task) of
     [assignee] -> Just assignee
-    [] -> listToMaybe [from (stamped reply) | reply <- component, hasPostKind protocol Claim (body (stamped reply))]
+    [] -> listToMaybe [author | reply <- component, hasPostKind protocol Claim (post (stamped reply)), author <- from (stamped reply)]
     _ -> Nothing
 
 taskComplete :: Protocol -> Maybe Name -> [Stored] -> Bool
 taskComplete protocol owner component =
-  maybe False (\name -> any (\reply -> hasPostKind protocol Done (body (stamped reply)) && from (stamped reply) == name) component) owner
+  maybe False (\name -> any (\reply -> hasPostKind protocol Done (post (stamped reply)) && name `elem` from (stamped reply)) component) owner
 
 isRootTask :: Protocol -> Stored -> Bool
-isRootTask protocol stored = null (thread (stamped stored)) && hasPostKind protocol Task (body (stamped stored))
+isRootTask protocol stored = null (edge (stamped stored)) && hasPostKind protocol Task (post (stamped stored))
 
 -- | The thread view: the connected component of the given id under the
--- schema's @thread@ field. Roots carry @thread = []@, replies cite their
--- ancestors, so the root of a post is the least ancestor present in the
--- log — the same walk Free.Agent.Flow uses to slice by thread.
-runThreadView :: [Stored] -> PostId -> Depth -> IO ()
+-- schema's @edge@ field (with legacy @thread@ accepted on decode). Roots carry
+-- @edge = []@, replies cite their ancestors, so the root of a post is the least
+-- ancestor present in the log — the same walk Free.Agent.Flow uses to slice by
+-- thread.
+runThreadView :: [Stored] -> Stamp -> Depth -> IO ()
 runThreadView posts tid depth =
-  case [vs | (_, vs) <- slicePosts ByThread posts, any ((== tid) . snd . stamp) vs] of
-    (vs : _) -> traverse_ (TIO.putStrLn . renderStored depth) (sortOn (snd . stamp) vs)
+  case [vs | (_, vs) <- slicePosts ByThread posts, any ((== tid) . stamp . stamped) vs] of
+    (vs : _) -> traverse_ (TIO.putStrLn . renderStored depth) (sortOn (stamp . stamped) vs)
     [] -> do
       TIO.putStrLn ("🔴 no post with id " <> T.pack (show tid))
       exitFailure
@@ -853,13 +859,13 @@ renderStoredWith label (Depth d) stored
   | otherwise = encodeRow stored
   where
     p = stamped stored
-    headLine = pid <> " " <> mark (from p) <> "→" <> route
-    pid = T.pack (show (snd (stamp stored)))
+    headLine = pid <> " " <> T.intercalate "," (map mark (from p)) <> "→" <> route
+    pid = T.pack (show (stamp (stamped stored)))
     route = case [n | n <- to p, not (T.null n)] of
       [] -> "public"
       ns -> T.intercalate "," (map mark ns)
     mark n = n <> label n
-    excerpt = T.take 72 (T.takeWhile (/= '\n') (T.strip (body p)))
+    excerpt = T.take 72 (T.takeWhile (/= '\n') (T.strip (post p)))
 
 -- ---------------------------------------------------------------------------
 -- cursor
@@ -870,7 +876,7 @@ runCursorGet root name = do
   pid <- readCursor root name
   TIO.putStrLn (T.pack (show pid))
 
-runCursorSet :: FilePath -> Text -> PostId -> IO ()
+runCursorSet :: FilePath -> Text -> Stamp -> IO ()
 runCursorSet root name pid = writeCursor root name pid
 
 -- ---------------------------------------------------------------------------
@@ -930,7 +936,7 @@ data StatusRow = StatusRow
   { statusName :: Name,
     statusCircle :: SeatCircle,
     statusUnread :: Int,
-    statusCursor :: Maybe PostId,
+    statusCursor :: Maybe Stamp,
     statusHeartbeat :: Maybe Heartbeat,
     statusLast :: Maybe (Stored)
   }
@@ -952,10 +958,10 @@ readStatus root threshold = do
   let cursorNames = sort [T.pack (drop (length (".cursor-" :: String)) e) | e <- entries, ".cursor-" `isPrefixOf` e]
       hbNames = sort [T.pack (drop (length (".hb-" :: String)) e) | e <- entries, ".hb-" `isPrefixOf` e]
   humans <- humanNames root
-  rows <- traverse (statusRow now posts) (sortNub (hbNames ++ cursorNames ++ humans ++ participants posts))
+  rows <- traverse (statusRow now posts) ((Set.toList . Set.fromList) (hbNames ++ cursorNames ++ humans ++ participants posts))
   pure
     StatusSnapshot
-      { snapshotLast = listToMaybe (sortOn (Down . snd . stamp) posts),
+      { snapshotLast = listToMaybe (sortOn (Down . stamp . stamped) posts),
         snapshotRows = rows
       }
   where
@@ -964,7 +970,7 @@ readStatus root threshold = do
       mhb <- readHeartbeat root n
       circle <- seatCircle threshold now mhb
       let mailCursor = fromMaybe 0 mcursor
-          unread = length [() | s <- posts, snd (stamp s) >= mailCursor, deliversTo (stamped s) [n]]
+          unread = length [() | s <- posts, stamp (stamped s) >= mailCursor, deliversTo (stamped s) [n]]
       pure
         StatusRow
           { statusName = n,
@@ -982,12 +988,12 @@ readStatus root threshold = do
 
     lastFor n posts =
       listToMaybe $
-        sortOn (Down . snd . stamp) $
-          [s | s <- posts, from (stamped s) == n || n `elem` to (stamped s)]
+        sortOn (Down . stamp . stamped) $
+          [s | s <- posts, n `elem` from (stamped s) || n `elem` to (stamped s)]
 
     participants posts =
-      sortNub
-        ( [from (stamped s) | s <- posts]
+      (Set.toList . Set.fromList)
+        ( concatMap (from . stamped) posts
             ++ concat [[n | n <- to (stamped s), not (T.null n)] | s <- posts]
         )
 
@@ -1012,7 +1018,7 @@ statusHeader mlast rows =
       ]
     lastText = case mlast of
       Nothing -> "last —"
-      Just s -> "last [#" <> T.pack (show (snd (stamp s))) <> "]"
+      Just s -> "last [#" <> T.pack (show (stamp (stamped s))) <> "]"
 
 renderStatusRow :: Int -> StatusRow -> [Text]
 renderStatusRow d row =
@@ -1024,7 +1030,7 @@ statusLine row =
     <> " ("
     <> T.pack (show (statusUnread row))
     <> ") "
-    <> maybe "no posts" (\s -> "post [#" <> T.pack (show (snd (stamp s))) <> "]") (statusLast row)
+    <> maybe "no posts" (\s -> "post [#" <> T.pack (show (stamp (stamped s))) <> "]") (statusLast row)
 
 statusEvidence :: StatusRow -> [Text]
 statusEvidence row =

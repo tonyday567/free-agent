@@ -27,7 +27,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Vector qualified as V
-import Free.Agent.Agent (Agent, ioAgent)
+import Free.Agent.Agent (Agent, Pending, ioAgent)
 import Free.Agent.Cli (Cli (..), StderrPolicy (..), cleanCliOut, parseSessionId)
 import Network.HTTP.Client
 import Network.HTTP.Client.TLS (tlsManagerSettings)
@@ -81,11 +81,11 @@ bodyArgs BodyLines = T.lines
 bodyArgs BodyWhole = (: [])
 
 -- | Run a host on one post and apply the default reply-to-sender mapping.
--- Generic hosts have no stamped id; callers add ancestry where it exists.
-hostResponse :: Host -> Post Text Text -> IO [Post Text Text]
+-- The caller supplies the commit stamp for each response constructor.
+hostResponse :: Host -> Post Text Text -> IO [Pending Text Text]
 hostResponse h p = do
-  outs <- hostRun h (bodyArgs (hostBodyMode h) (body p))
-  pure [mkPost (hostName h) [from p] o | o <- outs]
+  outs <- hostRun h (bodyArgs (hostBodyMode h) (post p))
+  pure [\newStamp -> mkPost newStamp [hostName h] (from p) o | o <- outs]
 
 -- | Turn a host into an input-seeded agent. Commits collect posts
 -- independently; the first emit runs every 'hostResponse' and returns the

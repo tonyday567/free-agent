@@ -15,8 +15,8 @@ module Free.Agent.Wake
 where
 
 import Circuit.Parser.Framing (Stored)
-import Circuit.Post (PostId)
-import Circuit.Shared (stamp)
+import Circuit.Post (Stamp, stamp)
+import Circuit.Shared (stamped)
 import Control.Monad (when)
 import Data.List (nub, sort, (\\))
 import Data.Text (Text)
@@ -44,11 +44,11 @@ quarantinedPosts = postsAt quarantinePath
 reviewAdmitted :: FilePath -> Name -> IO [Stored]
 reviewAdmitted = postsAt admittedPath
 
-readAdmitted :: FilePath -> Name -> IO [PostId]
+readAdmitted :: FilePath -> Name -> IO [Stamp]
 readAdmitted root name = readIds (admittedPath root name)
 
 -- | Record refused wakes without changing the bus log or delivery cursor.
-quarantinePosts :: FilePath -> Name -> [PostId] -> IO ()
+quarantinePosts :: FilePath -> Name -> [Stamp] -> IO ()
 quarantinePosts _ _ [] = pure ()
 quarantinePosts root name ids = do
   let path = quarantinePath root name
@@ -60,7 +60,7 @@ quarantinePosts root name ids = do
 -- quarantined, so admitting it again is refused rather than replayed.
 -- Writing admission first makes a crash between the two writes safe: the id
 -- may occur in both sets, and admission wins without losing the stored post.
-admitPosts :: FilePath -> Name -> [PostId] -> IO (Either Text [PostId])
+admitPosts :: FilePath -> Name -> [Stamp] -> IO (Either Text [Stamp])
 admitPosts root name ids = do
   let requested = orderedNub ids
       quarantine = quarantinePath root name
@@ -79,7 +79,7 @@ admitPosts root name ids = do
 -- and cursor evidence. A crash earlier leaves them eligible for recovery; a
 -- crash later can only quarantine the unsettled post again, never replay a
 -- committed admission from stale state.
-clearAdmitted :: FilePath -> Name -> [PostId] -> IO ()
+clearAdmitted :: FilePath -> Name -> [Stamp] -> IO ()
 clearAdmitted root name ids = do
   let path = admittedPath root name
   exists <- doesFileExist path
@@ -94,9 +94,9 @@ postsAt statePath root name = do
     then pure []
     else do
       posts <- readLogStrict (root </> "log.jsonl")
-      pure (filter ((`elem` ids) . snd . stamp) posts)
+      pure (filter ((`elem` ids) . stamp . stamped) posts)
 
-readIds :: FilePath -> IO [PostId]
+readIds :: FilePath -> IO [Stamp]
 readIds path = do
   exists <- doesFileExist path
   if not exists
@@ -105,15 +105,15 @@ readIds path = do
       content <- readFileStrict path
       traverse (parseId path) (filter (not . T.null) (T.lines content))
 
-parseId :: FilePath -> Text -> IO PostId
+parseId :: FilePath -> Text -> IO Stamp
 parseId path value =
   maybe (ioError (userError (path <> ": invalid post id: " <> T.unpack value))) pure (readMaybe (T.unpack value))
 
-writeIds :: FilePath -> [PostId] -> IO ()
+writeIds :: FilePath -> [Stamp] -> IO ()
 writeIds path ids = TIO.writeFile path (T.unlines (map (T.pack . show) ids))
 
-orderedNub :: [PostId] -> [PostId]
+orderedNub :: [Stamp] -> [Stamp]
 orderedNub = sort . nub
 
-renderIds :: [PostId] -> Text
+renderIds :: [Stamp] -> Text
 renderIds = T.intercalate "," . map (T.pack . show)

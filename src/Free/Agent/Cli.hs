@@ -25,14 +25,11 @@ module Free.Agent.Cli
     TranscriptOutcome (..),
     TranscriptRecord (..),
     encodeTranscriptLine,
-
-    -- * Synthesis reply construction
-    synthesisPosts,
   )
 where
 
 import Circuit.Parser.Json (Json (..), decodeJson)
-import Circuit.Post (Post (..), PostId, mkPost, sortNub, synthesis)
+import Circuit.Post (Stamp)
 import Control.Concurrent
   ( MVar,
     forkIO,
@@ -69,17 +66,6 @@ import System.Process qualified as Process
 --
 -- Everything a session needs is plain data; there are no laws here beyond
 -- what the CLI itself honours.
--- | Build one synthesis post from a cleaned agent response.
-synthesisPosts :: Text -> [Post Text Text] -> [PostId] -> Text -> [Post Text Text]
-synthesisPosts who ins ids reply =
-  case (ins, T.strip reply) of
-    (_, r) | T.null r -> []
-    ([], _) -> []
-    (_, r) ->
-      let audience = filter (/= who) (sortNub (concatMap (\p -> from p : to p) ins))
-          parentIds = take (length ins) ids
-       in [if null parentIds then mkPost who audience r else synthesis who audience parentIds r]
-
 data Cli = Cli
   { -- | The executable (e.g. @"hermes"@, @"/bin/sh"@).
     cliCommand :: FilePath,
@@ -394,7 +380,7 @@ isCliCancelled (Just control) = readIORef (cliCancelled control)
 
 -- | Deliver one bus-caused prompt without publishing its response. The
 -- existing transcript record carries the supplied post id directly.
-cliDeliverTo :: Cli -> FilePath -> PostId -> Text -> IO (Turn Text)
+cliDeliverTo :: Cli -> FilePath -> Stamp -> Text -> IO (Turn Text)
 cliDeliverTo cli transcriptPath =
   deliverTo $ \postId prompt -> do
     control <- newCliControl
@@ -408,7 +394,7 @@ cliDeliverTo cli transcriptPath =
 -- stored session id. A stale session falls back to fresh and records the new
 -- id. Scraped ids are re-persisted on every settled call, so server-side
 -- session rotation is followed.
-cliQueryWithDelivery :: (PostId, FilePath) -> Maybe CliControl -> Cli -> Text -> IO (TurnResult Text)
+cliQueryWithDelivery :: (Stamp, FilePath) -> Maybe CliControl -> Cli -> Text -> IO (TurnResult Text)
 cliQueryWithDelivery delivery mControl cli prompt = do
   t0 <- getCurrentTime
   mSid <- readStoredSession (cliSessionFile cli)
@@ -683,7 +669,7 @@ cliQueryWithDelivery delivery mControl cli prompt = do
       let writeAt pid path = do
             let rec =
                   TranscriptRecord
-                    { trPostId = pid,
+                    { trStamp = pid,
                       trTimestamp = t0',
                       trExitCode = case code of
                         ExitSuccess -> 0
@@ -837,7 +823,7 @@ data TranscriptOutcome = TranscriptSettled | TranscriptCancelled | TranscriptFai
 -- invocations of the turn, initial included) and its raw evidence is
 -- bounded — a crashed backend can stream unboundedly.
 data TranscriptRecord = TranscriptRecord
-  { trPostId :: Int,
+  { trStamp :: Int,
     trTimestamp :: UTCTime,
     trExitCode :: Int,
     trElapsedMs :: Int,
@@ -851,7 +837,7 @@ data TranscriptRecord = TranscriptRecord
 encodeTranscriptLine :: TranscriptRecord -> Text
 encodeTranscriptLine r =
   "{"
-    <> kv "post_id" (T.pack (show (trPostId r)))
+    <> kv "post_id" (T.pack (show (trStamp r)))
     <> ","
     <> kv "ts" ("\"" <> escapeText (T.pack (show (trTimestamp r))) <> "\"")
     <> ","

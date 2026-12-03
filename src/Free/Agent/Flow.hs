@@ -41,7 +41,7 @@ where
 
 import Circuit.Parser.Framing (Stored)
 import Circuit.Parser.Json (Json (..), encodeJson)
-import Circuit.Post (Post (..), PostId)
+import Circuit.Post (Post (..), Stamp)
 import Circuit.Shared (Stamped (..))
 import Data.Bifunctor (first)
 import Data.List (minimumBy, sort, sortOn)
@@ -95,18 +95,18 @@ data Classification = Signal | Noise | Neutral
 -- noise regex but carrying a path or mark is counted as signal.
 classify :: Rules -> Post Text Text -> Classification
 classify rules p
-  | matches (signalRE rules) (body p) = Signal
-  | matches (noiseRE rules) (body p) = Noise
+  | matches (signalRE rules) (post p) = Signal
+  | matches (noiseRE rules) (post p) = Noise
   | otherwise = Neutral
 
 -- | Whether a post is a conductor deliverable.
 isDeliverable :: Rules -> Post Text Text -> Bool
-isDeliverable rules p = matches (deliverableRE rules) (body p)
+isDeliverable rules p = matches (deliverableRE rules) (post p)
 
 -- | Whether a post claims completion and cites a path.
 isDoneClaim :: Post Text Text -> Bool
 isDoneClaim p =
-  T.isInfixOf "DONE" (T.toUpper (body p)) && matches pathRE (body p)
+  T.isInfixOf "DONE" (T.toUpper (post p)) && matches pathRE (post p)
 
 -- | Case-insensitive regex match against a body.
 matches :: Text -> Text -> Bool
@@ -151,10 +151,10 @@ data PostLookup
   | PostCollision [Stored]
   deriving (Eq, Show)
 
--- | One citation in its original position in the post's @thread@ list.
+-- | One citation in its original position in the post's @edge@ list.
 -- 'PostAbsent' is a phantom citation and 'PostCollision' is an ambiguous one.
 data Citation = Citation
-  { citationId :: PostId,
+  { citationId :: Stamp,
     citationLookup :: PostLookup
   }
   deriving (Eq, Show)
@@ -169,8 +169,8 @@ data ThreadPost = ThreadPost
 -- | A resolved root, or the cited id grouping rows whose ancestry has no
 -- uniquely resolved parent. An unresolved key is evidence, not a parent guess.
 data ComponentKey
-  = ResolvedRoot PostId
-  | UnresolvedParent PostId
+  = ResolvedRoot Stamp
+  | UnresolvedParent Stamp
   deriving (Eq, Ord, Show)
 
 -- | One retained thread component. 'componentCollisions' names globally
@@ -179,13 +179,13 @@ data ComponentKey
 --
 -- 'componentPosts' is in reverse log order, preserving the established
 -- 'slicePosts' compatibility order. A renderer must sort explicitly, normally
--- with @sortOn (snd . stamp . threadPost)@, rather than treating this as
+-- with @sortOn (stamp . stamped . threadPost)@, rather than treating this as
 -- chronological order. A stable id sort retains reverse log order among rows
 -- that share an id.
 data ThreadComponent = ThreadComponent
   { componentKey :: ComponentKey,
     componentPosts :: [ThreadPost],
-    componentCollisions :: [PostId]
+    componentCollisions :: [Stamp]
   }
   deriving (Eq, Show)
 
@@ -205,7 +205,7 @@ data ComponentLookup
 -- | A pure index of post ids, thread components, and citation evidence. The
 -- constructor is hidden so lookups cannot bypass collision handling.
 data ThreadIndex = ThreadIndex
-  { postRows :: Map.Map PostId [Stored],
+  { postRows :: Map.Map Stamp [Stored],
     threadComponents :: [ThreadComponent]
   }
   deriving (Eq, Show)
@@ -221,14 +221,14 @@ indexThreads posts =
       threadComponents = map makeComponent (Map.toList groups)
     }
   where
-    frameId p = snd (stamp p)
+    frameId = stamp . stamped
     rows = Map.fromListWith (flip (++)) [(frameId p, [p]) | p <- posts]
     duplicateIds = Map.keysSet (Map.filter ((> 1) . length) rows)
     lookupRows pid = case Map.lookup pid rows of
       Nothing -> PostAbsent
       Just [p] -> PostFound p
       Just ps -> PostCollision ps
-    citationsFor p = [Citation cited (lookupRows cited) | cited <- thread (stamped p)]
+    citationsFor p = [Citation cited (lookupRows cited) | cited <- edge (stamped p)]
     rootOf = go []
       where
         go seen p
@@ -252,7 +252,7 @@ indexThreads posts =
         }
 
 -- | Collision-safe lookup of every stamped row carrying an id.
-lookupPost :: ThreadIndex -> PostId -> PostLookup
+lookupPost :: ThreadIndex -> Stamp -> PostLookup
 lookupPost index pid = case Map.lookup pid (postRows index) of
   Nothing -> PostAbsent
   Just [p] -> PostFound p
@@ -260,13 +260,13 @@ lookupPost index pid = case Map.lookup pid (postRows index) of
 
 -- | Find every component containing an actual row with the requested id.
 -- Unresolved grouping keys alone do not manufacture a matching post.
-lookupComponent :: ThreadIndex -> PostId -> ComponentLookup
+lookupComponent :: ThreadIndex -> Stamp -> ComponentLookup
 lookupComponent index pid = case filter contains (threadComponents index) of
   [] -> ComponentAbsent
   [component] -> ComponentFound component
   components -> ComponentCollision components
   where
-    contains = any ((== pid) . snd . stamp . threadPost) . componentPosts
+    contains = any ((== pid) . stamp . stamped . threadPost) . componentPosts
 
 -- | Partition stamped posts into slices. Posts without a parseable timestamp
 -- are dropped from time-based slicing, but kept for thread slicing (where the
@@ -282,7 +282,7 @@ slicePosts (WindowMinutes m) posts =
     [] -> []
     _ -> map (first bucketLabel) (Map.toList buckets)
   where
-    timed = [(fst (stamp p), p) | p <- posts]
+    timed = [(receipt p, p) | p <- posts]
     base = minimum (map fst timed)
     bucket t = floor (minutes base t) `div` m
     buckets = Map.fromListWith (flip (++)) (map (\(t, p) -> (bucket t, [p])) timed)
@@ -298,7 +298,7 @@ slicePosts ByThread posts =
 slicePosts ByAgent posts =
   sortOn fst [(k, v) | (k, v) <- Map.toList byAuthor]
   where
-    byAuthor = Map.fromListWith (++) [(from (stamped p), [p]) | p <- posts]
+    byAuthor = Map.fromListWith (++) [(author, [p]) | p <- posts, author <- from (stamped p)]
 
 addMinutes :: UTCTime -> Int -> UTCTime
 addMinutes t n = addUTCTime (fromIntegral (n * 60) :: NominalDiffTime) t
@@ -351,8 +351,8 @@ computeStats rules damping label posts =
     }
   where
     n = length posts
-    agents = sort $ Map.keys $ Map.fromList [(from (stamped p), ()) | p <- posts]
-    timestamps = map (fst . stamp) posts
+    agents = sort $ Set.toList $ Set.fromList [author | p <- posts, author <- from (stamped p)]
+    timestamps = map receipt posts
     (startTime, endTime) = case timestamps of
       [] -> (Nothing, Nothing)
       ts -> (Just (minimum ts), Just (maximum ts))
@@ -382,7 +382,7 @@ computeStats rules damping label posts =
       Nothing -> 0
       Just start ->
         let signalPosts = [p | p <- posts, classify rules (stamped p) == Signal]
-            signalTimes = map (fst . stamp) signalPosts
+            signalTimes = map receipt signalPosts
          in case signalTimes of
               [] -> 0
               ts -> minutes start (maximum ts)

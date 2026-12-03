@@ -17,19 +17,19 @@ module Free.Agent.Agent.Runner
 where
 
 import Circuit.Parser.Framing (Stored, decodeRow)
-import Circuit.Post (Post (..), PostId, mkPost)
-import Circuit.Shared (stamp, stamped)
+import Circuit.Post (Post (..), Stamp, mkPost)
+import Circuit.Shared (stamped)
 import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, displayException, fromException, try)
 import Control.Monad (void)
-import Data.Foldable (forM_, traverse_)
+import Data.Foldable (forM_)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (nub)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Free.Agent.Agent (Name)
+import Free.Agent.Agent (Name, Pending)
 import Free.Agent.Bus (postLocal)
 import Free.Agent.Bus.File
   ( Decision (..),
@@ -150,7 +150,7 @@ runAgentLoop ::
   -- | Finite authority to invoke this seat.
   DeliveryGrant ->
   -- | Handler: incoming mail batch -> turn of explicit post acts.
-  ([Stored] -> IO (Turn [Post Text Text])) ->
+  ([Stored] -> IO (Turn [Pending Text Text])) ->
   IO ()
 runAgentLoop agentName names root mQuiesce grant handleBatch = do
   hSetBuffering stdout LineBuffering
@@ -160,7 +160,7 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
   let path = root </> "log.jsonl"
       onQuiesce d = do
         let qc = fromMaybe (error "quiesce action without config") mQuiesce
-        _ <- postLocal root (mkPost agentName [qcPitboss qc] (decisionBody d))
+        _ <- postLocal root (\newStamp -> mkPost newStamp [agentName] [qcPitboss qc] (decisionBody d))
         pure ()
       -- A mark is control, not content, and only in the control form: a
       -- glyph alone on the body's first line. A peer's status report
@@ -175,22 +175,22 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
         case controlMark (stamped stored) of
           Just m
             | isEscalate m -> do
-                let relay =
-                      (mkPost agentName [] (markGlyph Escalate <> " escalation received; standing down"))
-                        { thread = [snd (stamp stored)],
+                let relay newStamp =
+                      (mkPost newStamp [agentName] [] (markGlyph Escalate <> " escalation received; standing down"))
+                        { edge = [stamp (stamped stored)],
                           to = maybe [] (pure . qcPitboss) mQuiesce
                         }
                 forM_ mQuiesce $ \_ -> postLocal root relay
           _ -> pure ()
-        writeCursor root agentName (snd (stamp stored) + 1)
+        writeCursor root agentName (stamp (stamped stored) + 1)
         pure Halt
       runBatch _ _ [] = pure Continue
       runBatch failures skips (stored : rest)
         | stopping stored = controlFlow stored
         | otherwise = do
             let (ordinary, remaining) = break stopping (stored : rest)
-                addressed = filter ((/= agentName) . from . stamped) ordinary
-                nextCursor = snd (stamp (last ordinary)) + 1
+                addressed = filter (notElem agentName . from . stamped) ordinary
+                nextCursor = stamp (stamped (last ordinary)) + 1
             if null addressed
               then writeCursor root agentName nextCursor >> runBatch failures skips remaining
               else
@@ -212,8 +212,8 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
       -- It gets its own small ceiling and an unmoved cursor instead.
       deliverBatch failures skips storedBatch nextCursor = attempt 1
         where
-          batchIds = map (snd . stamp) storedBatch
-          senders = nub [from p | p <- map stamped storedBatch, from p /= agentName]
+          batchIds = map (stamp . stamped) storedBatch
+          senders = nub [sender | p <- map stamped storedBatch, sender <- from p, sender /= agentName]
           reached = T.pack (show (nextCursor - 1))
           ids = T.intercalate "," (map (T.pack . show) batchIds)
           senderNote
@@ -238,12 +238,12 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
                   Right (TurnResponse replies) -> do
                     writeIORef skips 0
                     writeIORef failures 0
-                    let keep = not . isSuppressedReply defaultProtocol . body
-                    traverse_ (postLocal root) (filter keep replies)
+                    let keep pending = not (isSuppressedReply defaultProtocol (post (pending nextCursor)))
+                    published <- traverse (postLocal root) (filter keep replies)
                     writeTransaction root agentName nextCursor
                     writeCursor root agentName nextCursor
                     pure $
-                      if any ((== Just StandDown) . controlMark) replies
+                      if any ((== Just StandDown) . controlMark . stamped) published
                         then Halt
                         else Continue
                   Left e
@@ -364,22 +364,24 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
           -- addressed form bought a turn per notice, which failed while the
           -- provider was down and bought another — #707-#712 is that loop, six
           -- posts of pure overhead. It names every post id in the batch rather
-          -- than only the thread head, and carries what disk says about the
+          -- than only the edge head, and carries what disk says about the
           -- turn so "published then died" and "never ran" stop looking alike.
           notice bodyLine = do
             evidence <- batchEvidence root agentName batchIds
             void $
               postLocal
                 root
-                ( mkPost
-                    agentName
-                    []
-                    ( bodyLine
-                        <> senderNote
-                        <> "; evidence "
-                        <> evidence
-                        <> "; unaddressed on purpose — answering this would spend a turn on it"
-                    )
+                ( \newStamp ->
+                    mkPost
+                      newStamp
+                      [agentName]
+                      []
+                      ( bodyLine
+                          <> senderNote
+                          <> "; evidence "
+                          <> evidence
+                          <> "; unaddressed on purpose — answering this would spend a turn on it"
+                      )
                 )
   recoverTransaction root agentName
   cursor <- readCursor root agentName
@@ -412,7 +414,7 @@ batchEvidence ::
   -- | Seat name whose publications and transcript rows count.
   Name ->
   -- | Post ids in the batch.
-  [PostId] ->
+  [Stamp] ->
   IO Text
 batchEvidence root agentName ids = do
   published <- publishedAgainst
@@ -436,13 +438,13 @@ batchEvidence root agentName ids = do
           -- failure notice is one of them, and counting it would make every
           -- notice the evidence that a turn had published.
           let hits =
-                [ snd (stamp s)
+                [ stamp (stamped s)
                 | l <- ls,
                   Right s <- [decodeRow l],
                   let p = stamped s,
-                  from p == agentName,
+                  agentName `elem` from p,
                   not (null (to p)),
-                  snd (stamp s) > batchEnd || any (`elem` ids) (thread p)
+                  stamp (stamped s) > batchEnd || any (`elem` ids) (edge p)
                 ]
           pure $ case hits of
             [] -> "none"

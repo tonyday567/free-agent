@@ -22,8 +22,8 @@ where
 
 import Axioma.Common (assert, mkPost, tempRoot)
 import Circuit.Parser.Framing (decodeRow)
-import Circuit.Post (Post (..), PostId)
-import Circuit.Shared (stamp, stamped)
+import Circuit.Post (Post (..), Stamp)
+import Circuit.Shared (stamped)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (SomeException, fromException, throwIO, try)
 import Control.Monad (unless, void)
@@ -32,6 +32,7 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import Free.Agent.Agent (Pending)
 import Free.Agent.Agent.Runner (runAgentLoop)
 import Free.Agent.Bus (postLocal)
 import Free.Agent.Bus.File (readCursor, readTransaction, writeCursor)
@@ -57,7 +58,7 @@ resumeMessage =
 
 -- | A turn that settles nothing: the shape every witness uses as a stand-in
 -- whenever the turn itself is not the subject.
-settled :: Turn [Post Text Text]
+settled :: Turn [Pending Text Text]
 settled =
   Turn
     { awaitTurn = pure (TurnResponse []),
@@ -166,15 +167,15 @@ recoveryTopic = do
   cursorAfterFailure <- readCursor root "seat"
   markerAfterFailure <- readTransaction root "seat"
   posts <- logPosts root
-  let notices = [p | p <- posts, from p == "seat"]
-      noticeBody = T.intercalate " || " (map body notices)
+  let notices = [p | p <- posts, "seat" `elem` from p]
+      noticeBody = T.intercalate " || " (map post notices)
   assert "R1a a resume failure is re-presented to its own ceiling, then the seat stands down" $
     isJust exited && tries == 3
   assert "R1b the resume failure does not take the skip path: cursor unmoved, no transaction marker" $
     cursorAfterFailure == 0 && markerAfterFailure == Nothing
   assert "R1c the notice names every post id in the batch, not only the head" $
-    any (T.isInfixOf (T.pack (show (snd (stamp p1)))) . body) notices
-      && any (T.isInfixOf (T.pack (show (snd (stamp p2)))) . body) notices
+    any (T.isInfixOf (T.pack (show (stamp (stamped p1)))) . post) notices
+      && any (T.isInfixOf (T.pack (show (stamp (stamped p2)))) . post) notices
   assert "R1d the notice names the failure class and the ceiling it reached" $
     T.isInfixOf "resume failed" noticeBody
       && T.isInfixOf "attempt 3 of 3" noticeBody
@@ -186,13 +187,13 @@ recoveryTopic = do
   -- R1 restart: the same batch is still there and is delivered to a working
   -- turn. The cursor only moves because a turn answered.
   -------------------------------------------------------------------------
-  seen <- newIORef ([] :: [PostId])
+  seen <- newIORef ([] :: [Stamp])
   answered <- newIORef False
   done' <- newEmptyMVar
   grant' <- newDeliveryGrant 100
   halt <- postLocal root (mkPost "runner" ["seat"] (markGlyph Landed))
   let healthy batch = do
-        modifyIORef' seen (++ map (snd . stamp) batch)
+        modifyIORef' seen (++ map (stamp . stamped) batch)
         pure
           settled
             { awaitTurn = do
@@ -206,9 +207,9 @@ recoveryTopic = do
   cursorAfterRestart <- readCursor root "seat"
   markerAfterRestart <- readTransaction root "seat"
   assert "R1f a restart re-delivers exactly the batch the resume failure left behind" $
-    isJust exited' && redelivered == [snd (stamp p1), snd (stamp p2)] && answeredTurn
+    isJust exited' && redelivered == [stamp (stamped p1), stamp (stamped p2)] && answeredTurn
   assert "R1g the re-delivered batch is committed: transaction then cursor past the halt post" $
-    markerAfterRestart == Just (snd (stamp p2) + 1) && cursorAfterRestart == snd (stamp halt) + 1
+    markerAfterRestart == Just (stamp (stamped p2) + 1) && cursorAfterRestart == stamp (stamped halt) + 1
 
   exists <- doesDirectoryExist root
   unless (not exists) (removePathForcibly root)
@@ -234,15 +235,15 @@ recoveryTopic = do
   cursor2 <- readCursor root2 "seat"
   marker2 <- readTransaction root2 "seat"
   posts2 <- logPosts root2
-  let notices2 = [p | p <- posts2, from p == "seat"]
-      noticeBody2 = T.intercalate " || " (map body notices2)
+  let notices2 = [p | p <- posts2, "seat" `elem` from p]
+      noticeBody2 = T.intercalate " || " (map post notices2)
   assert "R2a a failed turn is retried once, then skipped" $
     isJust exited2 && tries2 == 2
   assert "R2b the skip is a committed decision: transaction marker and cursor past the batch" $
-    marker2 == Just (snd (stamp q2) + 1) && cursor2 == snd (stamp halt2) + 1
+    marker2 == Just (stamp (stamped q2) + 1) && cursor2 == stamp (stamped halt2) + 1
   assert "R2c the skip notice names every batch id and is unaddressed" $
-    any (T.isInfixOf (T.pack (show (snd (stamp q1)))) . body) notices2
-      && any (T.isInfixOf (T.pack (show (snd (stamp q2)))) . body) notices2
+    any (T.isInfixOf (T.pack (show (stamp (stamped q1)))) . post) notices2
+      && any (T.isInfixOf (T.pack (show (stamp (stamped q2)))) . post) notices2
       && all (null . to) notices2
   assert "R2d the skip notice reports that no turn published and no transcript row exists" $
     T.isInfixOf "evidence published none; transcript none" noticeBody2
@@ -263,18 +264,18 @@ recoveryTopic = do
   done3 <- newEmptyMVar
   grant3 <- newDeliveryGrant 100
   let publishesThenDies batch = do
-        let ids = map (snd . stamp) batch
-        void $ postLocal root3 (mkPost "seat" ["human"] "half a reply") {thread = ids}
+        let ids = map (stamp . stamped) batch
+        void $ postLocal root3 (\newStamp -> (mkPost "seat" ["human"] "half a reply" newStamp) {edge = ids})
         throwIO (userError "child died after publishing")
   _ <- forkIO (runAgentLoop "seat" ["seat"] root3 Nothing grant3 publishesThenDies >> putMVar done3 ())
   exited3 <- timeout 30000000 (takeMVar done3)
   posts3 <- logPosts root3
-  let notices3 = [p | p <- posts3, from p == "seat", T.isInfixOf "failed on posts" (body p)]
+  let notices3 = [p | p <- posts3, "seat" `elem` from p, T.isInfixOf "failed on posts" (post p)]
   assert "R3a a turn that published then died leaves its publication in the notice evidence" $
     isJust exited3 && case notices3 of
       [n] ->
-        T.isInfixOf "evidence published " (body n)
-          && not (T.isInfixOf "evidence published none" (body n))
+        T.isInfixOf "evidence published " (post n)
+          && not (T.isInfixOf "evidence published none" (post n))
       _ -> False
   exists3 <- doesDirectoryExist root3
   unless (not exists3) (removePathForcibly root3)

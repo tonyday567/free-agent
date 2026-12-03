@@ -3,9 +3,9 @@
 -- | The halt-mark grammar as a type.
 --
 -- Marks are the bus's boundary vocabulary: a finite set of glyphs that
--- prefix a post body and announce the post's role in an exchange.
+-- prefix a post payload and announce the post's role in an exchange.
 --
--- A mark is control only in the control form — alone on the body's first
+-- A mark is control only in the control form — alone on the payload's first
 -- line, where the glyph is the whole message. A mark that leads words is a
 -- label, and the words are the message; 'controlMark' is that judgement and
 -- 'markOf' is the grammar without it.
@@ -53,9 +53,9 @@ markGlyph = \case
   StandDown -> "\x1F535" -- 🔵
   Timeout -> "\x231B" -- ⌛
 
--- | Parse a mark from the start of a body. Tolerates the emoji variation
+-- | Parse a mark from the start of a payload. Tolerates the emoji variation
 -- selector (U+FE0F) between glyph and rest. Exact glyphs only — no fuzzy
--- matching, so a body that merely talks about marks is not one.
+-- matching, so a payload that merely talks about marks is not one.
 parseMark :: Text -> Maybe Mark
 parseMark t = go [minBound .. maxBound]
   where
@@ -67,13 +67,13 @@ parseMark t = go [minBound .. maxBound]
       where
         glyph = markGlyph m
 
--- | The mark carried by a post's body, if any.
+-- | The mark carried by a post's payload, if any.
 markOf :: Post Text Text -> Maybe Mark
-markOf = parseMark . body
+markOf = parseMark . post
 
 -- | The mark a post is controlled by, if it is written in the control form.
 --
--- The glyphs do two jobs, and the body's first line says which. A mark
+-- The glyphs do two jobs, and the post's first line says which. A mark
 -- alone on that line is the whole message — a command: halt, escalate, the
 -- envelope itself. A mark that leads words on that line is a label — the
 -- status prefix the runner's cards and reports use (@🟢 tranche 1 done@,
@@ -89,7 +89,7 @@ controlMark p =
       | line == markGlyph m || line == markGlyph m <> "\xFE0F" -> Just m
     _ -> Nothing
   where
-    line = T.strip (T.takeWhile (/= '\n') (body p))
+    line = T.strip (T.takeWhile (/= '\n') (post p))
 
 -- | Halt marks: the exchange is over. 'Landed' and 'StandDown'.
 -- 'Timeout' is deliberately not one — a timeout decides nothing.

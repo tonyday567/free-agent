@@ -10,10 +10,10 @@ module Free.Agent.Seat.Runtime
 where
 
 import Circuit.Parser.Framing (Stored)
-import Circuit.Post (Post (..), PostId, mkPost)
-import Circuit.Shared (stamp, stamped)
+import Circuit.Post (Post (..), Stamp, mkPost)
+import Circuit.Shared (stamped)
 import Control.Exception (IOException, bracket, onException, throwIO, try)
-import Control.Monad (forM_)
+import Control.Monad (forM, forM_)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (nub, partition)
 import Data.Maybe (fromMaybe)
@@ -21,7 +21,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time.Clock (getCurrentTime)
-import Free.Agent.Agent (Name)
+import Free.Agent.Agent (Name, Pending)
 import Free.Agent.Backend
 import Free.Agent.Bus (postLocal, readFileStrict, readLogStrict)
 import Free.Agent.Bus.File
@@ -66,19 +66,19 @@ data Seat = Seat
     seatQuiesce :: Maybe QuiesceConfig,
     seatBackend :: Backend,
     seatPrompt :: [Stored] -> IO Text,
-    seatAfterCompleted :: IO [Post Text Text]
+    seatAfterCompleted :: IO [Pending Text Text]
   }
 
 -- | What disk already knows about an input batch. An active marker or a
 -- settled-turn row makes automatic crash recovery ambiguous: exactly-once
--- cannot be reconstructed by invoking the opaque client again. A threaded
--- publication is useful forensic evidence but is not turn identity, because
+-- cannot be reconstructed by invoking the opaque client again. A publication
+-- carrying provenance is useful forensic evidence but is not turn identity, because
 -- the agent can publish independently through its bus tool. Failed/cancelled
 -- rows without an active marker are completed terminal evidence, so a later
 -- explicit launch remains the declared retry.
 data BatchFootprint = BatchFootprint
-  { footprintPublished :: [PostId],
-    footprintTranscript :: [(PostId, Text)],
+  { footprintPublished :: [Stamp],
+    footprintTranscript :: [(Stamp, Text)],
     footprintActive :: Bool
   }
 
@@ -107,7 +107,7 @@ runSeat seat = do
 
       let onQuiesce decision = do
             let qc = fromMaybe (error "quiesce action without config") (seatQuiesce seat)
-            _ <- postLocal root (mkPost agentName [qcPitboss qc] (decisionBody decision))
+            _ <- postLocal root (\newStamp -> mkPost newStamp [agentName] [qcPitboss qc] (decisionBody decision))
             pure ()
           stopping stored = case controlMark (stamped stored) of
             Just mark -> isHalt mark || isEscalate mark
@@ -117,17 +117,17 @@ runSeat seat = do
               Just mark
                 | isEscalate mark ->
                     forM_ (seatQuiesce seat) $ \qc -> do
-                      let relay =
-                            (mkPost agentName [] (markGlyph Escalate <> " escalation received; standing down"))
-                              { thread = [snd (stamp stored)],
+                      let relay newStamp =
+                            (mkPost newStamp [agentName] [] (markGlyph Escalate <> " escalation received; standing down"))
+                              { edge = [stamp (stamped stored)],
                                 to = [qcPitboss qc]
                               }
                       _ <- postLocal root relay
                       pure ()
               _ -> pure ()
             current <- readCursor root agentName
-            clearAdmitted root agentName [snd (stamp stored)]
-            writeCursor root agentName (max current (snd (stamp stored) + 1))
+            clearAdmitted root agentName [stamp (stamped stored)]
+            writeCursor root agentName (max current (stamp (stamped stored) + 1))
             pure Halt
 
           runBatch [] = pure Continue
@@ -135,13 +135,13 @@ runSeat seat = do
             | stopping stored = controlFlow stored
             | otherwise = do
                 let (ordinary, remaining) = break stopping (stored : rest)
-                    addressed = filter ((/= agentName) . from . stamped) ordinary
-                    batchCursor = snd (stamp (last ordinary)) + 1
+                    addressed = filter (notElem agentName . from . stamped) ordinary
+                    batchCursor = stamp (stamped (last ordinary)) + 1
                 current <- readCursor root agentName
                 let nextCursor = max current batchCursor
                 if null addressed
                   then do
-                    clearAdmitted root agentName (map (snd . stamp) ordinary)
+                    clearAdmitted root agentName (map (stamp . stamped) ordinary)
                     writeCursor root agentName nextCursor
                     runBatch remaining
                   else
@@ -150,13 +150,13 @@ runSeat seat = do
                       Halt -> pure Halt
 
           deliverBatch storedBatch nextCursor = do
-            prior <- readBatchFootprint root agentName (map (snd . stamp) storedBatch)
+            prior <- readBatchFootprint root agentName (map (stamp . stamped) storedBatch)
             if footprintAmbiguous prior
               then ambiguousBatch
               else attempt 1 AutomaticSession
             where
-              batchIds = map (snd . stamp) storedBatch
-              senders = nub [from p | p <- map stamped storedBatch, from p /= agentName]
+              batchIds = map (stamp . stamped) storedBatch
+              senders = nub [sender | p <- map stamped storedBatch, sender <- from p, sender /= agentName]
               ids = T.intercalate "," (map (T.pack . show) batchIds)
               senderNote
                 | null senders = ""
@@ -164,8 +164,8 @@ runSeat seat = do
 
               notice line = do
                 footprint <- readBatchFootprint root agentName batchIds
-                postLocal root $
-                  mkPost agentName [] $
+                postLocal root $ \newStamp ->
+                  mkPost newStamp [agentName] [] $
                     line
                       <> senderNote
                       <> "; "
@@ -200,7 +200,7 @@ runSeat seat = do
                 event <- nextEvent session
                 case event of
                   Output output -> do
-                    _ <- postLocal root (mkPost agentName [] (outputText output))
+                    _ <- postLocal root (\newStamp -> mkPost newStamp [agentName] [] (outputText output))
                     drain n sessionChoice started
                   Settled (Unavailable why) -> clearActive >> environmentFailed why
                   Settled outcome -> do
@@ -213,12 +213,12 @@ runSeat seat = do
                     case outcome of
                       Completed _ -> do
                         extra <- seatAfterCompleted seat
-                        publish extra
+                        published <- publish extra
                         clearAdmitted root agentName batchIds
                         writeTransaction root agentName nextCursor
                         writeCursor root agentName nextCursor
                         writeIORef skips 0
-                        pure $ if any ((== Just StandDown) . controlMark) extra then Halt else Continue
+                        pure $ if any ((== Just StandDown) . controlMark . stamped) published then Halt else Continue
                       Cancelled _ -> pure Halt
                       Stale why _
                         | sessionChoice == AutomaticSession -> do
@@ -233,14 +233,13 @@ runSeat seat = do
               clearActive = removeFile (activeBatchPath root agentName)
 
               publish posts =
-                forM_ (filter keep posts) $ \post -> do
-                  _ <- postLocal root post
-                  pure ()
+                forM (filter keep posts) $ \pending ->
+                  postLocal root pending
                 where
-                  keep = not . isSuppressedReply defaultProtocol . body
+                  keep pending = not (isSuppressedReply defaultProtocol (post (pending nextCursor)))
 
               recordTranscript n outcome started ended =
-                appendBackendTranscript transcript (snd (stamp (last storedBatch))) started ended (Just n) outcome
+                appendBackendTranscript transcript (stamp (stamped (last storedBatch))) started ended (Just n) outcome
 
               environmentFailed why = do
                 TIO.hPutStrLn stderr $ "🔴 " <> agentName <> " backend unavailable on posts " <> ids <> ": " <> T.take 400 why
@@ -280,10 +279,10 @@ runSeat seat = do
             tailLogWithReview path names cursor (fmap (\qc -> (qc, onQuiesce)) (seatQuiesce seat)) (reviewAdmitted root agentName) $ \storedBatch -> do
               admitted <- readAdmitted root agentName
               let permitted stored =
-                    snd (stamp stored) `elem` admitted
-                      || maybe True (from (stamped stored) `elem`) (seatWakeFrom seat)
+                    stamp (stamped stored) `elem` admitted
+                      || maybe True (\permittedSenders -> any (`elem` permittedSenders) (from (stamped stored))) (seatWakeFrom seat)
                   (allowed, denied) = partition permitted storedBatch
-              quarantinePosts root agentName (map (snd . stamp) denied)
+              quarantinePosts root agentName (map (stamp . stamped) denied)
               if null allowed
                 then pure Continue
                 else do
@@ -302,7 +301,7 @@ outcomeDetail kind why = T.pack (show kind) <> ": " <> why
 -- interrupted or failed turn whose reply was never settled. Publication alone
 -- is deliberately insufficient. The active marker is claimed before client
 -- invocation and cleared only after terminal evidence is appended, so it owns
--- the ordinary crash window; a bus thread citation carries no such causation.
+-- the ordinary crash window; a bus edge citation carries no such causation.
 -- If an operator deletes both active and settled evidence after a turn has
 -- published, no file-local predicate can recover that lost turn identity.
 footprintAmbiguous :: BatchFootprint -> Bool
@@ -333,7 +332,7 @@ renderFootprint footprint =
 -- | Claim one same-name active batch atomically. A competing process that
 -- loses exclusive creation must take the ambiguity path; it never waits for
 -- the winner to clear the marker and then invokes the input itself.
-claimActiveBatch :: FilePath -> Name -> [PostId] -> IO Bool
+claimActiveBatch :: FilePath -> Name -> [Stamp] -> IO Bool
 claimActiveBatch root agentName batchIds = do
   let path = activeBatchPath root agentName
   created <-
@@ -367,14 +366,14 @@ recoverCommittedActive root agentName = do
     then pure ()
     else do
       content <- readFileStrict path
-      case (completed, readMaybe (T.unpack content) :: Maybe [PostId]) of
+      case (completed, readMaybe (T.unpack content) :: Maybe [Stamp]) of
         (Just nextCursor, Just activeIds)
           | all (< nextCursor) activeIds -> do
               _ <- try (removeFile path) :: IO (Either IOException ())
               pure ()
         _ -> pure ()
 
-readBatchFootprint :: FilePath -> Name -> [PostId] -> IO BatchFootprint
+readBatchFootprint :: FilePath -> Name -> [Stamp] -> IO BatchFootprint
 readBatchFootprint root agentName ids = do
   published <- readPublished
   transcript <- readTranscript
@@ -387,7 +386,7 @@ readBatchFootprint root agentName ids = do
         then pure False
         else do
           content <- readFileStrict path
-          pure $ case (readMaybe (T.unpack content) :: Maybe [PostId]) of
+          pure $ case (readMaybe (T.unpack content) :: Maybe [Stamp]) of
             Just activeIds -> any (`elem` ids) activeIds
             Nothing -> True
     readPublished = do
@@ -398,11 +397,11 @@ readBatchFootprint root agentName ids = do
         else do
           posts <- readLogStrict path
           pure
-            [ snd (stamp stored)
+            [ stamp (stamped stored)
             | stored <- posts,
               let post = stamped stored,
-              from post == agentName,
-              any (`elem` ids) (thread post)
+              agentName `elem` from post,
+              any (`elem` ids) (edge post)
             ]
     readTranscript = do
       let path = root </> ".transcripts" </> T.unpack agentName <> ".jsonl"

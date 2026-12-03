@@ -9,7 +9,8 @@ where
 
 import Axioma.Common (assert, mkPost, tempRoot)
 import Circuit.Parser.Framing (Stored)
-import Circuit.Shared (stamp)
+import Circuit.Post (stamp)
+import Circuit.Shared (stamped)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, displayException, try)
 import Data.List (sort)
@@ -76,7 +77,7 @@ lifecycleTopic = do
               ids <-
                 mapM
                   ( \i ->
-                      snd . stamp
+                      stamp . stamped
                         <$> postLocal root (mkPost ("w" <> T.pack (show w)) ["seat"] (T.pack (show (w, i))))
                   )
                   [1 .. iterations]
@@ -91,5 +92,5 @@ lifecycleTopic = do
           sort (concat collected) == [0 .. total - 1]
         (posts :: [Stored]) <- readLogStrict (root </> "log.jsonl")
         assert "the file contains every locked append exactly once" $
-          sort (map (snd . stamp) posts) == [0 .. total - 1]
+          sort (map (stamp . stamped) posts) == [0 .. total - 1]
     removePathForcibly root

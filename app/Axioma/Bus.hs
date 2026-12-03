@@ -8,8 +8,8 @@ where
 
 import Axioma.Common (assert, mkPost, tempRoot)
 import Circuit.Parser.Framing (RowError (..), Stored, decodeRow)
-import Circuit.Post (Post (..), PostId, deliversTo, watch)
-import Circuit.Shared (Stamped (..), stamp, stamped)
+import Circuit.Post (Post (..), Stamp, deliversTo)
+import Circuit.Shared (Stamped (..), stamped)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, bracket, evaluate, try)
 import Control.Monad (replicateM)
@@ -21,7 +21,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, getCurrentTime, parseTimeM)
 import Data.Time.Format.ISO8601 (iso8601Show)
-import Free.Agent.Agent (PureAgent, cellToAgent, loop, tape)
+import Free.Agent.Agent (Pending, PureAgent, cellToAgent, loop, tape)
 import Free.Agent.Agent.Runner (runAgentLoop)
 import Free.Agent.Bus (decodeLogStrict, postLocal, readFileStrict)
 import Free.Agent.Bus.Claim (claimTask, listClaims)
@@ -45,14 +45,14 @@ import System.Timeout (timeout)
 parseTimeText :: Text -> Maybe UTCTime
 parseTimeText = parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S" . T.unpack
 
-ioTurn :: IO [Post Text Text] -> IO (Turn [Post Text Text])
+ioTurn :: IO [Pending Text Text] -> IO (Turn [Pending Text Text])
 ioTurn action =
   deliverTo
     (\_ _ -> pure Invocation {runInvocation = TurnResponse <$> action, cancelInvocation = pure False})
     ()
     ""
 
-runTestAgent :: Text -> [Text] -> FilePath -> Maybe QuiesceConfig -> ([Stored] -> IO (Turn [Post Text Text])) -> IO ()
+runTestAgent :: Text -> [Text] -> FilePath -> Maybe QuiesceConfig -> ([Stored] -> IO (Turn [Pending Text Text])) -> IO ()
 runTestAgent agentName names root mQuiesce handle = do
   grant <- newDeliveryGrant 100
   runAgentLoop agentName names root mQuiesce grant handle
@@ -354,9 +354,9 @@ busTopic = do
   putStrLn "bus task READY view"
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped (ts, i) (Post f audience ancestors text)
+          Just ts -> Stamped ts (Post i [f] audience ancestors text)
           Nothing -> error "bad READY fixture timestamp"
-        readyIds = map (snd . stamp) . readyPosts defaultProtocol
+        readyIds = map (stamp . stamped) . readyPosts defaultProtocol
         posts =
           [ stored 0 "moka" [] [] "TASK · open offer",
             stored 1 "moka" [] [] "TASK · claimed offer",
@@ -385,7 +385,7 @@ busTopic = do
 
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped (ts, i) (Post f audience ancestors text)
+          Just ts -> Stamped ts (Post i [f] audience ancestors text)
           Nothing -> error "bad custom protocol fixture timestamp"
         custom =
           defaultProtocol
@@ -398,7 +398,7 @@ busTopic = do
               protocolAddressPrefix = "%",
               protocolAddressTerminator = "="
             }
-        customReadyIds = map (snd . stamp) . readyPosts custom
+        customReadyIds = map (stamp . stamped) . readyPosts custom
         posts =
           [ stored 50 "moka" [] [] "ASK open",
             stored 51 "moka" [] [] "ASK claimed",
@@ -416,15 +416,15 @@ busTopic = do
     assert "a supplied protocol owns kinds, link tokens, and announcement addresses" $
       customReadyIds posts == [50, 58]
     assert "custom controls are not silently accepted by the default protocol" $
-      map (snd . stamp) (readyPosts defaultProtocol posts) == []
+      map (stamp . stamped) (readyPosts defaultProtocol posts) == []
     assert "default kind matching remains exact and case-sensitive" $
       null (readyPosts defaultProtocol [stored 62 "moka" [] [] "task lower", stored 63 "moka" [] [] "Task title"])
 
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped (ts, i) (Post f audience ancestors text)
+          Just ts -> Stamped ts (Post i [f] audience ancestors text)
           Nothing -> error "bad READY conflict fixture timestamp"
-        readyIds = map (snd . stamp) . readyPosts defaultProtocol
+        readyIds = map (stamp . stamped) . readyPosts defaultProtocol
         posts =
           [ stored 20 "moka" [] [] "TASK · contested blocker",
             stored 21 "mucho" ["moka"] [20] "CLAIM · task 20",
@@ -439,9 +439,9 @@ busTopic = do
 
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped (ts, i) (Post f audience ancestors text)
+          Just ts -> Stamped ts (Post i [f] audience ancestors text)
           Nothing -> error "bad ancestry fixture timestamp"
-        readyIds = map (snd . stamp) . readyPosts defaultProtocol
+        readyIds = map (stamp . stamped) . readyPosts defaultProtocol
         offer = stored 30 "moka" [] [] "TASK · parcel alpha"
         claimInside = stored 31 "mucho" ["moka"] [30] "CLAIM · parcel alpha"
         claimOutside = stored 31 "mucho" ["moka"] [] "CLAIM · parcel alpha"
@@ -502,7 +502,7 @@ busTopic = do
   -------------------------------------------------------------------------
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped (ts, i) (Post f audience ancestors text)
+          Just ts -> Stamped ts (Post i [f] audience ancestors text)
           Nothing -> error "bad READY distance fixture timestamp"
         near = stored 42 "moka" [] [] "TASK · omega parcel"
         far = stored 43 "moka" [] [] "TASK · sigma parcel"
@@ -539,7 +539,7 @@ busTopic = do
           postLocal root (mkPost "human" ["m1a"] (markGlyph Landed))
     -- Pin the cursor to 0 up front (the Q7 idiom): fork-first + plant is
     -- a scheduling race under -threaded — if the plant wins, the seat's
-    -- latestPostId cold-boot skips the script.
+    -- latestStamp cold-boot skips the script.
     writeCursor root "m1a" 0
     done <- newEmptyMVar
     _ <-
@@ -550,17 +550,17 @@ busTopic = do
           root
           Nothing
           ( \storedBatch ->
-              ioTurn (pure [mkPost "m1a" [from (stamped stored)] ("ack: " <> body (stamped stored)) | stored <- storedBatch])
+              ioTurn (pure [mkPost "m1a" (from (stamped stored)) ("ack: " <> post (stamped stored)) | stored <- storedBatch])
           )
           >> putMVar done ()
     _ <- plant
     takeMVar done
     content <- TIO.readFile path
     let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        replies = [stamped s | s <- parsed, from (stamped s) == "m1a"]
+        replies = [stamped s | s <- parsed, "m1a" `elem` from (stamped s)]
     assert "M1a runAgentLoop does not infer ancestry for an explicit post act" $
       case replies of
-        [r] -> body r == "ack: ask" && thread r == []
+        [r] -> post r == "ack: ask" && edge r == []
         _ -> False
     removePathForcibly root
 
@@ -576,7 +576,7 @@ busTopic = do
     writeCursor root "batch" 0
     _ <- postLocal root (mkPost "human" ["batch"] "one")
     _ <- postLocal root (mkPost "human" ["batch"] "two")
-    seen <- newIORef ([] :: [[PostId]])
+    seen <- newIORef ([] :: [[Stamp]])
     done <- newEmptyMVar
     _ <-
       forkIO $
@@ -586,7 +586,7 @@ busTopic = do
           root
           Nothing
           ( \storedBatch -> do
-              modifyIORef' seen (map (snd . stamp) storedBatch :)
+              modifyIORef' seen (map (stamp . stamped) storedBatch :)
               ioTurn (pure [])
           )
           >> putMVar done ()
@@ -607,7 +607,7 @@ busTopic = do
     transaction <- readTransaction root "batch"
     content <- TIO.readFile (root </> "log.jsonl")
     let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        publications = [stamped s | s <- parsed, from (stamped s) == "batch"]
+        publications = [stamped s | s <- parsed, "batch" `elem` from (stamped s)]
     assert "backlog drains into one turn and live singleton delivery is a batch of one" $
       batches == [[0, 1], [2]]
     assert "quiet turns write the transaction before advancing past the batch" $
@@ -624,9 +624,9 @@ busTopic = do
     _ <- postLocal root (mkPost "human" ["recover"] "one")
     _ <- postLocal root (mkPost "human" ["recover"] "two")
     _ <- postLocal root (mkPost "human" ["recover"] (markGlyph Landed))
-    seen <- newIORef ([] :: [[PostId]])
+    seen <- newIORef ([] :: [[Stamp]])
     attempts <- newIORef (0 :: Int)
-    afterFailure <- newIORef (Nothing :: Maybe (PostId, Maybe PostId))
+    afterFailure <- newIORef (Nothing :: Maybe (Stamp, Maybe Stamp))
     done <- newEmptyMVar
     _ <-
       forkIO $
@@ -636,7 +636,7 @@ busTopic = do
           root
           Nothing
           ( \storedBatch -> do
-              modifyIORef' seen (map (snd . stamp) storedBatch :)
+              modifyIORef' seen (map (stamp . stamped) storedBatch :)
               n <- readIORef attempts
               writeIORef attempts (n + 1)
               if n == 0
@@ -674,7 +674,7 @@ busTopic = do
           root
           Nothing
           ( \storedBatch -> do
-              modifyIORef' seen (map (snd . stamp) storedBatch :)
+              modifyIORef' seen (map (stamp . stamped) storedBatch :)
               ioTurn (pure [])
           )
           >> putMVar restarted ()
@@ -738,12 +738,12 @@ busTopic = do
         relays =
           [ stamped s
           | s <- parsed,
-            from (stamped s) == "m1r",
+            "m1r" `elem` from (stamped s),
             to (stamped s) == ["boss"]
           ]
     assert "M1a the escalation relay to the pitboss cites the ask" $
       case relays of
-        [r] -> thread r == [0] && "escalation received" `T.isInfixOf` body r
+        [r] -> edge r == [0] && "escalation received" `T.isInfixOf` post r
         _ -> False
     removePathForcibly root
 
@@ -769,28 +769,26 @@ busTopic = do
         -- (post-step observation), so the parent's log index is
         -- length hist - 1.  Halt marks are control: silence, and the
         -- loop quiesces.
-        q7Seat :: [Post Text Text] -> [Post Text Text]
+        q7Seat :: [Post Text Text] -> [Pending Text Text]
         q7Seat hist =
           let p = case hist of
                 (x : _) -> x
                 [] -> error "Q7: empty history"
-              parentId = fromIntegral (length hist - 1) :: PostId
            in case controlMark p of
                 Just m
                   | isHalt m -> []
-                _ -> [(mkPost seatName [from p] ("ack: " <> body p)) {thread = [parentId]}]
-        agent = cellToAgent (tape q7Seat) :: PureAgent [Post Text Text] (Post Text Text) [Post Text Text]
+                _ -> [\newStamp -> (mkPost seatName (from p) ("ack: " <> post p) newStamp) {edge = [stamp p]}]
+        agent = cellToAgent (tape q7Seat) :: PureAgent [Post Text Text] (Post Text Text) [Pending Text Text]
         a = mkPost "human" [seatName] "one"
         b = mkPost "human" [seatName] "two"
         c = mkPost "human" [seatName] "three"
         stopper = mkPost "human" [seatName] (markGlyph Landed)
-        -- The pure Log is newest-first (post = cons); seeding it
-        -- newest-first makes the whole lifecycle consistent, and
-        -- 'watch' is the calculus's own oldest-first reading.
-        (_, pureLog, _) = loop [(seatName, agent)] [stopper, c, b, a]
-        pureTimeline = watch ["human", seatName] pureLog
+        -- The pure log is newest-first; reversing it gives the operational
+        -- driver's oldest-first timeline.
+        (_, pureLog, _) = loop [(seatName, agent)] [stopper 3, c 2, b 1, a 0]
+        pureTimeline = reverse (filter (\p -> deliversTo p ["human", seatName]) pureLog)
     -- Operational side: the cursor is pinned to 0 up front — the
-    -- cold-boot default (latestPostId) would skip the script, which is
+    -- cold-boot default (latestStamp) would skip the script, which is
     -- exactly the divergence this test exists to catch.
     root <- tempRoot "free-agent-q7-seam"
     let logPath = root </> "log.jsonl"
@@ -818,9 +816,10 @@ busTopic = do
           ( \storedBatch ->
               ioTurn
                 ( pure
-                    [ (mkPost seatName [from (stamped stored)] ("ack: " <> body (stamped stored)))
-                        { thread = [snd (stamp stored)]
-                        }
+                    [ \newStamp ->
+                        (mkPost seatName (from (stamped stored)) ("ack: " <> post (stamped stored)) newStamp)
+                          { edge = [stamp (stamped stored)]
+                          }
                     | stored <- storedBatch
                     ]
                 )
@@ -858,15 +857,15 @@ busTopic = do
     takeMVar done
     content <- TIO.readFile (root </> "log.jsonl")
     let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        replies = [stamped s | s <- parsed, from (stamped s) == "quiet"]
+        replies = [stamped s | s <- parsed, "quiet" `elem` from (stamped s)]
     assert "LOCAL response text publishes no reply act" $ replies == []
-    let acts = replyAct defaultProtocol "quiet" "@human: acknowledged"
+    let acts = map ($ 0) (replyAct defaultProtocol "quiet" "@human: acknowledged")
     assert "an addressed response publishes without inferred ancestry or extra audience" $
       case acts of
         [reply] ->
           to reply == ["human"]
-            && body reply == "acknowledged"
-            && thread reply == []
+            && post reply == "acknowledged"
+            && edge reply == []
         _ -> False
     removePathForcibly root
 
@@ -945,7 +944,7 @@ busTopic = do
     let landed = map stamped (mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content))
         replyPost = last landed
     assert "post --thread stores one ancestry edge to the named post" $
-      thread replyPost == [0]
+      edge replyPost == [0]
     assert "post delivers to its audience and not to its sender" $
       deliversTo replyPost ["ops"] && not (deliversTo replyPost ["seat"])
     -- One rule for every post: the parent must exist.
@@ -953,10 +952,10 @@ busTopic = do
     missing <- checkThreadId root 99
     assert "the shared --thread rule accepts an existing id and refuses a typo" $
       present == Right () && case missing of Left _ -> True; Right _ -> False
-    let jsonPost = mkPost "a" ["old"] "body"
+    let jsonPost = mkPost "a" ["old"] "body" 0
     assert "no thread flag leaves a JSON post untouched" $
       applyThreadFlag Nothing jsonPost == jsonPost
     assert "a thread flag sets one edge without changing the audience" $
-      thread (applyThreadFlag (Just 4) jsonPost) == [4]
+      edge (applyThreadFlag (Just 4) jsonPost) == [4]
         && to (applyThreadFlag (Just 4) jsonPost) == ["old"]
     removePathForcibly root

@@ -5,8 +5,8 @@
 module Main (main) where
 
 import Circuit.Parser.Framing (Stored)
-import Circuit.Post (Post (..), PostId, mkPost)
-import Circuit.Shared (stamp, stamped)
+import Circuit.Post (Post (..), Stamp, mkPost)
+import Circuit.Shared (stamped)
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket)
 import Control.Monad (unless)
@@ -35,7 +35,7 @@ data ClientReport = ClientReport
   { reportActs :: [Text],
     reportOutputChannels :: [[OutputChannel]],
     reportTranscriptRows :: Int,
-    reportCursor :: PostId
+    reportCursor :: Stamp
   }
   deriving (Eq, Show)
 
@@ -109,19 +109,19 @@ execute client root = do
       && backendSessions caps == FileSessions
       && backendDelivery caps == OneShot
 
-  firstCause <- postLocal root (mkPost "runner" [name] "send-turn")
+  firstCause <- postLocal root (\newStamp -> mkPost newStamp ["runner"] [name] "send-turn")
   (firstOutputs, firstOutcome) <-
     completedTurn root transcript session name firstCause (defaultRequest "send-turn")
   require "send settles once with declared session and process evidence" $
     completedEvidence caps firstOutcome
 
-  secondCause <- postLocal root (mkPost "runner" [name] "resume-turn")
+  secondCause <- postLocal root (\newStamp -> mkPost newStamp ["runner"] [name] "resume-turn")
   (secondOutputs, secondOutcome) <-
     completedTurn root transcript session name secondCause (defaultRequest "resume-turn")
   require "resume reuses the stored session through AutomaticSession" $
     completedEvidence caps secondOutcome
 
-  cancelCause <- postLocal root (mkPost "runner" [name] "cancel-turn")
+  cancelCause <- postLocal root (\newStamp -> mkPost newStamp ["runner"] [name] "cancel-turn")
   let cancelMark = root </> "cancel-started"
   setEnv "FREE_AGENT_CONFORMANCE_CANCEL_MARK" cancelMark
   started <- getCurrentTime
@@ -131,27 +131,27 @@ execute client root = do
   won <- cancelSession session
   (_, cancelOutcome) <- drainLogged root name session
   ended <- getCurrentTime
-  appendBackendTranscript transcript (snd (stamp cancelCause)) started ended Nothing cancelOutcome
+  appendBackendTranscript transcript (stamp (stamped cancelCause)) started ended Nothing cancelOutcome
   require "cancel follows the declared cancellation capability" $
     if backendCancellation caps
       then won && isCancelled cancelOutcome
       else not won && not (isCancelled cancelOutcome)
   require "cancel does not publish or advance the cursor" =<< do
     cursor <- readCursor root name
-    pure (cursor == snd (stamp secondCause) + 1)
+    pure (cursor == stamp (stamped secondCause) + 1)
   closeSession session
 
   posts <- readLogStrict (root </> "log.jsonl")
-  let replies = [stamped stored | stored <- posts, from (stamped stored) == name]
+  let replies = [stamped stored | stored <- posts, name `elem` from (stamped stored)]
   require "raw final reply outputs are logged without inferred recipients or ancestry" $
     length replies == 2
       && length posts == 5
-      && map body replies == ["conformance-one", "@runner: conformance-two"]
-      && all (\p -> null (to p) && null (thread p)) replies
+      && map post replies == ["conformance-one", "@runner: conformance-two"]
+      && all (\p -> null (to p) && null (edge p)) replies
   transaction <- readTransaction root name
   cursor <- readCursor root name
   require "two completed turns commit twice; the final cursor is exact" $
-    transaction == Just (snd (stamp secondCause) + 1) && cursor == snd (stamp secondCause) + 1
+    transaction == Just (stamp (stamped secondCause) + 1) && cursor == stamp (stamped secondCause) + 1
   transcriptText <- TIO.readFile transcript
   let rows = filter (not . T.null) (T.lines transcriptText)
   require "open/send/resume/cancel leave three transcript records retaining raw replies" $
@@ -174,7 +174,7 @@ drainLogged root name session = go []
       event <- nextEvent session
       case event of
         Output output -> do
-          _ <- postLocal root (mkPost name [] (outputText output))
+          _ <- postLocal root (\newStamp -> mkPost newStamp [name] [] (outputText output))
           go (output : outputs)
         Settled outcome -> pure (reverse outputs, outcome)
 
@@ -189,10 +189,10 @@ completedTurn root transcript session name cause request = do
     Right () -> do
       (outputs, outcome) <- drainLogged root name session
       ended <- getCurrentTime
-      appendBackendTranscript transcript (snd (stamp cause)) started ended Nothing outcome
+      appendBackendTranscript transcript (stamp (stamped cause)) started ended Nothing outcome
       case outcome of
         Completed _ -> do
-          let next = snd (stamp cause) + 1
+          let next = stamp (stamped cause) + 1
           writeTransaction root name next
           writeCursor root name next
           pure (outputs, outcome)

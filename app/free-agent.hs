@@ -17,7 +17,7 @@ module Main (main) where
 
 import Circuit.Parser.Framing (Stored)
 import Circuit.Post (Post (..), mkPost)
-import Circuit.Shared (stamp, stamped)
+import Circuit.Shared (stamped)
 import Control.Monad (forM_)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust)
@@ -320,11 +320,11 @@ buildQuiesce (Just n) mp = Just (QuiesceConfig n (fromMaybe "pitboss" mp) 100000
 decoratePost :: Stored -> Stored
 decoratePost stored =
   let p = stamped stored
-      pid = T.pack (show (snd (stamp stored)))
-   in stored {stamped = p {body = "[post " <> pid <> "] " <> from p <> ": " <> body p}}
+      pid = T.pack (show (stamp (stamped stored)))
+   in stored {stamped = p {post = "[post " <> pid <> "] " <> T.intercalate "," (from p) <> ": " <> post p}}
 
 renderMail :: [Stored] -> Text
-renderMail = T.intercalate "\n\n" . map (body . stamped . decoratePost)
+renderMail = T.intercalate "\n\n" . map (post . stamped . decoratePost)
 
 runHermes :: Int -> Maybe [Name] -> HermesConfig -> IO ()
 runHermes = runHermesAuto Nothing Nothing
@@ -353,10 +353,12 @@ runHermesAuto threshold rebootFile budget wakeFrom cfg = do
                 | otherwise -> do
                     writeRefreshRequest root agentName tokens
                     pure
-                      [ mkPost
-                          agentName
-                          []
-                          (markGlyph StandDown <> "\nautomatic refresh at " <> T.pack (show tokens) <> " prompt tokens")
+                      [ \newStamp ->
+                          mkPost
+                            newStamp
+                            [agentName]
+                            []
+                            (markGlyph StandDown <> "\nautomatic refresh at " <> T.pack (show tokens) <> " prompt tokens")
                       ]
       promptFor storedBatch = do
         isFirst <- readIORef firstDelivery

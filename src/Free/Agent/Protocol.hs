@@ -25,7 +25,7 @@ module Free.Agent.Protocol
   )
 where
 
-import Circuit.Post (PostId)
+import Circuit.Post (Stamp)
 import Data.Char (isSpace)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -98,8 +98,8 @@ hasPostKind protocol kind text = parsePostKind protocol text == Just kind
 
 -- | A typed dependency edge decoded from the configured LINK grammar.
 data BlockLink = BlockLink
-  { linkBlocker :: PostId,
-    linkTarget :: PostId
+  { linkBlocker :: Stamp,
+    linkTarget :: Stamp
   }
   deriving (Eq, Show)
 

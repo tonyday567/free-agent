@@ -2,8 +2,9 @@
 
 -- | A small JSONL file log with locked, file-truth appends.
 --
--- 'postLocal' assigns the timestamp and file-positional id while holding the
--- cross-process lock, then appends and closes the log. Closing the handle is
+-- 'postLocal' constructs a post with the file-positional stamp and assigns
+-- its timestamp while holding the cross-process lock, then appends and closes
+-- the log. Closing the handle is
 -- not an fsync or durability claim. Reads are strict and decoding reports
 -- malformed rows instead of dropping them. Selection is pure; waiting lives
 -- in the file watcher in "Free.Agent.Bus.File".
@@ -26,8 +27,8 @@ module Free.Agent.Bus
 where
 
 import Circuit.Parser.Framing (RowError (..), Stored, decodeLog, encodeRow)
-import Circuit.Post (Post, PostId, deliversTo)
-import Circuit.Shared (Stamped (..), stamp, stamped)
+import Circuit.Post (Post (..), Stamp, deliversTo)
+import Circuit.Shared (Stamped (..), stamped)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Monad (unless)
@@ -49,9 +50,9 @@ import System.IO.Unsafe (unsafePerformIO)
 -- Timestamp and id are assigned from file truth under the exclusive lock.
 -- The id is the current count of complete lines. The append handle is closed
 -- before the stamped receipt is returned; no recipient side files are written.
-postLocal :: FilePath -> Post Text Text -> IO Stored
-postLocal root p = do
-  (stored, ()) <- postLocalWith root (\_ _ _ -> ([p], ()))
+postLocal :: FilePath -> (Stamp -> Post Text Text) -> IO Stored
+postLocal root make = do
+  (stored, ()) <- postLocalWith root (\_ next _ -> ([make next], ()))
   case stored of
     [receipt] -> pure receipt
     _ -> ioError (userError "Free.Agent.Bus: single-post append did not produce one receipt")
@@ -60,9 +61,11 @@ postLocal root p = do
 --
 -- The decision receives the strictly decoded prior posts, the next
 -- file-positional id and one timestamp. It returns the posts to append and a
--- result computed from the same file truth. The posts receive consecutive ids
--- and are appended in one open/close window. There is no public unlocked append.
-postLocalWith :: FilePath -> ([Stored] -> PostId -> UTCTime -> ([Post Text Text], b)) -> IO ([Stored], b)
+-- result computed from the same file truth. The posts must carry the
+-- consecutive stamps supplied by that truth and are appended in one open/close
+-- window. Provenance must point backwards; forgotten earlier references are
+-- allowed. There is no public unlocked append.
+postLocalWith :: FilePath -> ([Stored] -> Stamp -> UTCTime -> ([Post Text Text], b)) -> IO ([Stored], b)
 postLocalWith root decide = do
   createDirectoryIfMissing True root
   let path = root </> "log.jsonl"
@@ -78,7 +81,10 @@ postLocalWith root decide = do
     ts <- getCurrentTime
     let nextId = fromIntegral (BS.count 0x0A bytes)
         (posts, result) = decide prior nextId ts
-        stored = zipWith (\pid p -> Stamped (ts, pid) p) [nextId ..] posts
+        expected = take (length posts) [nextId ..]
+        valid = map stamp posts == expected && and [all (< stamp p) (edge p) | p <- posts]
+        stored = map (Stamped ts) posts
+    unless valid $ ioError (userError "Free.Agent.Bus: invalid commit stamps or forward provenance")
     withFile path AppendMode $ \h ->
       TIO.hPutStr h (T.concat (map ((<> "\n") . encodeRow) stored))
     pure (stored, result)
@@ -153,10 +159,10 @@ formatDecodeErrors path (RowError row offset reason) =
 -- | Select addressed posts with ids at or after the cursor. The cursor is the
 -- next unprocessed id. This is pure; file waiting and incremental reads belong
 -- to the watcher.
-readSince :: [Stored] -> [Name] -> PostId -> [Stored]
+readSince :: [Stored] -> [Name] -> Stamp -> [Stored]
 readSince posts names since =
   [ stored
   | stored <- posts,
-    snd (stamp stored) >= since,
+    stamp (stamped stored) >= since,
     deliversTo (stamped stored) names
   ]

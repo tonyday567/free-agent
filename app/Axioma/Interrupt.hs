@@ -27,7 +27,7 @@ module Axioma.Interrupt
 where
 
 import Axioma.Common (assert, mkPost, tempRoot)
-import Circuit.Post (Post (..), body)
+import Circuit.Post (Post (..), post)
 import Circuit.Shared (stamped)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, fromException, throwIO, try)
@@ -37,6 +37,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import Free.Agent.Agent (Pending)
 import Free.Agent.Agent.Runner (runAgentLoop)
 import Free.Agent.Bus (postLocal)
 import Free.Agent.Bus.File (readCursor, writeCursor)
@@ -211,7 +212,7 @@ oneTurnClassified root cli = do
   pure (result, length seen, used)
 
 -- | A handler whose turn was stopped at the host budget.
-ceilingTurn :: String -> Turn [Post Text Text]
+ceilingTurn :: String -> Turn [Pending Text Text]
 ceilingTurn why =
   Turn
     { awaitTurn = throwIO (TurnCeiling (T.pack why)),
@@ -226,7 +227,7 @@ isCeiling = either (isJust . (fromException :: SomeException -> Maybe TurnCeilin
 -- Z2 helpers
 -- ---------------------------------------------------------------------------
 
-settledTurn :: [Post Text Text] -> Turn [Post Text Text]
+settledTurn :: [Pending Text Text] -> Turn [Pending Text Text]
 settledTurn ps =
   Turn
     { awaitTurn = pure (TurnResponse ps),
@@ -234,7 +235,7 @@ settledTurn ps =
       turnMetrics = pure (TurnMetrics False False 0)
     }
 
-failingTurn :: String -> Turn [Post Text Text]
+failingTurn :: String -> Turn [Pending Text Text]
 failingTurn why =
   Turn
     { awaitTurn = ioError (userError why),
@@ -242,7 +243,7 @@ failingTurn why =
       turnMetrics = pure (TurnMetrics False False 0)
     }
 
-cancelledTurn :: Turn [Post Text Text]
+cancelledTurn :: Turn [Pending Text Text]
 cancelledTurn =
   Turn
     { awaitTurn = pure TurnCancelled,
@@ -340,7 +341,7 @@ interruptTopic = do
   doneD <- newEmptyMVar
   grantD <- newDeliveryGrant 100
   let handlerD storedBatch = do
-        modifyIORef' seenD (++ map (body . stamped) storedBatch)
+        modifyIORef' seenD (++ map (post . stamped) storedBatch)
         n <- readIORef attemptsD
         writeIORef attemptsD (n + 1)
         if n < 2 then pure (failingTurn "backend down") else pure (settledTurn [])
@@ -422,7 +423,7 @@ interruptTopic = do
   doneH <- newEmptyMVar
   grantH <- newDeliveryGrant 100
   let handlerH storedBatch = do
-        modifyIORef' seenH (++ map (body . stamped) storedBatch)
+        modifyIORef' seenH (++ map (post . stamped) storedBatch)
         -- Append the next batch while this one still holds the drain lock.
         void (postLocal rootH (mkPost "human" ["seat"] "late"))
         threadDelay 400000

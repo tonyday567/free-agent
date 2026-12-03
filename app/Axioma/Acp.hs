@@ -69,11 +69,11 @@ acpTopic = do
       msid == Just "fake-session"
     let sid = fromMaybe "fake-session" msid
         sh = hostBody (acpHost "acp-seat" 1_000_000 "You are terse." client sid)
-        ask = mkPost "human" ["acp-seat"] "hello"
+        ask = mkPost "human" ["acp-seat"] "hello" 0
     outs <- runAgent sh [ask]
     assert "R2a the ACP seat answers from the streamed chunk" $
       case outs of
-        [o] -> from o == "acp-seat" && body o == "acp says hi"
+        [o] -> from o == ["acp-seat"] && post o == "acp says hi"
         _ -> False
 
   acpBodyWitness
@@ -129,12 +129,12 @@ acpTopic = do
     code <- takeMVar done
     content <- TIO.readFile (root </> "log.jsonl")
     let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        replies = [stamped s | s <- parsed, from (stamped s) == "acp1"]
+        replies = [stamped s | s <- parsed, "acp1" `elem` from (stamped s)]
     assert "R2a raw acp reply output is logged without inferred audience or ancestry" $
       code == ExitSuccess
         && length replies == 1
         && length parsed == 3
-        && all (\p -> null (to p) && null (thread p) && body p == "@acp1: acp ack: ok") replies
+        && all (\p -> null (to p) && null (edge p) && post p == "@acp1: acp ack: ok") replies
     removePathForcibly root
 
 acpBodyWitness :: IO ()

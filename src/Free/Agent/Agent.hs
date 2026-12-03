@@ -1,14 +1,11 @@
-{-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
-
 -- | Batch-committed agents and the pure meeting witness.
 --
--- An 'Agent' receives a batch of posts through its commit channel and emits
--- a batch of replies independently. 'runAgent' is the one-shot interpreter;
--- 'Free.Agent.Bus' supplies the persistent file-log runner.
+-- An 'Agent' receives stamped posts through its commit channel and emits
+-- constructors awaiting stamps independently. 'runAgent' is the one-shot
+-- interpreter; 'Free.Agent.Bus' supplies the persistent file-log runner.
 module Free.Agent.Agent
   ( Name,
+    Pending,
     Agent,
     AgentChannel (..),
     Lifecycle (..),
@@ -25,19 +22,7 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Body, Channel (Channel), Moore)
 import Circuit.Post
-  ( Inbox,
-    Log,
-    Post,
-    appendInbox,
-    deliversTo,
-    emptyInbox,
-    inboxSubs,
-    post,
-    unconsInbox,
-    watch,
-  )
 import Circuit.Traced (trace)
-import Circuit.Uncons (Cons, Snoc (..), These (..), Uncons (..))
 import Control.Monad (foldM)
 import Data.Map qualified as Map
 import Data.Text (Text)
@@ -45,8 +30,11 @@ import Data.Text (Text)
 -- | A seat or addressee name on the bus.
 type Name = Text
 
+-- | A post constructor awaiting its commit stamp.
+type Pending name p = Stamp -> Post name p
+
 -- | A batch-committed, independently-emitting agent.
-type Agent s = (K IO (Post Text Text) (AgentChannel s), Body (,) (,) (AgentChannel s) (AgentChannel s) (K IO) (Post Text Text) [Post Text Text])
+type Agent s = (K IO (Post Text Text) (AgentChannel s), Body (,) (,) (AgentChannel s) (AgentChannel s) (K IO) (Post Text Text) [Pending Text Text])
 
 -- | Client state and lifecycle in the same value.
 data AgentChannel s = AgentChannel
@@ -63,7 +51,7 @@ data Lifecycle
 
 -- | Drain ordered emissions through the first 'Done'. The final emission is
 -- always performed, even when the incoming channel already reports 'Done'.
-drainAgent :: Agent s -> AgentChannel s -> IO (AgentChannel s, [Post Text Text])
+drainAgent :: Agent s -> AgentChannel s -> IO (AgentChannel s, [Pending Text Text])
 drainAgent (_, Channel _ emit') = go
   where
     go channel = do
@@ -73,18 +61,20 @@ drainAgent (_, Channel _ emit') = go
         Continue -> fmap (posts <>) <$> go channel'
 
 -- | Initialise from the first post, commit every later post independently,
--- then drain emissions through 'Done'. An empty input batch has no birth
--- event and therefore no output.
+-- then drain emissions through 'Done'. Outputs receive consecutive stamps
+-- after the newest input. An empty input batch has no birth event or output.
 runAgent :: Agent s -> [Post Text Text] -> IO [Post Text Text]
 runAgent _ [] = pure []
 runAgent agent@(birth, Channel commit' _) (first : rest) = do
   born <- runK birth first
   committed <- foldM (curry (runK commit')) born rest
-  snd <$> drainAgent agent committed
+  (_, pending) <- drainAgent agent committed
+  let next = succ (maximum (map stamp (first : rest)))
+  pure (zipWith (\newStamp make -> make newStamp) [next ..] pending)
 
 -- | A one-delivery agent from a batched IO action. The first emit returns
--- the action's posts beside 'Done'.
-ioAgent :: ([Post Text Text] -> IO [Post Text Text]) -> Agent [Post Text Text]
+-- the action's post constructors beside 'Done'.
+ioAgent :: ([Post Text Text] -> IO [Pending Text Text]) -> Agent [Post Text Text]
 ioAgent action =
   ( K (\post_ -> pure (AgentChannel [post_] Continue)),
     Channel
@@ -108,9 +98,9 @@ cellToAgent (Channel k e) = Channel k (\s -> (s, snd (e s)))
 
 -- Internal pure-meeting state. Only 'loop' exposes the scheduler; its result
 -- is pattern-matched opaquely by the Q7 witness.
-data AgentState s f = AgentState
-  { asCarrier :: s,
-    asInbox :: Inbox Name f
+data AgentState a = AgentState
+  { asCarrier :: [Post Name a],
+    asPending :: [Post Name a]
   }
   deriving (Show, Eq)
 
@@ -122,115 +112,69 @@ data Derivation a = Derivation
   }
   deriving (Show, Eq)
 
-seedAgentState ::
-  forall a s f.
-  (Snoc s (Post Name a), Snoc f (Post Name a), Uncons f (Post Name a)) =>
-  [Name] ->
-  Log f ->
-  AgentState s f
-seedAgentState subs lg = AgentState (snocNil @s @(Post Name a)) (seedInbox @a @f subs lg)
-
-seedInbox ::
-  forall a f.
-  (Snoc f (Post Name a), Uncons f (Post Name a)) =>
-  [Name] ->
-  Log f ->
-  Inbox Name f
-seedInbox subs lg = foldl' (flip appendInbox) (emptyInbox @Name @a @f subs) (watch @Name @a @f subs lg)
+seedAgentState :: [Name] -> [Post Name a] -> AgentState a
+seedAgentState subs lg =
+  AgentState [] [p | p <- reverse lg, deliversTo p subs]
 
 turnAs ::
-  forall a s f.
-  (Snoc f (Post Name a), Cons f (Post Name a), Uncons f (Post Name a)) =>
   Name ->
-  PureAgent s (Post Name a) [Post Name a] ->
-  AgentState s f ->
-  Log f ->
-  (AgentState s f, Log f, Maybe (Derivation a))
-turnAs who sys st log0 =
-  let subs = inboxSubs (asInbox st)
-   in case unconsInbox @Name @a (asInbox st) of
-        That _ -> (st, log0, Nothing)
-        This p ->
-          let (os, seen') = run1 sys (asCarrier st) p
-           in (AgentState seen' (emptyInbox @Name @a subs), foldl' (flip post) log0 os, Just (Derivation who p os []))
-        These p rest ->
-          let (os, seen') = run1 sys (asCarrier st) p
-           in (AgentState seen' rest, foldl' (flip post) log0 os, Just (Derivation who p os []))
+  PureAgent [Post Name a] (Post Name a) [Pending Name a] ->
+  AgentState a ->
+  [Post Name a] ->
+  [Post Name a] ->
+  (AgentState a, [Post Name a], Maybe (Derivation a))
+turnAs _ _ st lg [] = (st, lg, Nothing)
+turnAs who sys st lg (p : rest) =
+  let (pending, seen') = run1 sys (asCarrier st) p
+      next = case lg of
+        [] -> 0
+        newest : _ -> succ (stamp newest)
+      outputs = zipWith (\newStamp make -> make newStamp) [next ..] pending
+      lg' = reverse outputs <> lg
+   in (AgentState seen' rest, lg', Just (Derivation who p outputs []))
 
-hasPending :: forall a s f. (Snoc f (Post Name a), Uncons f (Post Name a)) => AgentState s f -> Bool
-hasPending st = case unconsInbox @Name @a (asInbox st) of That _ -> False; _ -> True
+hasPending :: AgentState a -> Bool
+hasPending = not . null . asPending
 
-streamLength :: forall f a. (Uncons f a) => f -> Int
-streamLength = go 0
-  where
-    go :: Int -> f -> Int
-    go n stream =
-      case uncons @f @a stream of
-        That _ -> n
-        This _ -> n + 1
-        These _ rest -> go (n + 1) rest
+type RosterEntry a = (Name, [Name], PureAgent [Post Name a] (Post Name a) [Pending Name a])
 
-takeStream :: forall f a. (Uncons f a) => Int -> f -> [a]
-takeStream n s = go n s []
-  where
-    go :: Int -> f -> [a] -> [a]
-    go 0 _ acc = acc
-    go n' stream acc =
-      case uncons @f @a stream of
-        That _ -> acc
-        This x -> x : acc
-        These x rest -> go (n' - 1) rest (x : acc)
-
-type RosterEntry s a = (Name, [Name], PureAgent s (Post Name a) [Post Name a])
-
--- | Round-robin turn-loop until no agent has pending deliveries.
---
--- Roster order is the schedule. Each pass runs one turn for every agent that
--- still has pending work at its slot. This is the pure half of the Q7
--- witness against the file-log runner.
+-- | Round-robin turns over a newest-first log until no agent has pending
+-- deliveries. Output constructors are stamped as they enter that log.
 loop ::
-  forall a s f.
-  (Snoc s (Post Name a), Snoc f (Post Name a), Cons f (Post Name a), Uncons f (Post Name a)) =>
-  [(Name, PureAgent s (Post Name a) [Post Name a])] ->
-  Log f ->
-  ([(Name, AgentState s f)], Log f, [Derivation a])
+  [(Name, PureAgent [Post Name a] (Post Name a) [Pending Name a])] ->
+  [Post Name a] ->
+  ([(Name, AgentState a)], [Post Name a], [Derivation a])
 loop roster = loopSubs [(n, [n], a) | (n, a) <- roster]
 
 loopSubs ::
-  forall a s f.
-  (Snoc s (Post Name a), Snoc f (Post Name a), Cons f (Post Name a), Uncons f (Post Name a)) =>
-  [RosterEntry s a] ->
-  Log f ->
-  ([(Name, AgentState s f)], Log f, [Derivation a])
-loopSubs roster log0 = loopWithSubs roster [(n, seedAgentState @a @s @f subs log0) | (n, subs, _) <- roster] log0
+  [RosterEntry a] ->
+  [Post Name a] ->
+  ([(Name, AgentState a)], [Post Name a], [Derivation a])
+loopSubs roster log0 = loopWithSubs roster [(n, seedAgentState subs log0) | (n, subs, _) <- roster] log0
 
 loopWithSubs ::
-  forall a s f.
-  (Snoc f (Post Name a), Cons f (Post Name a), Uncons f (Post Name a)) =>
-  [RosterEntry s a] ->
-  [(Name, AgentState s f)] ->
-  Log f ->
-  ([(Name, AgentState s f)], Log f, [Derivation a])
+  [RosterEntry a] ->
+  [(Name, AgentState a)] ->
+  [Post Name a] ->
+  ([(Name, AgentState a)], [Post Name a], [Derivation a])
 loopWithSubs roster states0 log0 = trace body ()
   where
-    bundle0 = (states0, log0, []) :: ([(Name, AgentState s f)], Log f, [Derivation a])
+    bundle0 = (states0, log0, [])
     body (Right ()) =
-      if any (hasPending @a . snd) states0
+      if any (hasPending . snd) states0
         then Left bundle0
         else Right bundle0
     body (Left bundle) =
       let bundle' = meetingPass roster bundle
-       in if any (hasPending @a . snd) (fst3 bundle')
+       in if any (hasPending . snd) (fst3 bundle')
             then Left bundle'
             else Right bundle'
     fst3 (x, _, _) = x
 
 meetingPass ::
-  forall a s f.
-  (Snoc f (Post Name a), Cons f (Post Name a), Uncons f (Post Name a)) =>
-  [RosterEntry s a] ->
-  ([(Name, AgentState s f)], Log f, [Derivation a]) ->
-  ([(Name, AgentState s f)], Log f, [Derivation a])
+  [RosterEntry a] ->
+  ([(Name, AgentState a)], [Post Name a], [Derivation a]) ->
+  ([(Name, AgentState a)], [Post Name a], [Derivation a])
 meetingPass roster (states, lg, derivs) = foldl' meetingStep (states, lg, derivs) roster
   where
     subMap = Map.fromList [(n, subs) | (n, subs, _) <- roster]
@@ -239,10 +183,9 @@ meetingPass roster (states, lg, derivs) = foldl' meetingStep (states, lg, derivs
       case lookup name st of
         Nothing -> (st, l, ds)
         Just sti
-          | hasPending @a sti ->
-              let (st', l', md) = turnAs name agent sti l
-                  newCount = streamLength @f @(Post Name a) l' - streamLength @f @(Post Name a) l
-                  newPosts = takeStream @f @(Post Name a) newCount l'
+          | hasPending sti ->
+              let (st', l', md) = turnAs name agent sti l (asPending sti)
+                  newPosts = maybe [] dOutputs md
                   st'' = foldl' routePost (updateState name st' st) newPosts
                   ds' = maybe ds (\d -> ds ++ [d]) md
                in (st'', l', ds')
@@ -254,7 +197,7 @@ meetingPass roster (states, lg, derivs) = foldl' meetingStep (states, lg, derivs
       map
         ( \(n, st) ->
             if deliversTo p (Map.findWithDefault [n] n subMap)
-              then (n, st {asInbox = appendInbox p (asInbox st)})
+              then (n, st {asPending = asPending st <> [p]})
               else (n, st)
         )
         states'

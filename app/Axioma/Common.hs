@@ -18,6 +18,7 @@ import Circuit.Post (Post (..))
 import Control.Monad (unless)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Free.Agent.Agent (Pending)
 import Free.Agent.Diagram (skeletonLabels)
 import Free.Agent.Protocol (ResultKind (..), defaultProtocol, resultWord)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removeFile)
@@ -39,8 +40,8 @@ iterateAgent machine s0 = drop 1 . scanM s0 machine
 runMono :: Moore (,) s (->) i o -> s -> (o, i -> s)
 runMono (Channel k o) s = (snd (o s), \i -> k (s, i))
 
-mkPost :: Text -> [Text] -> Text -> Post Text Text
-mkPost f t b = Post f t [] b
+mkPost :: Text -> [Text] -> Text -> Pending Text Text
+mkPost f t b newStamp = Post newStamp [f] t [] b
 
 -- | Per-run unique directory under the temp root: @TMPDIR/name-XXXXXX@,
 -- created fresh through 'openTempFile''s exclusive naming. Sibling suite

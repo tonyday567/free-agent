@@ -8,7 +8,7 @@ module Free.Agent.Seat.Backend
   )
 where
 
-import Circuit.Post (PostId)
+import Circuit.Post (Stamp)
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -31,7 +31,7 @@ drainBackend session = go []
 -- | Append one backend-neutral transcript row. Evidence absent from the
 -- backend stays absent; only the historical integer exit field needs a
 -- fallback for protocols that have no process exit code.
-appendBackendTranscript :: FilePath -> PostId -> UTCTime -> UTCTime -> Maybe Int -> BackendOutcome -> IO ()
+appendBackendTranscript :: FilePath -> Stamp -> UTCTime -> UTCTime -> Maybe Int -> BackendOutcome -> IO ()
 appendBackendTranscript path postId started ended attempt outcome = do
   createDirectoryIfMissing True (takeDirectory path)
   TIO.appendFile path (encodeTranscriptLine record <> "\n")
@@ -57,7 +57,7 @@ appendBackendTranscript path postId started ended attempt outcome = do
       _ -> 1
     record =
       TranscriptRecord
-        { trPostId = fromIntegral postId,
+        { trStamp = fromIntegral postId,
           trTimestamp = started,
           trExitCode = fromMaybe fallbackExit (evidence >>= evidenceExitCode),
           trElapsedMs = floor (realToFrac (diffUTCTime ended started) * (1000 :: Double)),

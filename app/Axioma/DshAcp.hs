@@ -337,15 +337,15 @@ dshAcpTopic = do
           ]
           ""
     posts <- map stamped <$> readLogStrict (root </> "log.jsonl")
-    let replies = [p | p <- posts, Circuit.Post.from p == "seat", not (null (Circuit.Post.to p))]
-        outputs = [p | p <- posts, Circuit.Post.from p == "seat", null (Circuit.Post.to p)]
+    let replies = [p | p <- posts, "seat" `elem` Circuit.Post.from p, not (null (Circuit.Post.to p))]
+        outputs = [p | p <- posts, "seat" `elem` Circuit.Post.from p, null (Circuit.Post.to p)]
     assert ("wired dsh-acp command exits cleanly" <> if code == ExitSuccess then "" else ": " <> err) $
       code == ExitSuccess
     assert "wired dsh-acp raw reply output is logged without inferred audience or ancestry" $
       null replies
         && length outputs == 1
         && length posts == 3
-        && all (\p -> null (Circuit.Post.thread p) && Circuit.Post.body p == "dsh-one") outputs
+        && all (\p -> null (Circuit.Post.edge p) && Circuit.Post.post p == "dsh-one") outputs
     removePathForcibly root
 
   -- A thought is public evidence while the turn is still running. The peer
@@ -389,9 +389,9 @@ dshAcpTopic = do
       stillRunning && not ("live-reply" `T.isInfixOf` liveContent) && not transcriptExists
     code <- takeMVar done
     posts <- map stamped <$> readLogStrict (root </> "log.jsonl")
-    let outputs = [p | p <- posts, Circuit.Post.from p == "seat", null (Circuit.Post.to p)]
+    let outputs = [p | p <- posts, "seat" `elem` Circuit.Post.from p, null (Circuit.Post.to p)]
     assert ("live ACP seat exits after logging thought and reply" <> if code == ExitSuccess then "" else ": " <> show code) $
       code == ExitSuccess
-        && map Circuit.Post.body outputs == ["live-thought", "live-reply"]
-        && all (null . Circuit.Post.thread) outputs
+        && map Circuit.Post.post outputs == ["live-thought", "live-reply"]
+        && all (null . Circuit.Post.edge) outputs
     removePathForcibly root

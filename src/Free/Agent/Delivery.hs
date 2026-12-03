@@ -31,7 +31,7 @@ where
 
 import Circuit.Parser.Framing (Stored)
 import Circuit.Post (Post (..))
-import Circuit.Shared (stamp)
+import Circuit.Shared (stamped)
 import Control.Applicative ((<|>))
 import Control.Concurrent
   ( MVar,
@@ -53,7 +53,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time.Clock (diffUTCTime, getCurrentTime)
-import Free.Agent.Agent (Name)
+import Free.Agent.Agent (Name, Pending)
 import Free.Agent.Bus (postLocal)
 import Free.Agent.Protocol (Protocol, parseAddress, renderAddress)
 import System.Directory (removeFile)
@@ -206,7 +206,7 @@ directPostTo ::
   DeliveryGrant ->
   (Stored -> IO (Turn a)) ->
   FilePath ->
-  Post Text Text ->
+  Pending Text Text ->
   IO (Stored, Either DeliveryRefusal (Turn a))
 directPostTo grant deliver root post = do
   stored <- postTo root post
@@ -225,14 +225,14 @@ directPostTo grant deliver root post = do
 -- suffix outside a fenced quotation is published; the prefix is not bus
 -- content. Inline mentions and Markdown blockquote addresses are not explicit
 -- addresses.
-replyAct :: Protocol -> Name -> Text -> [Post Text Text]
+replyAct :: Protocol -> Name -> Text -> [Pending Text Text]
 replyAct protocol agent response =
   case parseAddress protocol response <|> parseLaterLineAddress protocol agent response of
     Nothing -> []
-    Just (recipient, replyBody) -> pure (Post agent [recipient] [] replyBody)
+    Just (recipient, replyBody) -> pure (\newStamp -> Post newStamp [agent] [recipient] [] replyBody)
 
 -- | Publish an intentional response after making a misplaced address visible.
-replyActIO :: Protocol -> Name -> Text -> IO [Post Text Text]
+replyActIO :: Protocol -> Name -> Text -> IO [Pending Text Text]
 replyActIO protocol agent response = do
   traverse_ (TIO.hPutStrLn stderr) (replyWarning protocol agent response)
   pure (replyAct protocol agent response)
@@ -303,7 +303,7 @@ strandedNote protocol agent stored response =
     Nothing ->
       ( \(_, recipient, _) ->
           "🟡 your reply for delivery "
-            <> T.pack (show (snd (stamp stored)))
+            <> T.pack (show (stamp (stamped stored)))
             <> " published from its `"
             <> renderAddress protocol recipient
             <> "` address onward only; the text above the address did not reach the bus."
@@ -342,5 +342,5 @@ strandBlock [] = ""
 strandBlock notes = "\n\nHarness notes:\n" <> T.intercalate "\n" notes
 
 -- | Append a post to the public tape. This operation never invokes an agent.
-postTo :: FilePath -> Post Text Text -> IO Stored
+postTo :: FilePath -> Pending Text Text -> IO Stored
 postTo = postLocal
