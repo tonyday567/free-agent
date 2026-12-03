@@ -247,7 +247,7 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
                         then Halt
                         else Continue
                   Left e
-                    | Just ceiling <- fromException e -> ceilingBatch ceiling
+                    | Just turnCeiling <- fromException e -> ceilingBatch turnCeiling
                     | Just df <- fromException e -> environmentFailed n df
                     | otherwise -> do
                         let exc = T.pack (displayException e)

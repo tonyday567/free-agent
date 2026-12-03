@@ -491,6 +491,7 @@ busTopic = do
         [warning] ->
           "bus post --from mucho --thread 30 --body CLAIM" `T.isInfixOf` warning
             && not ("bus say" `T.isInfixOf` warning)
+        _ -> False
     assert "the READY remedy says where to stand, since the default root is bus/ beneath the free-agent home" $
       case readyWarnings defaultProtocol [offer, claimOutside] of
         [warning] -> "from the bus root you queried" `T.isInfixOf` warning
