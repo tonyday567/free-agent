@@ -39,10 +39,9 @@ module Free.Agent.Flow
   )
 where
 
-import Circuit.Parser.Framing (Stored)
+import Circuit.Parser.Framing (TimedPost)
 import Circuit.Parser.Json (Json (..), encodeJson)
-import Circuit.Post (Post (..), Stamp)
-import Circuit.Shared (Stamped (..))
+import Circuit.Post (Addressed (..), Post, PostF (..), Stamp, Stamped (..))
 import Data.Bifunctor (first)
 import Data.List (minimumBy, sort, sortOn)
 import Data.Map qualified as Map
@@ -93,20 +92,20 @@ data Classification = Signal | Noise | Neutral
 
 -- | Classify a post.  Signal takes precedence over noise: a post matching the
 -- noise regex but carrying a path or mark is counted as signal.
-classify :: Rules -> Post Text Text -> Classification
+classify :: Rules -> Post [] Text Text -> Classification
 classify rules p
-  | matches (signalRE rules) (post p) = Signal
-  | matches (noiseRE rules) (post p) = Noise
+  | matches (signalRE rules) (post (stamped p)) = Signal
+  | matches (noiseRE rules) (post (stamped p)) = Noise
   | otherwise = Neutral
 
 -- | Whether a post is a conductor deliverable.
-isDeliverable :: Rules -> Post Text Text -> Bool
-isDeliverable rules p = matches (deliverableRE rules) (post p)
+isDeliverable :: Rules -> Post [] Text Text -> Bool
+isDeliverable rules p = matches (deliverableRE rules) (post (stamped p))
 
 -- | Whether a post claims completion and cites a path.
-isDoneClaim :: Post Text Text -> Bool
+isDoneClaim :: Post [] Text Text -> Bool
 isDoneClaim p =
-  T.isInfixOf "DONE" (T.toUpper (post p)) && matches pathRE (post p)
+  T.isInfixOf "DONE" (T.toUpper (post (stamped p))) && matches pathRE (post (stamped p))
 
 -- | Case-insensitive regex match against a body.
 matches :: Text -> Text -> Bool
@@ -147,8 +146,8 @@ data SliceMode
 -- order; it never selects a last-wins candidate.
 data PostLookup
   = PostAbsent
-  | PostFound Stored
-  | PostCollision [Stored]
+  | PostFound TimedPost
+  | PostCollision [TimedPost]
   deriving (Eq, Show)
 
 -- | One citation in its original position in the post's @edge@ list.
@@ -161,7 +160,7 @@ data Citation = Citation
 
 -- | A stamped row plus the complete resolution of its citations.
 data ThreadPost = ThreadPost
-  { threadPost :: Stored,
+  { threadPost :: TimedPost,
     threadCitations :: [Citation]
   }
   deriving (Eq, Show)
@@ -205,7 +204,7 @@ data ComponentLookup
 -- | A pure index of post ids, thread components, and citation evidence. The
 -- constructor is hidden so lookups cannot bypass collision handling.
 data ThreadIndex = ThreadIndex
-  { postRows :: Map.Map Stamp [Stored],
+  { postRows :: Map.Map Stamp [TimedPost],
     threadComponents :: [ThreadComponent]
   }
   deriving (Eq, Show)
@@ -214,7 +213,7 @@ data ThreadIndex = ThreadIndex
 -- resolved citations, choosing the least parent id when several resolve (the
 -- established slicer rule). If none resolves, the least cited id groups the
 -- unresolved component and all citation evidence remains on its rows.
-indexThreads :: [Stored] -> ThreadIndex
+indexThreads :: [TimedPost] -> ThreadIndex
 indexThreads posts =
   ThreadIndex
     { postRows = rows,
@@ -228,7 +227,7 @@ indexThreads posts =
       Nothing -> PostAbsent
       Just [p] -> PostFound p
       Just ps -> PostCollision ps
-    citationsFor p = [Citation cited (lookupRows cited) | cited <- edge (stamped p)]
+    citationsFor p = [Citation cited (lookupRows cited) | cited <- to (edged (stamped (stamped p)))]
     rootOf = go []
       where
         go seen p
@@ -275,14 +274,14 @@ lookupComponent index pid = case filter contains (threadComponents index) of
 -- 'ByThread' is a compatibility projection of 'indexThreads'. Its text labels
 -- are not unique when a collision and an unresolved branch share an id; a
 -- renderer that needs that distinction must consume 'ThreadComponent' instead.
-slicePosts :: SliceMode -> [Stored] -> [(Text, [Stored])]
+slicePosts :: SliceMode -> [TimedPost] -> [(Text, [TimedPost])]
 slicePosts WholeLog posts = [("whole", posts)]
 slicePosts (WindowMinutes m) posts =
   case timed of
     [] -> []
     _ -> map (first bucketLabel) (Map.toList buckets)
   where
-    timed = [(receipt p, p) | p <- posts]
+    timed = [(stamp p, p) | p <- posts]
     base = minimum (map fst timed)
     bucket t = floor (minutes base t) `div` m
     buckets = Map.fromListWith (flip (++)) (map (\(t, p) -> (bucket t, [p])) timed)
@@ -298,7 +297,7 @@ slicePosts ByThread posts =
 slicePosts ByAgent posts =
   sortOn fst [(k, v) | (k, v) <- Map.toList byAuthor]
   where
-    byAuthor = Map.fromListWith (++) [(author, [p]) | p <- posts, author <- from (stamped p)]
+    byAuthor = Map.fromListWith (++) [(author, [p]) | p <- posts, author <- from (addressed (stamped (stamped p)))]
 
 addMinutes :: UTCTime -> Int -> UTCTime
 addMinutes t n = addUTCTime (fromIntegral (n * 60) :: NominalDiffTime) t
@@ -329,7 +328,7 @@ data Stats = Stats
   deriving (Eq, Show)
 
 -- | Compute stats for one slice given classification rules and a damping count.
-computeStats :: Rules -> Int -> Text -> [Stored] -> Stats
+computeStats :: Rules -> Int -> Text -> [TimedPost] -> Stats
 computeStats rules damping label posts =
   Stats
     { statSlice = label,
@@ -351,8 +350,8 @@ computeStats rules damping label posts =
     }
   where
     n = length posts
-    agents = sort $ Set.toList $ Set.fromList [author | p <- posts, author <- from (stamped p)]
-    timestamps = map receipt posts
+    agents = sort $ Set.toList $ Set.fromList [author | p <- posts, author <- from (addressed (stamped (stamped p)))]
+    timestamps = map stamp posts
     (startTime, endTime) = case timestamps of
       [] -> (Nothing, Nothing)
       ts -> (Just (minimum ts), Just (maximum ts))
@@ -382,7 +381,7 @@ computeStats rules damping label posts =
       Nothing -> 0
       Just start ->
         let signalPosts = [p | p <- posts, classify rules (stamped p) == Signal]
-            signalTimes = map receipt signalPosts
+            signalTimes = map stamp signalPosts
          in case signalTimes of
               [] -> 0
               ts -> minutes start (maximum ts)

@@ -2,10 +2,10 @@
 
 module Axioma.Flow (flowTopic) where
 
-import Circuit.Parser.Framing (Stored, decodeRow, encodeRow)
+import Axioma.Common (testPost)
+import Circuit.Parser.Framing (TimedPost, decodeRow, encodeRow)
 import Circuit.Parser.Json (Json (..), decodeJson)
-import Circuit.Post (Post (..), Stamp)
-import Circuit.Shared (Stamped (..))
+import Circuit.Post (Addressed (..), Post, PostF (..), Stamp, Stamped (..))
 import Control.Monad (forM, forM_)
 import Data.List (sort, sortOn)
 import Data.Maybe (fromMaybe)
@@ -28,10 +28,10 @@ flowTopic = do
 assert :: String -> Bool -> IO ()
 assert label ok = if ok then pure () else error label
 
-mk :: Text -> Text -> Stamp -> Post Text Text
-mk b f i = Post i [f] [] [] b
+mk :: Text -> Text -> Stamp -> Post [] Text Text
+mk b f i = testPost i [f] [] [] b
 
-mkPosts :: IO [Stored]
+mkPosts :: IO [TimedPost]
 mkPosts = do
   now <- getCurrentTime
   let at ts i b f = Stamped (addUTCTime ts now) (mk b f i)
@@ -45,7 +45,7 @@ mkPosts = do
       at 360 6 "🟢 shipped" "bob"
     ]
 
-frameId :: Stored -> Stamp
+frameId :: TimedPost -> Stamp
 frameId = stamp . stamped
 
 -- | Second-precision UTC, the shape the framing module reads and writes.
@@ -66,14 +66,14 @@ baselineFlowWitnesses = do
   let notDone = mk "done with the task" "a" 4
   assert "baseline: DONE without path is not a done claim" (not (isDoneClaim notDone))
 
-  let mkStored i ts f t b = case parseTimeText ts of
-        Just ts' -> Stamped ts' (Post i [f] t [] b)
+  let mkWirePost i ts f t b = case parseTimeText ts of
+        Just ts' -> Stamped ts' (testPost i [f] t [] b)
         Nothing -> error ("bad timestamp: " <> show ts)
       posts =
-        [ mkStored 0 "2026-08-05T00:00:00" "a" ["b"] "hello",
-          mkStored 1 "2026-08-05T00:10:00" "b" ["a"] "ack",
-          mkStored 2 "2026-08-05T00:20:00" "a" ["b"] "standing by",
-          mkStored 3 "2026-08-05T00:30:00" "a" ["b"] "🟢 card done"
+        [ mkWirePost 0 "2026-08-05T00:00:00" "a" ["b"] "hello",
+          mkWirePost 1 "2026-08-05T00:10:00" "b" ["a"] "ack",
+          mkWirePost 2 "2026-08-05T00:20:00" "a" ["b"] "standing by",
+          mkWirePost 3 "2026-08-05T00:30:00" "a" ["b"] "🟢 card done"
         ]
       slices = slicePosts WholeLog posts
   stats <- case map (uncurry (computeStats defaultRules 1)) slices of
@@ -88,18 +88,18 @@ baselineFlowWitnesses = do
   assert "baseline: deliverables = conductor marks" (statDeliverables stats == 1)
 
   let windowPosts =
-        [ mkStored 0 "2026-08-05T00:00:00" "a" ["b"] "hello",
-          mkStored 1 "2026-08-05T00:10:00" "b" ["a"] "ack",
-          mkStored 2 "2026-08-05T01:05:00" "a" ["b"] "standing by",
-          mkStored 3 "2026-08-05T01:20:00" "a" ["b"] "🟢 card done"
+        [ mkWirePost 0 "2026-08-05T00:00:00" "a" ["b"] "hello",
+          mkWirePost 1 "2026-08-05T00:10:00" "b" ["a"] "ack",
+          mkWirePost 2 "2026-08-05T01:05:00" "a" ["b"] "standing by",
+          mkWirePost 3 "2026-08-05T01:20:00" "a" ["b"] "🟢 card done"
         ]
   assert "baseline: 60m window splits four posts into two slices" (length (slicePosts (WindowMinutes 60) windowPosts) == 2)
 
   let agentPosts =
-        [ mkStored 0 "2026-08-05T00:00:00" "a" ["b"] "hello",
-          mkStored 1 "2026-08-05T00:10:00" "b" ["a"] "ack",
-          mkStored 2 "2026-08-05T00:20:00" "a" ["b"] "standing by",
-          mkStored 3 "2026-08-05T00:30:00" "b" ["a"] "🟢 card done"
+        [ mkWirePost 0 "2026-08-05T00:00:00" "a" ["b"] "hello",
+          mkWirePost 1 "2026-08-05T00:10:00" "b" ["a"] "ack",
+          mkWirePost 2 "2026-08-05T00:20:00" "a" ["b"] "standing by",
+          mkWirePost 3 "2026-08-05T00:30:00" "b" ["a"] "🟢 card done"
         ]
       agentSlices = slicePosts ByAgent agentPosts
   assert "baseline: by-agent splits into two author slices" (length agentSlices == 2)
@@ -113,7 +113,7 @@ baselineFlowWitnesses = do
     _ -> False
 
   let stored i ancestors = case parseTimeText "2026-10-28T00:00:00" of
-        Just ts -> Stamped ts (Post i ["moka"] [] ancestors "cycle fixture")
+        Just ts -> Stamped ts (testPost i ["moka"] [] ancestors "cycle fixture")
         Nothing -> error "bad thread-cycle fixture timestamp"
       cyclePosts =
         [ stored 1 [2],
@@ -136,7 +136,7 @@ threadAncestryWitnesses :: IO ()
 threadAncestryWitnesses = do
   august <- readAncestryFixture "fixtures/collision-august-shape.jsonl" 16
   let index = indexThreads august
-      fixtureRow pid label rows = case [p | p <- rows, frameId p == pid, post (stamped p) == label] of
+      fixtureRow pid label rows = case [p | p <- rows, frameId p == pid, post (stamped (stamped p)) == label] of
         [p] -> p
         _ -> error ("fixture row not unique: " <> show (pid, label))
       row1 = fixtureRow 1 "NOTE root one" august
@@ -277,9 +277,9 @@ flowWitnesses = do
   historical <- readHistorical
   assert "HISTORICAL-DECODE: all fields survive canonical decode" (map encodeRow historical == T.lines historicalFixture)
   assert "HISTORICAL-IDENTITY: real ids are preserved" (map frameId historical == [0, 1, 2, 3, 4, 5, 6, 7, 8, 101, 113, 282, 284, 285])
-  assert "HISTORICAL-CHANNEL: legacy channel fields are ignored" (all (null . to . stamped) (drop 11 historical))
-  assert "HISTORICAL-RECIPIENTS: multiple recipients survive" (map (length . to . stamped) historical == [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 0, 0, 0])
-  assert "HISTORICAL-ANCESTRY: empty, simple, and unresolved parent ids survive" (map (edge . stamped) historical == [[], [0], [], [2], [3], [4], [4], [5], [7], [91], [91], [], [], [284]])
+  assert "HISTORICAL-CHANNEL: legacy channel fields are ignored" (all (null . to . addressed . stamped . stamped) (drop 11 historical))
+  assert "HISTORICAL-RECIPIENTS: multiple recipients survive" (map (length . to . addressed . stamped . stamped) historical == [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 0, 0, 0])
+  assert "HISTORICAL-ANCESTRY: empty, simple, and unresolved parent ids survive" (map (to . edged . stamped . stamped) historical == [[], [0], [], [2], [3], [4], [4], [5], [7], [91], [91], [], [], [284]])
   let historicalThreads = slicePosts ByThread historical
       threadIds label = maybe [] (sort . map frameId) (lookup label historicalThreads)
   assert "HISTORICAL-THREAD-ROOT: descendant follows its earliest present ancestor" (threadIds "2" == [2, 3, 4, 5, 6, 7, 8])
@@ -417,27 +417,27 @@ emptyTextGolden =
 historicalFixture :: Text
 historicalFixture = T.unlines (map encodeRow expectedHistorical)
 
-expectedHistorical :: [Stored]
+expectedHistorical :: [TimedPost]
 expectedHistorical =
-  [ Stamped (time "2026-11-12T04:03:38") (Post 0 ["seat-a"] ["seat-b"] [] "ordinary historical note"),
-    Stamped (time "2026-11-12T04:05:20") (Post 1 ["seat-b"] ["seat-a"] [0] "standing by"),
-    Stamped (time "2026-11-12T04:09:45") (Post 2 ["seat-a"] ["seat-b"] [] "decided to keep the flow boundary"),
-    Stamped (time "2026-11-12T04:14:30") (Post 3 ["seat-b"] ["seat-a"] [2] "ack"),
-    Stamped (time "2026-11-12T04:32:21") (Post 4 ["seat-c"] ["seat-b"] [3] "DONE: src/Bus/Flow.hs"),
-    Stamped (time "2026-11-12T04:35:07") (Post 5 ["seat-c"] ["seat-b"] [4] "ordinary reply"),
-    Stamped (time "2026-11-12T04:37:20") (Post 6 ["seat-b"] ["seat-c"] [4] "🟢 extraction complete"),
-    Stamped (time "2026-11-12T04:40:18") (Post 7 ["seat-b"] ["seat-c"] [5] "waiting on the next task"),
-    Stamped (time "2026-11-12T04:44:54") (Post 8 ["seat-c"] ["seat-b"] [7] "fixed the historical decoder"),
-    Stamped (time "2026-11-12T06:53:39") (Post 101 ["seat-d"] ["seat-b", "seat-e"] [91] "ordinary multi-recipient note"),
-    Stamped (time "2026-11-12T06:57:10") (Post 113 ["seat-d"] ["seat-c", "seat-b", "seat-e"] [91] "🟢 multi-recipient delivery"),
-    Stamped (time "2026-11-14T01:35:21") (Post 282 ["channel-a"] [] [] "ping"),
-    Stamped (time "2026-11-14T01:36:32") (Post 284 ["channel-b"] [] [] "channel ordinary note"),
-    Stamped (time "2026-11-14T01:36:32") (Post 285 ["channel-a"] [] [284] "DONE: fixtures/historical.jsonl")
+  [ Stamped (time "2026-11-12T04:03:38") (testPost 0 ["seat-a"] ["seat-b"] [] "ordinary historical note"),
+    Stamped (time "2026-11-12T04:05:20") (testPost 1 ["seat-b"] ["seat-a"] [0] "standing by"),
+    Stamped (time "2026-11-12T04:09:45") (testPost 2 ["seat-a"] ["seat-b"] [] "decided to keep the flow boundary"),
+    Stamped (time "2026-11-12T04:14:30") (testPost 3 ["seat-b"] ["seat-a"] [2] "ack"),
+    Stamped (time "2026-11-12T04:32:21") (testPost 4 ["seat-c"] ["seat-b"] [3] "DONE: src/Bus/Flow.hs"),
+    Stamped (time "2026-11-12T04:35:07") (testPost 5 ["seat-c"] ["seat-b"] [4] "ordinary reply"),
+    Stamped (time "2026-11-12T04:37:20") (testPost 6 ["seat-b"] ["seat-c"] [4] "🟢 extraction complete"),
+    Stamped (time "2026-11-12T04:40:18") (testPost 7 ["seat-b"] ["seat-c"] [5] "waiting on the next task"),
+    Stamped (time "2026-11-12T04:44:54") (testPost 8 ["seat-c"] ["seat-b"] [7] "fixed the historical decoder"),
+    Stamped (time "2026-11-12T06:53:39") (testPost 101 ["seat-d"] ["seat-b", "seat-e"] [91] "ordinary multi-recipient note"),
+    Stamped (time "2026-11-12T06:57:10") (testPost 113 ["seat-d"] ["seat-c", "seat-b", "seat-e"] [91] "🟢 multi-recipient delivery"),
+    Stamped (time "2026-11-14T01:35:21") (testPost 282 ["channel-a"] [] [] "ping"),
+    Stamped (time "2026-11-14T01:36:32") (testPost 284 ["channel-b"] [] [] "channel ordinary note"),
+    Stamped (time "2026-11-14T01:36:32") (testPost 285 ["channel-a"] [] [284] "DONE: fixtures/historical.jsonl")
   ]
   where
     time t = fromMaybe (error ("bad historical fixture time: " <> T.unpack t)) (parseTimeText t)
 
-readAncestryFixture :: FilePath -> Int -> IO [Stored]
+readAncestryFixture :: FilePath -> Int -> IO [TimedPost]
 readAncestryFixture name expectedCount = do
   raw <- T.readFile =<< getDataFileName name
   rows <- forM (zip [1 :: Int ..] (T.lines raw)) $ \(lineNo, line) ->
@@ -447,7 +447,7 @@ readAncestryFixture name expectedCount = do
   assert (name <> ": constructed row count") (length rows == expectedCount)
   pure rows
 
-readHistorical :: IO [Stored]
+readHistorical :: IO [TimedPost]
 readHistorical = do
   raw <- T.readFile =<< getDataFileName "fixtures/historical.jsonl"
   rows <- forM (zip [1 :: Int ..] (T.lines raw)) $ \(lineNo, line) ->
@@ -457,7 +457,7 @@ readHistorical = do
   assert "HISTORICAL-FIXTURE-COUNT: fourteen rows" (length rows == 14)
   pure rows
 
-baselineReport :: [Stored] -> Text
+baselineReport :: [TimedPost] -> Text
 baselineReport posts = T.unlines (map modeReport modes)
   where
     modes = [(WholeLog, "whole"), (WindowMinutes 60, "window-60"), (ByAgent, "agent"), (ByThread, "thread")]

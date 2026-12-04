@@ -4,9 +4,8 @@
 -- called: local fake hermes and dsh executables supply their wire formats.
 module Main (main) where
 
-import Circuit.Parser.Framing (Stored)
-import Circuit.Post (Post (..), Stamp, mkPost)
-import Circuit.Shared (stamped)
+import Circuit.Parser.Framing (TimedPost)
+import Circuit.Post (Addressed (..), PostF (..), Stamp, Stamped (..), mkPost)
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket)
 import Control.Monad (unless)
@@ -142,12 +141,12 @@ execute client root = do
   closeSession session
 
   posts <- readLogStrict (root </> "log.jsonl")
-  let replies = [stamped stored | stored <- posts, name `elem` from (stamped stored)]
+  let replies = [stamped stored | stored <- posts, name `elem` from (addressed (stamped (stamped stored)))]
   require "raw final reply outputs are logged without inferred recipients or ancestry" $
     length replies == 2
       && length posts == 5
-      && map post replies == ["conformance-one", "@runner: conformance-two"]
-      && all (\p -> null (to p) && null (edge p)) replies
+      && map (post . stamped) replies == ["conformance-one", "@runner: conformance-two"]
+      && all (\p -> null (to (addressed (stamped p))) && null (to (edged (stamped p)))) replies
   transaction <- readTransaction root name
   cursor <- readCursor root name
   require "two completed turns commit twice; the final cursor is exact" $
@@ -178,7 +177,7 @@ drainLogged root name session = go []
           go (output : outputs)
         Settled outcome -> pure (reverse outputs, outcome)
 
-completedTurn :: FilePath -> FilePath -> Session -> Text -> Stored -> BackendRequest -> IO ([BackendOutput], BackendOutcome)
+completedTurn :: FilePath -> FilePath -> Session -> Text -> TimedPost -> BackendRequest -> IO ([BackendOutput], BackendOutcome)
 completedTurn root transcript session name cause request = do
   started <- getCurrentTime
   accepted <- sendSession session request

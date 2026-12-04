@@ -14,9 +14,8 @@ module Free.Agent.Wake
   )
 where
 
-import Circuit.Parser.Framing (Stored)
-import Circuit.Post (Stamp, stamp)
-import Circuit.Shared (stamped)
+import Circuit.Parser.Framing (TimedPost)
+import Circuit.Post (Stamp, stamp, stamped)
 import Control.Monad (when)
 import Data.List (nub, sort, (\\))
 import Data.Text (Text)
@@ -38,10 +37,10 @@ quarantinePath root name = root </> (".quarantine-" <> T.unpack name)
 admittedPath :: FilePath -> Name -> FilePath
 admittedPath root name = root </> (".admitted-" <> T.unpack name)
 
-quarantinedPosts :: FilePath -> Name -> IO [Stored]
+quarantinedPosts :: FilePath -> Name -> IO [TimedPost]
 quarantinedPosts = postsAt quarantinePath
 
-reviewAdmitted :: FilePath -> Name -> IO [Stored]
+reviewAdmitted :: FilePath -> Name -> IO [TimedPost]
 reviewAdmitted = postsAt admittedPath
 
 readAdmitted :: FilePath -> Name -> IO [Stamp]
@@ -87,7 +86,7 @@ clearAdmitted root name ids = do
     existing <- readIds path
     writeIds path (existing \\ ids)
 
-postsAt :: (FilePath -> Name -> FilePath) -> FilePath -> Name -> IO [Stored]
+postsAt :: (FilePath -> Name -> FilePath) -> FilePath -> Name -> IO [TimedPost]
 postsAt statePath root name = do
   ids <- readIds (statePath root name)
   if null ids

@@ -6,10 +6,9 @@ module Axioma.Quiesce
   )
 where
 
-import Axioma.Common (assert, iterateAgent, mkPost, tempRoot)
+import Axioma.Common (assert, iterateAgent, mkPost, tempRoot, testPost)
 import Circuit.Parser.Framing (encodeRow)
-import Circuit.Post (Post (..))
-import Circuit.Shared (Stamped (..), stamped)
+import Circuit.Post (PostF (..), Stamped (..))
 import Control.Concurrent (forkIO, killThread, modifyMVar_, newMVar, readMVar, threadDelay)
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
@@ -36,10 +35,10 @@ quiesceTopic = do
   do
     root <- tempRoot "free-agent-tail-axioma"
     let path = root </> "log.jsonl"
-        mkStored i ts f t b = case parseTimeText ts of
-          Just ts' -> Stamped ts' (Post i [f] t [] b)
+        mkWirePost i ts f t b = case parseTimeText ts of
+          Just ts' -> Stamped ts' (testPost i [f] t [] b)
           Nothing -> error $ "bad timestamp: " <> show ts
-        frame i ts f t b = encodeRow (mkStored i ts f t b)
+        frame i ts f t b = encodeRow (mkWirePost i ts f t b)
     -- Write one complete line and one partial line (no trailing newline).
     TIO.writeFile
       path
@@ -52,12 +51,12 @@ quiesceTopic = do
       forkIO $
         tailLog path ["test"] 0 Nothing $ \storedBatch -> do
           modifyMVar_ collected (pure . (storedBatch :))
-          pure (if any ((== "halt") . post . stamped) storedBatch then Halt else Continue)
+          pure (if any ((== "halt") . post . stamped . stamped) storedBatch then Halt else Continue)
     -- Wait for the initial drain to finish before appending.
     threadDelay 200000
     initial <- readMVar collected
     assert "offset drain: the complete line is delivered, the partial line is not" $
-      map (post . stamped) (concat (reverse initial)) == ["one"]
+      map (post . stamped . stamped) (concat (reverse initial)) == ["one"]
     -- Complete the partial line and append a halt plus one more post.
     TIO.appendFile
       path
@@ -71,7 +70,7 @@ quiesceTopic = do
     threadDelay 1000000
     killThread tid
     final <- readMVar collected
-    let bodies = map (post . stamped) (concat (reverse final))
+    let bodies = map (post . stamped . stamped) (concat (reverse final))
     assert "partial trailing line is delivered once it is completed" $
       bodies == ["one", "two", "halt", "four"]
     assert "a batch halt presents the complete drained batch before stopping" $

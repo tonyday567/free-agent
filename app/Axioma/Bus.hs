@@ -6,13 +6,12 @@ module Axioma.Bus
   )
 where
 
-import Axioma.Common (assert, mkPost, tempRoot)
+import Axioma.Common (assert, mkPost, tempRoot, testPost)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
-import Circuit.Parser.Framing (RowError (..), Stored, decodeRow)
-import Circuit.Post (Post (..), Stamp, deliversTo)
+import Circuit.Parser.Framing (RowError (..), TimedPost, decodeRow)
+import Circuit.Post (Addressed (..), Post, PostF (..), Stamp, Stamped (..), deliversTo)
 import Circuit.Post.Graph (nextStamp, toStamped)
-import Circuit.Shared (Stamped (..), stamped)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, bracket, evaluate, try)
 import Control.Monad (replicateM)
@@ -55,7 +54,7 @@ ioTurn action =
     ()
     ""
 
-runTestAgent :: Text -> [Text] -> FilePath -> Maybe QuiesceConfig -> ([Stored] -> IO (Turn [Pending Text Text])) -> IO ()
+runTestAgent :: Text -> [Text] -> FilePath -> Maybe QuiesceConfig -> ([TimedPost] -> IO (Turn [Pending Text Text])) -> IO ()
 runTestAgent agentName names root mQuiesce handle = do
   grant <- newDeliveryGrant 100
   runAgentLoop agentName names root mQuiesce grant handle
@@ -94,12 +93,12 @@ busTopic = do
     (observed, graph) <- runK (emit machine) committed
     assert "incremental commits extend an initialised graph" $
       nextStamp (stamperGraph observed) == 2
-        && map (post . stamped) (toStamped graph) == ["seed", "one"]
+        && map (post . stamped . stamped) (toStamped graph) == ["seed", "one"]
     _ <- postLocal root (mkPost "external" ["seat"] "external")
     (refreshed, externalGraph) <- runK (emit machine) observed
     assert "emit independently reconciles an external append" $
       nextStamp (stamperGraph refreshed) == 3
-        && map (post . stamped) (toStamped externalGraph) == ["seed", "one", "external"]
+        && map (post . stamped . stamped) (toStamped externalGraph) == ["seed", "one", "external"]
     final <- runK (commit machine) (refreshed, mkPost "bob" ["seat"] "two")
     disk <- readLogStrict (root </> "log.jsonl")
     assert "the incremental graph and complete JSONL log agree" $
@@ -379,7 +378,7 @@ busTopic = do
   putStrLn "bus task READY view"
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped ts (Post i [f] audience ancestors text)
+          Just ts -> Stamped ts (testPost i [f] audience ancestors text)
           Nothing -> error "bad READY fixture timestamp"
         readyIds = map (stamp . stamped) . readyPosts defaultProtocol
         posts =
@@ -410,7 +409,7 @@ busTopic = do
 
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped ts (Post i [f] audience ancestors text)
+          Just ts -> Stamped ts (testPost i [f] audience ancestors text)
           Nothing -> error "bad custom protocol fixture timestamp"
         custom =
           defaultProtocol
@@ -447,7 +446,7 @@ busTopic = do
 
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped ts (Post i [f] audience ancestors text)
+          Just ts -> Stamped ts (testPost i [f] audience ancestors text)
           Nothing -> error "bad READY conflict fixture timestamp"
         readyIds = map (stamp . stamped) . readyPosts defaultProtocol
         posts =
@@ -464,7 +463,7 @@ busTopic = do
 
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped ts (Post i [f] audience ancestors text)
+          Just ts -> Stamped ts (testPost i [f] audience ancestors text)
           Nothing -> error "bad ancestry fixture timestamp"
         readyIds = map (stamp . stamped) . readyPosts defaultProtocol
         offer = stored 30 "moka" [] [] "TASK · parcel alpha"
@@ -528,7 +527,7 @@ busTopic = do
   -------------------------------------------------------------------------
   do
     let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> Stamped ts (Post i [f] audience ancestors text)
+          Just ts -> Stamped ts (testPost i [f] audience ancestors text)
           Nothing -> error "bad READY distance fixture timestamp"
         near = stored 42 "moka" [] [] "TASK · omega parcel"
         far = stored 43 "moka" [] [] "TASK · sigma parcel"
@@ -576,17 +575,17 @@ busTopic = do
           root
           Nothing
           ( \storedBatch ->
-              ioTurn (pure [mkPost "m1a" (from (stamped stored)) ("ack: " <> post (stamped stored)) | stored <- storedBatch])
+              ioTurn (pure [mkPost "m1a" (from (addressed (stamped (stamped stored)))) ("ack: " <> post (stamped (stamped stored))) | stored <- storedBatch])
           )
           >> putMVar done ()
     _ <- plant
     takeMVar done
     content <- TIO.readFile path
     let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        replies = [stamped s | s <- parsed, "m1a" `elem` from (stamped s)]
+        replies = [stamped s | s <- parsed, "m1a" `elem` from (addressed (stamped (stamped s)))]
     assert "M1a runAgentLoop does not infer ancestry for an explicit post act" $
       case replies of
-        [r] -> post r == "ack: ask" && edge r == []
+        [r] -> post (stamped r) == "ack: ask" && to (edged (stamped r)) == []
         _ -> False
     removePathForcibly root
 
@@ -633,7 +632,7 @@ busTopic = do
     transaction <- readTransaction root "batch"
     content <- TIO.readFile (root </> "log.jsonl")
     let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        publications = [stamped s | s <- parsed, "batch" `elem` from (stamped s)]
+        publications = [stamped s | s <- parsed, "batch" `elem` from (addressed (stamped (stamped s)))]
     assert "backlog drains into one turn and live singleton delivery is a batch of one" $
       batches == [[0, 1], [2]]
     assert "quiet turns write the transaction before advancing past the batch" $
@@ -764,12 +763,12 @@ busTopic = do
         relays =
           [ stamped s
           | s <- parsed,
-            "m1r" `elem` from (stamped s),
-            to (stamped s) == ["boss"]
+            "m1r" `elem` from (addressed (stamped (stamped s))),
+            to (addressed (stamped (stamped s))) == ["boss"]
           ]
     assert "M1a the escalation relay to the pitboss cites the ask" $
       case relays of
-        [r] -> edge r == [0] && "escalation received" `T.isInfixOf` post r
+        [r] -> to (edged (stamped r)) == [0] && "escalation received" `T.isInfixOf` post (stamped r)
         _ -> False
     removePathForcibly root
 
@@ -780,7 +779,7 @@ busTopic = do
   -- and through the operational 'runAgentLoop'. Both handlers deliberately
   -- cite the parent's id; the operational runner preserves that explicit
   -- ancestry without inferring another cause. The final logs must be the SAME
-  -- [Post Text Text] once stamps are stripped — no modulo left in the
+  -- [Post [] Text Text] once stamps are stripped — no modulo left in the
   -- comparison.
   --
   -- Counterexamples this pins: a runner that drops or rewrites deliberate
@@ -795,7 +794,7 @@ busTopic = do
         -- (post-step observation), so the parent's log index is
         -- length hist - 1.  Halt marks are control: silence, and the
         -- loop quiesces.
-        q7Seat :: [Post Text Text] -> [Pending Text Text]
+        q7Seat :: [Post [] Text Text] -> [Pending Text Text]
         q7Seat hist =
           let p = case hist of
                 (x : _) -> x
@@ -803,8 +802,8 @@ busTopic = do
            in case controlMark p of
                 Just m
                   | isHalt m -> []
-                _ -> [\newStamp -> (mkPost seatName (from p) ("ack: " <> post p) newStamp) {edge = [stamp p]}]
-        agent = cellToAgent (tape q7Seat) :: PureAgent [Post Text Text] (Post Text Text) [Pending Text Text]
+                _ -> [\newStamp -> testPost newStamp [seatName] (from (addressed (stamped p))) [stamp p] ("ack: " <> post (stamped p))]
+        agent = cellToAgent (tape q7Seat) :: PureAgent [Post [] Text Text] (Post [] Text Text) [Pending Text Text]
         a = mkPost "human" [seatName] "one"
         b = mkPost "human" [seatName] "two"
         c = mkPost "human" [seatName] "three"
@@ -843,9 +842,12 @@ busTopic = do
               ioTurn
                 ( pure
                     [ \newStamp ->
-                        (mkPost seatName (from (stamped stored)) ("ack: " <> post (stamped stored)) newStamp)
-                          { edge = [stamp (stamped stored)]
-                          }
+                        testPost
+                          newStamp
+                          [seatName]
+                          (from (addressed (stamped (stamped stored))))
+                          [stamp (stamped stored)]
+                          ("ack: " <> post (stamped (stamped stored)))
                     | stored <- storedBatch
                     ]
                 )
@@ -883,15 +885,15 @@ busTopic = do
     takeMVar done
     content <- TIO.readFile (root </> "log.jsonl")
     let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        replies = [stamped s | s <- parsed, "quiet" `elem` from (stamped s)]
+        replies = [stamped s | s <- parsed, "quiet" `elem` from (addressed (stamped (stamped s)))]
     assert "LOCAL response text publishes no reply act" $ replies == []
     let acts = map ($ 0) (replyAct defaultProtocol "quiet" "@human: acknowledged")
     assert "an addressed response publishes without inferred ancestry or extra audience" $
       case acts of
         [reply] ->
-          to reply == ["human"]
-            && post reply == "acknowledged"
-            && edge reply == []
+          to (addressed (stamped reply)) == ["human"]
+            && post (stamped reply) == "acknowledged"
+            && to (edged (stamped reply)) == []
         _ -> False
     removePathForcibly root
 
@@ -953,24 +955,31 @@ busTopic = do
           let (msg, _) = renderFailure f "free-agent"
            in "--thread" `T.isInfixOf` T.pack msg && not ("--channel" `T.isInfixOf` T.pack msg)
         _ -> False
-    -- A joined recipient is a sender error, not two addresses and not a post.
     freeAgentBin <- seatBinary
-    beforeRefused <- TIO.readFile (root </> "log.jsonl")
-    (commaCode, _, commaError) <-
+    (commaCode, _, _) <-
       readProcessWithExitCode
         freeAgentBin
-        ["bus", "post", "--root", root, "--from", "seat", "--to", "a,b", "--body", "must not land"]
+        ["bus", "post", "--root", root, "--from", "seat", "--to", "a,b", "--body", "comma recipient"]
         ""
-    afterRefused <- TIO.readFile (root </> "log.jsonl")
-    assert "bus post refuses a recipient containing a comma" $ commaCode /= ExitSuccess
-    assert "the comma refusal names the offending recipient" $ "a,b" `T.isInfixOf` T.pack commaError
-    assert "the comma refusal happens before anything lands" $ afterRefused == beforeRefused
+    afterComma <- TIO.readFile (root </> "log.jsonl")
+    assert "bus post accepts a recipient containing a comma" $ commaCode == ExitSuccess
+    assert "the comma recipient lands unchanged" $
+      fmap (to . addressed . stamped . stamped) (decodeRow (last (T.lines afterComma))) == Right ["a,b"]
+    (emptyCode, _, _) <-
+      readProcessWithExitCode
+        freeAgentBin
+        ["bus", "post", "--root", root, "--from", "seat", "--to", "", "--body", ""]
+        ""
+    afterEmpty <- TIO.readFile (root </> "log.jsonl")
+    assert "bus post accepts an empty recipient and body" $ emptyCode == ExitSuccess
+    assert "the empty recipient and body land unchanged" $
+      fmap (\p -> (to (addressed (stamped (stamped p))), post (stamped (stamped p)))) (decodeRow (last (T.lines afterEmpty))) == Right ([""], "")
     runBusCommand defaultProtocol (PostCommand root (Just "seat") ["ops"] (Just "reply") (Just 0))
     content <- TIO.readFile (root </> "log.jsonl")
     let landed = map stamped (mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content))
         replyPost = last landed
     assert "post --thread stores one ancestry edge to the named post" $
-      edge replyPost == [0]
+      to (edged (stamped replyPost)) == [0]
     assert "post delivers to its audience and not to its sender" $
       deliversTo replyPost ["ops"] && not (deliversTo replyPost ["seat"])
     -- One rule for every post: the parent must exist.
@@ -982,6 +991,6 @@ busTopic = do
     assert "no thread flag leaves a JSON post untouched" $
       applyThreadFlag Nothing jsonPost == jsonPost
     assert "a thread flag sets one edge without changing the audience" $
-      edge (applyThreadFlag (Just 4) jsonPost) == [4]
-        && to (applyThreadFlag (Just 4) jsonPost) == ["old"]
+      to (edged (stamped (applyThreadFlag (Just 4) jsonPost))) == [4]
+        && to (addressed (stamped (applyThreadFlag (Just 4) jsonPost))) == ["old"]
     removePathForcibly root

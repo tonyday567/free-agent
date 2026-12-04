@@ -16,9 +16,8 @@ module Free.Agent.Agent.Runner
   )
 where
 
-import Circuit.Parser.Framing (Stored, decodeRow)
-import Circuit.Post (Post (..), Stamp, mkPost)
-import Circuit.Shared (stamped)
+import Circuit.Parser.Framing (TimedPost, decodeRow)
+import Circuit.Post (Addressed (..), PostF (..), Stamp, Stamped (..), mkPost)
 import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, displayException, fromException, try)
 import Control.Monad (void)
@@ -100,7 +99,7 @@ batchBackoffMicros n = 1_000_000 * n
 --
 -- The caller supplies the subscription names, the bus root, an optional
 -- quiescence config, a finite delivery grant, and a handler that turns one
--- drained batch of incoming 'Stored' into a live turn of explicit post
+-- drained batch of incoming 'TimedPost' into a live turn of explicit post
 -- acts. The handler is responsible for decoration, scrubbing, response
 -- interpretation, and any deliberate ancestry on those acts.
 --
@@ -150,7 +149,7 @@ runAgentLoop ::
   -- | Finite authority to invoke this seat.
   DeliveryGrant ->
   -- | Handler: incoming mail batch -> turn of explicit post acts.
-  ([Stored] -> IO (Turn [Pending Text Text])) ->
+  ([TimedPost] -> IO (Turn [Pending Text Text])) ->
   IO ()
 runAgentLoop agentName names root mQuiesce grant handleBatch = do
   hSetBuffering stdout LineBuffering
@@ -182,10 +181,13 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
           Just m
             | isEscalate m -> do
                 let relay newStamp =
-                      (mkPost newStamp [agentName] [] (markGlyph Escalate <> " escalation received; standing down"))
-                        { edge = [stamp (stamped stored)],
-                          to = maybe [] (pure . qcPitboss) mQuiesce
-                        }
+                      Stamped
+                        newStamp
+                        ( PostF
+                            (Addressed [agentName] (maybe [] (pure . qcPitboss) mQuiesce))
+                            (Addressed [] [stamp (stamped stored)])
+                            (markGlyph Escalate <> " escalation received; standing down")
+                        )
                 forM_ mQuiesce $ \_ -> appendPost relay
           _ -> pure ()
         writeCursor root agentName (stamp (stamped stored) + 1)
@@ -195,12 +197,12 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
         | stopping stored = controlFlow stored
         | otherwise = do
             let (ordinary, remaining) = break stopping (stored : rest)
-                addressed = filter (notElem agentName . from . stamped) ordinary
+                deliverable = filter (notElem agentName . from . addressed . stamped . stamped) ordinary
                 nextCursor = stamp (stamped (last ordinary)) + 1
-            if null addressed
+            if null deliverable
               then writeCursor root agentName nextCursor >> runBatch failures skips remaining
               else
-                deliverBatch failures skips addressed nextCursor >>= \case
+                deliverBatch failures skips deliverable nextCursor >>= \case
                   Continue -> runBatch failures skips remaining
                   Halt -> pure Halt
       -- A batch is delivered at most 'maxBatchAttempts' times. A failed
@@ -219,7 +221,7 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
       deliverBatch failures skips storedBatch nextCursor = attempt 1
         where
           batchIds = map (stamp . stamped) storedBatch
-          senders = nub [sender | p <- map stamped storedBatch, sender <- from p, sender /= agentName]
+          senders = nub [sender | p <- map stamped storedBatch, sender <- from (addressed (stamped p)), sender /= agentName]
           reached = T.pack (show (nextCursor - 1))
           ids = T.intercalate "," (map (T.pack . show) batchIds)
           senderNote
@@ -244,7 +246,7 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
                   Right (TurnResponse replies) -> do
                     writeIORef skips 0
                     writeIORef failures 0
-                    let keep pending = not (isSuppressedReply defaultProtocol (post (pending nextCursor)))
+                    let keep pending = not (isSuppressedReply defaultProtocol (post (stamped (pending nextCursor))))
                     published <- traverse appendPost (filter keep replies)
                     writeTransaction root agentName nextCursor
                     writeCursor root agentName nextCursor
@@ -447,9 +449,9 @@ batchEvidence root agentName ids = do
                 | l <- ls,
                   Right s <- [decodeRow l],
                   let p = stamped s,
-                  agentName `elem` from p,
-                  not (null (to p)),
-                  stamp (stamped s) > batchEnd || any (`elem` ids) (edge p)
+                  agentName `elem` from (addressed (stamped p)),
+                  not (null (to (addressed (stamped p)))),
+                  stamp (stamped s) > batchEnd || any (`elem` ids) (to (edged (stamped p)))
                 ]
           pure $ case hits of
             [] -> "none"

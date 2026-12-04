@@ -397,7 +397,7 @@ cliDeliverTo cli transcriptPath =
 cliQueryWithDelivery :: (Stamp, FilePath) -> Maybe CliControl -> Cli -> Text -> IO (TurnResult Text)
 cliQueryWithDelivery delivery mControl cli prompt = do
   t0 <- getCurrentTime
-  mSid <- readStoredSession (cliSessionFile cli)
+  mSid <- readWirePostSession (cliSessionFile cli)
   case mSid of
     Nothing -> fresh t0
     Just sid -> do
@@ -499,11 +499,11 @@ cliQueryWithDelivery delivery mControl cli prompt = do
     -- Bounded by construction: the fresh attempt settles or fails and never
     -- re-enters this ladder, so one interruption costs one extra invocation.
     recoverInterrupted _ _sid (FailedAttempt _ _ _ _) = do
-      dropStoredSession
+      dropWirePostSession
       threadDelay cliInterruptPauseMicros
       t1 <- getCurrentTime
       freshAttempt 1 t1
-    dropStoredSession =
+    dropWirePostSession =
       catch
         (removeFile (cliSessionFile cli))
         (\(_ :: IOException) -> pure ())
@@ -654,12 +654,12 @@ cliQueryWithDelivery delivery mControl cli prompt = do
     settle t0' code raw routedOut elapsed = do
       finishCli mControl
       let mSid' = cliSessionId cli raw
-      for_ mSid' (writeStoredSession (cliSessionFile cli))
+      for_ mSid' (writeWirePostSession (cliSessionFile cli))
       writeTranscript (TranscriptSettled, Nothing) t0' code raw elapsed mSid'
       pure (TurnResponse (cliScrub cli routedOut))
     cancelledTurn t0' code raw elapsed = do
       let mSid' = cliSessionId cli raw
-      for_ mSid' (writeStoredSession (cliSessionFile cli))
+      for_ mSid' (writeWirePostSession (cliSessionFile cli))
       writeTranscript (TranscriptCancelled, Nothing) t0' code raw elapsed mSid'
       pure TurnCancelled
     -- Failed-attempt records are bounded: a crashed backend can stream
@@ -749,8 +749,8 @@ readSessionReport path =
     boolText True = "true"
     boolText False = "false"
 
-readStoredSession :: FilePath -> IO (Maybe Text)
-readStoredSession path = do
+readWirePostSession :: FilePath -> IO (Maybe Text)
+readWirePostSession path = do
   exists <- doesFileExist path
   if not exists
     then pure Nothing
@@ -762,8 +762,8 @@ readStoredSession path = do
           let sid = T.strip t
            in if T.null sid then Nothing else Just sid
 
-writeStoredSession :: FilePath -> Text -> IO ()
-writeStoredSession path sid = do
+writeWirePostSession :: FilePath -> Text -> IO ()
+writeWirePostSession path sid = do
   createDirectoryIfMissing True (takeDirectory path)
   TIO.writeFile path sid
 

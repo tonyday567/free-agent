@@ -361,7 +361,7 @@ openAcpBackend :: Backend -> AcpConfig -> Int -> Text -> Maybe FilePath -> Bool 
 openAcpBackend backend cfg micros systemPrompt sessionFile cancellable = do
   workspace <- makeAbsolute (acpWorkDir cfg)
   let config = cfg {acpWorkDir = workspace}
-  stored <- maybe (pure Nothing) readStoredSession sessionFile
+  stored <- maybe (pure Nothing) readWirePostSession sessionFile
   opened <- trySync (openAcp config)
   case opened of
     Left err -> failedSession (capabilitiesFor backend) (Unavailable err)
@@ -381,7 +381,7 @@ openAcpBackend backend cfg micros systemPrompt sessionFile cancellable = do
         Right (Right (sid, fresh)) -> do
           persisted <-
             case sessionFile of
-              Just path -> trySync (writeStoredSession path sid)
+              Just path -> trySync (writeWirePostSession path sid)
               Nothing -> pure (Right ())
           case persisted of
             Left err -> do
@@ -520,7 +520,7 @@ runProcess cli state turn request = do
   stored <- case requestSession request of
     AutomaticSession
       | backendSessions (stateCapabilities state) == FileSessions ->
-          readStoredSession (cliSessionFile cli)
+          readWirePostSession (cliSessionFile cli)
     ResumeSession sid -> pure (Just sid)
     _ -> pure Nothing
   cancelled <- readIORef (activeCancelled turn)
@@ -587,7 +587,7 @@ runProcess cli state turn request = do
               Completed _ ->
                 case sid of
                   Just newSid -> do
-                    written <- try @IOException (writeStoredSession (cliSessionFile cli) newSid)
+                    written <- try @IOException (writeWirePostSession (cliSessionFile cli) newSid)
                     pure $ case written of
                       Left writeErr -> Failed ProcessFailure (T.pack (displayException writeErr)) evidence
                       Right () -> outcome
@@ -601,8 +601,8 @@ runProcess cli state turn request = do
             pure finalOutcome
         Right _ -> pure (Unavailable "createProcess did not return all requested pipes")
 
-readStoredSession :: FilePath -> IO (Maybe Text)
-readStoredSession path = do
+readWirePostSession :: FilePath -> IO (Maybe Text)
+readWirePostSession path = do
   exists <- doesFileExist path
   if not exists
     then pure Nothing
@@ -612,8 +612,8 @@ readStoredSession path = do
         Left _ -> Nothing
         Right text -> let sid = T.strip text in if T.null sid then Nothing else Just sid
 
-writeStoredSession :: FilePath -> Text -> IO ()
-writeStoredSession path sid = do
+writeWirePostSession :: FilePath -> Text -> IO ()
+writeWirePostSession path sid = do
   createDirectoryIfMissing True (takeDirectory path)
   TIO.writeFile path sid
 

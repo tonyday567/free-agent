@@ -8,9 +8,8 @@ module Axioma.Lifecycle
 where
 
 import Axioma.Common (assert, mkPost, tempRoot)
-import Circuit.Parser.Framing (Stored)
-import Circuit.Post (stamp)
-import Circuit.Shared (stamped)
+import Circuit.Parser.Framing (TimedPost)
+import Circuit.Post (stamp, stamped)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, displayException, try)
 import Data.List (sort)
@@ -54,7 +53,7 @@ lifecycleTopic = do
       case settled of
         Just (Right _) -> True
         _ -> False
-    (posts :: [Stored]) <- readLogStrict (root </> "log.jsonl")
+    (posts :: [TimedPost]) <- readLogStrict (root </> "log.jsonl")
     assert "both posts survive the excluded handle windows" $
       length posts == 2
     removePathForcibly root
@@ -90,7 +89,7 @@ lifecycleTopic = do
       Just collected -> do
         assert "locked appends return every unique file id exactly once" $
           sort (concat collected) == [0 .. total - 1]
-        (posts :: [Stored]) <- readLogStrict (root </> "log.jsonl")
+        (posts :: [TimedPost]) <- readLogStrict (root </> "log.jsonl")
         assert "the file contains every locked append exactly once" $
           sort (map (stamp . stamped) posts) == [0 .. total - 1]
     removePathForcibly root

@@ -20,7 +20,7 @@ module Free.Agent.Host
 where
 
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
-import Circuit.Post (Post (..), mkPost)
+import Circuit.Post (Addressed (..), Post, PostF (..), Stamped (..), mkPost)
 import Data.ByteString.Char8 qualified as BC8
 import Data.ByteString.Lazy qualified as BL
 import Data.Text (Text)
@@ -82,15 +82,15 @@ bodyArgs BodyWhole = (: [])
 
 -- | Run a host on one post and apply the default reply-to-sender mapping.
 -- The caller supplies the commit stamp for each response constructor.
-hostResponse :: Host -> Post Text Text -> IO [Pending Text Text]
+hostResponse :: Host -> Post [] Text Text -> IO [Pending Text Text]
 hostResponse h p = do
-  outs <- hostRun h (bodyArgs (hostBodyMode h) (post p))
-  pure [\newStamp -> mkPost newStamp [hostName h] (from p) o | o <- outs]
+  outs <- hostRun h (bodyArgs (hostBodyMode h) (post (stamped p)))
+  pure [\newStamp -> mkPost newStamp [hostName h] (from (addressed (stamped p))) o | o <- outs]
 
 -- | Turn a host into an input-seeded agent. Commits collect posts
 -- independently; the first emit runs every 'hostResponse' and returns the
 -- concatenated replies beside 'Done'.
-hostBody :: Host -> Agent [Post Text Text]
+hostBody :: Host -> Agent [Post [] Text Text]
 hostBody h = ioAgent (fmap concat . traverse (hostResponse h))
 
 -- | A host backed by an external process.

@@ -1,6 +1,7 @@
 packages:
   free-agent.cabal
   ../circuits/circuits.cabal
+  ../circuits-parser/circuits-parser.cabal
   ../circuits-diff/circuits-diff.cabal
   ../circuits-mat/circuits-mat.cabal
   ../circuits-prob/circuits-prob.cabal

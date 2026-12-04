@@ -34,10 +34,9 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Body, Channel (..))
-import Circuit.Parser.Framing (RowError (..), Stored, decodeLog, encodeRow)
-import Circuit.Post (Post (..), Stamp, deliversTo)
+import Circuit.Parser.Framing (RowError (..), TimedPost, decodeLog, encodeRow)
+import Circuit.Post (Addressed (..), PostF (..), Stamp, Stamped (..), deliversTo)
 import Circuit.Post.Graph (PostGraph, fromStamped, insertStamped, nextStamp)
-import Circuit.Shared (Stamped (..), stamped)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Monad (foldM, unless, when)
@@ -55,7 +54,7 @@ import System.IO.Unsafe (unsafePerformIO)
 
 -- | Append one post through a one-shot incremental channel. Long-lived runners
 -- should initialise once and use 'commitStamper' or 'stamperBody' instead.
-postLocal :: FilePath -> Pending Text Text -> IO Stored
+postLocal :: FilePath -> Pending Text Text -> IO TimedPost
 postLocal root make = do
   state <- initialiseStamper root
   snd <$> commitStamper root (state, make)
@@ -87,7 +86,7 @@ refreshStamper root state = withStamperLock root $ \path -> do
   refreshed <- syncLocked path state
   pure (refreshed, stamperGraph refreshed)
 
-commitStamper :: FilePath -> (Stamper, Pending Text Text) -> IO (Stamper, Stored)
+commitStamper :: FilePath -> (Stamper, Pending Text Text) -> IO (Stamper, TimedPost)
 commitStamper root (state, make) = withStamperLock root $ \path -> do
   synced <- syncLocked path state
   now <- getCurrentTime
@@ -95,7 +94,7 @@ commitStamper root (state, make) = withStamperLock root $ \path -> do
       identity = nextStamp (stamperGraph synced)
       p = make identity
       stored = Stamped ts p
-  unless (stamp p == identity && all (< identity) (edge p)) $
+  unless (stamp p == identity && all (< identity) (to (edged (stamped p)))) $
     ioError (userError "Free.Agent.Bus: invalid commit stamp or forward provenance")
   graph <- either (duplicateStamp path) pure (insertStamped stored (stamperGraph synced))
   let bytes = TE.encodeUtf8 (encodeRow stored <> "\n")
@@ -134,7 +133,7 @@ readTail path offset = withFile path ReadMode $ \h -> do
     ioError (userError "Free.Agent.Bus: short incremental read")
   pure bytes
 
-decodeBytes :: FilePath -> BS.ByteString -> IO [Stored]
+decodeBytes :: FilePath -> BS.ByteString -> IO [TimedPost]
 decodeBytes path =
   either (ioError . userError . formatDecodeErrors path) pure . decodeLogStrict . TE.decodeUtf8
 
@@ -188,13 +187,13 @@ readFileStrict path = withBusFiles (TE.decodeUtf8 <$> BS.readFile path)
 
 -- | Strictly read and decode a stored log. Any malformed nonblank row fails
 -- the whole read and names its row, character offset and parser reason.
-readLogStrict :: FilePath -> IO [Stored]
+readLogStrict :: FilePath -> IO [TimedPost]
 readLogStrict path = do
   content <- readFileStrict path
   either (ioError . userError . formatDecodeErrors path) pure (decodeLogStrict content)
 
 -- | Decode a complete JSONL log through the canonical row codec.
-decodeLogStrict :: Text -> Either RowError [Stored]
+decodeLogStrict :: Text -> Either RowError [TimedPost]
 decodeLogStrict = decodeLog
 
 formatDecodeErrors :: FilePath -> RowError -> String
@@ -211,7 +210,7 @@ formatDecodeErrors path (RowError row offset reason) =
 -- | Select addressed posts with ids at or after the cursor. The cursor is the
 -- next unprocessed id. This is pure; file waiting and incremental reads belong
 -- to the watcher.
-readSince :: [Stored] -> [Name] -> Stamp -> [Stored]
+readSince :: [TimedPost] -> [Name] -> Stamp -> [TimedPost]
 readSince posts names since =
   [ stored
   | stored <- posts,

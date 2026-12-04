@@ -29,9 +29,8 @@ module Free.Agent.Delivery
   )
 where
 
-import Circuit.Parser.Framing (Stored)
-import Circuit.Post (Post (..))
-import Circuit.Shared (stamped)
+import Circuit.Parser.Framing (TimedPost)
+import Circuit.Post (Addressed (..), PostF (..), Stamped (..))
 import Control.Applicative ((<|>))
 import Control.Concurrent
   ( MVar,
@@ -201,13 +200,13 @@ useDeliveryGrant (DeliveryGrant budget) =
       (if remaining > 0 then (remaining - 1, Right ()) else (0, Left DeliveryBudgetExhausted))
 
 -- | Publish through an explicit direct connector, consuming at most one grant
--- unit. The post receipt is returned even when delivery is refused.
+-- unit. The post stamp is returned even when delivery is refused.
 directPostTo ::
   DeliveryGrant ->
-  (Stored -> IO (Turn a)) ->
+  (TimedPost -> IO (Turn a)) ->
   FilePath ->
   Pending Text Text ->
-  IO (Stored, Either DeliveryRefusal (Turn a))
+  IO (TimedPost, Either DeliveryRefusal (Turn a))
 directPostTo grant deliver root post = do
   stored <- postTo root post
   granted <- useDeliveryGrant grant
@@ -229,7 +228,7 @@ replyAct :: Protocol -> Name -> Text -> [Pending Text Text]
 replyAct protocol agent response =
   case parseAddress protocol response <|> parseLaterLineAddress protocol agent response of
     Nothing -> []
-    Just (recipient, replyBody) -> pure (\newStamp -> Post newStamp [agent] [recipient] [] replyBody)
+    Just (recipient, replyBody) -> pure (\newStamp -> Stamped newStamp (PostF (Addressed [agent] [recipient]) (Addressed [] []) replyBody))
 
 -- | Publish an intentional response after making a misplaced address visible.
 replyActIO :: Protocol -> Name -> Text -> IO [Pending Text Text]
@@ -296,7 +295,7 @@ strandNotePath root name = root </> (".strand-" <> T.unpack name)
 -- line's addressed suffix and the text above the address stayed local. It is
 -- a harness fact for the seat's next delivery, never formatting blame; a
 -- prefix-first address, plain prose, and local responses leave no note.
-strandedNote :: Protocol -> Name -> Stored -> Text -> Maybe Text
+strandedNote :: Protocol -> Name -> TimedPost -> Text -> Maybe Text
 strandedNote protocol agent stored response =
   case parseAddress protocol response of
     Just _ -> Nothing
@@ -312,7 +311,7 @@ strandedNote protocol agent stored response =
 
 -- | Record a stranded reply for the seat's next delivery; silence otherwise.
 -- A failed write is bookkeeping loss, not turn failure.
-noteStrand :: Protocol -> FilePath -> Name -> Stored -> Text -> IO ()
+noteStrand :: Protocol -> FilePath -> Name -> TimedPost -> Text -> IO ()
 noteStrand protocol root agent stored response =
   catch
     ( traverse_
@@ -342,5 +341,5 @@ strandBlock [] = ""
 strandBlock notes = "\n\nHarness notes:\n" <> T.intercalate "\n" notes
 
 -- | Append a post to the public tape. This operation never invokes an agent.
-postTo :: FilePath -> Pending Text Text -> IO Stored
+postTo :: FilePath -> Pending Text Text -> IO TimedPost
 postTo = postLocal

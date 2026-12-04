@@ -7,8 +7,7 @@ module Axioma.DshAcp
 where
 
 import Axioma.Common (assert, mkPost, tempRoot)
-import Circuit.Post qualified
-import Circuit.Shared (stamped)
+import Circuit.Post (Addressed (..), PostF (..), Stamped (..))
 import Control.Concurrent (forkIO, isEmptyMVar, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (bracket)
 import Control.Monad (unless, when)
@@ -337,15 +336,15 @@ dshAcpTopic = do
           ]
           ""
     posts <- map stamped <$> readLogStrict (root </> "log.jsonl")
-    let replies = [p | p <- posts, "seat" `elem` Circuit.Post.from p, not (null (Circuit.Post.to p))]
-        outputs = [p | p <- posts, "seat" `elem` Circuit.Post.from p, null (Circuit.Post.to p)]
+    let replies = [p | p <- posts, "seat" `elem` from (addressed (stamped p)), not (null (to (addressed (stamped p))))]
+        outputs = [p | p <- posts, "seat" `elem` from (addressed (stamped p)), null (to (addressed (stamped p)))]
     assert ("wired dsh-acp command exits cleanly" <> if code == ExitSuccess then "" else ": " <> err) $
       code == ExitSuccess
     assert "wired dsh-acp raw reply output is logged without inferred audience or ancestry" $
       null replies
         && length outputs == 1
         && length posts == 3
-        && all (\p -> null (Circuit.Post.edge p) && Circuit.Post.post p == "dsh-one") outputs
+        && all (\p -> null (to (edged (stamped p))) && post (stamped p) == "dsh-one") outputs
     removePathForcibly root
 
   -- A thought is public evidence while the turn is still running. The peer
@@ -389,9 +388,9 @@ dshAcpTopic = do
       stillRunning && not ("live-reply" `T.isInfixOf` liveContent) && not transcriptExists
     code <- takeMVar done
     posts <- map stamped <$> readLogStrict (root </> "log.jsonl")
-    let outputs = [p | p <- posts, "seat" `elem` Circuit.Post.from p, null (Circuit.Post.to p)]
+    let outputs = [p | p <- posts, "seat" `elem` from (addressed (stamped p)), null (to (addressed (stamped p)))]
     assert ("live ACP seat exits after logging thought and reply" <> if code == ExitSuccess then "" else ": " <> show code) $
       code == ExitSuccess
-        && map Circuit.Post.post outputs == ["live-thought", "live-reply"]
-        && all (null . Circuit.Post.edge) outputs
+        && map (post . stamped) outputs == ["live-thought", "live-reply"]
+        && all (null . to . edged . stamped) outputs
     removePathForcibly root

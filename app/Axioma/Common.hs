@@ -6,6 +6,7 @@ module Axioma.Common
     iterateAgent,
     runMono,
     mkPost,
+    testPost,
     tempRoot,
     boxLabels,
     countSpiders,
@@ -14,7 +15,7 @@ where
 
 import Circuit.Channel (Channel (..), Moore, scanM)
 import Circuit.Diagram (SDiagram (..))
-import Circuit.Post (Post (..))
+import Circuit.Post (Addressed (..), Post, PostF (..), Stamp, Stamped (..))
 import Control.Monad (unless)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -41,7 +42,11 @@ runMono :: Moore (,) s (->) i o -> s -> (o, i -> s)
 runMono (Channel k o) s = (snd (o s), \i -> k (s, i))
 
 mkPost :: Text -> [Text] -> Text -> Pending Text Text
-mkPost f t b newStamp = Post newStamp [f] t [] b
+mkPost f t b newStamp = testPost newStamp [f] t [] b
+
+testPost :: Stamp -> [name] -> [name] -> [Stamp] -> p -> Post [] name p
+testPost identity authors routes parents payload =
+  Stamped identity (PostF (Addressed authors routes) (Addressed [] parents) payload)
 
 -- | Per-run unique directory under the temp root: @TMPDIR/name-XXXXXX@,
 -- created fresh through 'openTempFile''s exclusive naming. Sibling suite

@@ -9,8 +9,7 @@ where
 
 import Axioma.Common (assert, mkPost, tempRoot)
 import Circuit.Parser.Framing (decodeRow)
-import Circuit.Post (Post (..), replyTo)
-import Circuit.Shared (stamped)
+import Circuit.Post (Addressed (..), Post, PostF (..), Stamped (..), replyTo)
 import Control.Concurrent (threadDelay)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe, isJust, mapMaybe)
@@ -67,7 +66,7 @@ seatBinary = do
     then pure built
     else fromMaybe (takeDirectory axiomaPath </> "free-agent") <$> findExecutable "free-agent"
 
-replyAct0 :: Protocol -> Text -> Text -> [Post Text Text]
+replyAct0 :: Protocol -> Text -> Text -> [Post [] Text Text]
 replyAct0 protocol agent = map ($ 0) . replyAct protocol agent
 
 deliveryTopic :: IO ()
@@ -106,7 +105,7 @@ deliveryTopic = do
   assert "postTo publishes without invoking a backend" (not invokedByPost)
 
   let postId = stamp (stamped causing)
-  quietTurn <- cliDeliverTo cli transcriptLog postId (post (stamped causing))
+  quietTurn <- cliDeliverTo cli transcriptLog postId (post (stamped (stamped causing)))
   quietResult1 <- awaitTurn quietTurn
   quietResult2 <- awaitTurn quietTurn
   let response1 = case quietResult1 of
@@ -136,10 +135,10 @@ deliveryTopic = do
 
   unrelated <- postTo root (mkPost "seat" ["archive"] response1)
   assert "explicit publication may be an unrelated root post" $
-    to (stamped unrelated) == ["archive"] && edge (stamped unrelated) == []
+    to (addressed (stamped (stamped unrelated))) == ["archive"] && to (edged (stamped (stamped unrelated))) == []
   replied <- postTo root (\newStamp -> replyTo newStamp ["seat"] (stamped causing) response1)
   assert "explicit reply publication preserves audience and ancestry" $
-    to (stamped replied) == ["human"] && edge (stamped replied) == [postId]
+    to (addressed (stamped (stamped replied))) == ["human"] && to (edged (stamped (stamped replied))) == [postId]
   finalLog <- TIO.readFile (root </> "log.jsonl")
   let finalPosts = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines finalLog)
   assert "the public tape contains only the cause and two explicit post acts" $
@@ -260,12 +259,12 @@ deliveryTopic = do
                 Invocation
                   { runInvocation = do
                       modifyIORef' invocations (+ 1)
-                      pure (TurnResponse (post (stamped cause) <> ":" <> input)),
+                      pure (TurnResponse (post (stamped (stamped cause)) <> ":" <> input)),
                     cancelInvocation = pure False
                   }
           )
           stored
-          (post (stamped stored))
+          (post (stamped (stamped stored)))
   grant <- newDeliveryGrant 1
   (grantedPost, granted) <- directPostTo grant deliver grantRoot (mkPost "human" ["seat"] "first")
   case granted of
@@ -278,7 +277,7 @@ deliveryTopic = do
   case refused of
     Right _ -> assert "an exhausted grant refuses the second delivery" False
     Left DeliveryBudgetExhausted ->
-      assert "an exhausted grant returns an inspectable refusal with the post receipt" $
+      assert "an exhausted grant returns an inspectable refusal with the post stamp" $
         stamp (stamped refusedPost) == 1
   invocationCount <- readIORef invocations
   assert "the refused direct post does not reach the backend" $
@@ -304,65 +303,65 @@ deliveryTopic = do
   assert "a later line-leading address publishes its suffix and warns about the dropped prefix" $
     case replyAct0 defaultProtocol "kimi1" "progress\n@yang: DONE\nsecond line" of
       [r] ->
-        post r == "DONE\nsecond line"
-          && to r == ["yang"]
-          && edge r == []
+        post (stamped r) == "DONE\nsecond line"
+          && to (addressed (stamped r)) == ["yang"]
+          && to (edged (stamped r)) == []
           && replyWarning defaultProtocol "kimi1" "progress\n@yang: DONE\nsecond line"
             == Just "🟡 kimi1: @yang: begins at character offset 9, not 0; publishing addressed suffix"
       _ -> False
   assert "a bar-prefixed diff above the address publishes only the reply" $
     case replyAct0 defaultProtocol "kimi1" "│ +;; first\n│ +;; second\n@yang: DONE" of
-      [r] -> to r == ["yang"] && post r == "DONE"
+      [r] -> to (addressed (stamped r)) == ["yang"] && post (stamped r) == "DONE"
       _ -> False
   assert "an address in a raw diff body does not displace the final reply" $
     case replyAct0 defaultProtocol "kimi1" "@@ -0,0 +1 @@\n@alice: diff body\n@bob: reply" of
-      [r] -> to r == ["bob"] && post r == "reply"
+      [r] -> to (addressed (stamped r)) == ["bob"] && post (stamped r) == "reply"
       _ -> False
   assert "a later self-address is not a publication target" $
     case replyAct0 defaultProtocol "kimi1" "tool\n@bob: reply\n@kimi1: self" of
-      [r] -> to r == ["bob"] && post r == "reply\n@kimi1: self"
+      [r] -> to (addressed (stamped r)) == ["bob"] && post (stamped r) == "reply\n@kimi1: self"
       _ -> False
   assert "a Markdown blockquote address stays local with its prose" $
     null (replyAct0 defaultProtocol "kimi1" "> @alice: quoted\nordinary direct prose")
   assert "a fenced address is ignored in favour of the real reply" $
     case replyAct0 defaultProtocol "kimi1" "```text\n@alice: hi\n```\n@bob: reply" of
-      [r] -> to r == ["bob"] && post r == "reply"
+      [r] -> to (addressed (stamped r)) == ["bob"] && post (stamped r) == "reply"
       _ -> False
   assert "a real address is not displaced by a later fenced quote" $
     case replyAct0 defaultProtocol "kimi1" "@bob: reply\n```text\n@carol: quoted\n```" of
       [r] ->
-        to r == ["bob"]
-          && post r == "reply\n```text\n@carol: quoted\n```"
+        to (addressed (stamped r)) == ["bob"]
+          && post (stamped r) == "reply\n```text\n@carol: quoted\n```"
       _ -> False
   assert "replyAct leaves extra audience and ancestry to deliberate citation" $
     case replyAct0 defaultProtocol "kimi1" "@yang: explicit report" of
       [r] ->
-        post r == "explicit report"
-          && to r == ["yang"]
-          && edge r == []
+        post (stamped r) == "explicit report"
+          && to (addressed (stamped r)) == ["yang"]
+          && to (edged (stamped r)) == []
       _ -> False
   assert "an inline address does not manufacture a recipient" $
     null (replyAct0 defaultProtocol "kimi1" "• working\n\n• @yang: DONE not-earned")
   assert "an address behind leading whitespace is an explicit recipient" $
     case replyAct0 defaultProtocol "kimi1" "  @yang: front-line report" of
       [r] ->
-        to r == ["yang"]
-          && post r == "front-line report"
-          && edge r == []
+        to (addressed (stamped r)) == ["yang"]
+          && post (stamped r) == "front-line report"
+          && to (edged (stamped r)) == []
           && replyWarning defaultProtocol "kimi1" "  @yang: front-line report" == Nothing
       _ -> False
   assert "a blank leading line before the address is prefix-first, not a recovery" $
     case replyAct0 defaultProtocol "kimi1" "\n@yang: after a blank line" of
       [r] ->
-        to r == ["yang"]
-          && post r == "after a blank line"
+        to (addressed (stamped r)) == ["yang"]
+          && post (stamped r) == "after a blank line"
           && replyWarning defaultProtocol "kimi1" "\n@yang: after a blank line" == Nothing
       _ -> False
   assert "an indented address on a later line recovers its suffix with the offset" $
     case replyAct0 defaultProtocol "kimi1" "notes\n  @yang: recovered report" of
       [r] ->
-        to r == ["yang"]
-          && post r == "recovered report"
+        to (addressed (stamped r)) == ["yang"]
+          && post (stamped r) == "recovered report"
           && replyWarning defaultProtocol "kimi1" "notes\n  @yang: recovered report"
             == Just "🟡 kimi1: @yang: begins at character offset 8, not 0; publishing addressed suffix"
       _ -> False
@@ -378,8 +377,8 @@ deliveryTopic = do
   assert "a supplied address grammar drives publication and warnings" $
     case replyAct0 custom "kimi1" "notes\n  %yang= custom report" of
       [r] ->
-        to r == ["yang"]
-          && post r == "custom report"
+        to (addressed (stamped r)) == ["yang"]
+          && post (stamped r) == "custom report"
           && replyWarning custom "kimi1" "notes\n  %yang= custom report"
             == Just "🟡 kimi1: %yang= begins at character offset 8, not 0; publishing addressed suffix"
       _ -> False
@@ -483,12 +482,12 @@ deliveryTopic = do
     code == ExitSuccess
   content <- TIO.readFile (kimiRoot </> "log.jsonl")
   let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-      replies = [stamped s | s <- parsed, "kimi1" `elem` from (stamped s)]
+      replies = [stamped s | s <- parsed, "kimi1" `elem` from (addressed (stamped (stamped s)))]
   assert "raw Kimi reply output is logged without inferred audience or ancestry" $
     length replies == 1
       && length parsed == 5
-      && all (\p -> null (to p) && null (edge p)) replies
-      && any (\p -> "@yang: kimi batch report" `T.isInfixOf` post p) replies
+      && all (\p -> null (to (addressed (stamped p))) && null (to (edged (stamped p)))) replies
+      && any (\p -> "@yang: kimi batch report" `T.isInfixOf` post (stamped p)) replies
   firstCursor <- readCursor kimiRoot "kimi1"
   firstTransaction <- readTransaction kimiRoot "kimi1"
   assert "the wired quiet-capable batch commits before its halt" $
@@ -530,11 +529,11 @@ deliveryTopic = do
         _ -> False
   checkContent <- TIO.readFile (kimiRoot </> "log.jsonl")
   let checkParsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines checkContent)
-      checkReplies = [stamped s | s <- checkParsed, "kimi1" `elem` from (stamped s)]
+      checkReplies = [stamped s | s <- checkParsed, "kimi1" `elem` from (addressed (stamped (stamped s)))]
   assert "plain singleton output is also unaddressed and unthreaded" $
     length checkReplies == 2
       && length checkParsed == 8
-      && all (\p -> null (to p) && null (edge p)) checkReplies
+      && all (\p -> null (to (addressed (stamped p))) && null (to (edged (stamped p)))) checkReplies
   kimiStrandGone <- doesFileExist (strandNotePath kimiRoot "kimi1")
   assert "another Backend turn leaves no stranded note" $ not kimiStrandGone
   removePathForcibly kimiRoot
@@ -597,12 +596,12 @@ deliveryTopic = do
     code2 == ExitSuccess
   hermesContent <- TIO.readFile (hermesRoot </> "log.jsonl")
   let hermesParsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines hermesContent)
-      hermesReplies = [stamped s | s <- hermesParsed, "hermes1" `elem` from (stamped s)]
+      hermesReplies = [stamped s | s <- hermesParsed, "hermes1" `elem` from (addressed (stamped (stamped s)))]
   assert "raw Hermes reply output is logged without inferred audience or ancestry" $
     length hermesReplies == 1
       && length hermesParsed == 5
-      && all (\p -> null (to p) && null (edge p)) hermesReplies
-      && any (\p -> "@yang: hermes batch report" `T.isInfixOf` post p) hermesReplies
+      && all (\p -> null (to (addressed (stamped p))) && null (to (edged (stamped p)))) hermesReplies
+      && any (\p -> "@yang: hermes batch report" `T.isInfixOf` post (stamped p)) hermesReplies
   hermesCursor <- readCursor hermesRoot "hermes1"
   hermesTransaction <- readTransaction hermesRoot "hermes1"
   assert "the wired Hermes batch writes its transaction before the halt" $

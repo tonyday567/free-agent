@@ -7,9 +7,8 @@ module Axioma.Runtime
   )
 where
 
-import Axioma.Common (assert, mkPost, tempRoot)
-import Circuit.Post (Post (..), Stamp, deliversTo)
-import Circuit.Shared (stamped)
+import Axioma.Common (assert, mkPost, tempRoot, testPost)
+import Circuit.Post (Addressed (..), Post, PostF (..), Stamp, Stamped (..), deliversTo)
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket)
 import Control.Monad (forM, forM_, unless)
@@ -49,7 +48,7 @@ seatBinary = do
     then pure built
     else fromMaybe (takeDirectory axiomaPath </> "free-agent") <$> findExecutable "free-agent"
 
-logPosts :: FilePath -> IO [Post Text Text]
+logPosts :: FilePath -> IO [Post [] Text Text]
 logPosts root = map stamped <$> readLogStrict (root </> "log.jsonl")
 
 kimiArgs :: FilePath -> Text -> [String]
@@ -213,8 +212,8 @@ runB17Trial bin trial = do
       { b17Root = root,
         b17Calls = length (T.lines callText),
         b17Rows = length (filter (not . T.null) (T.lines transcriptText)),
-        b17Replies = length [() | p <- posts, "seat" `elem` from p, post p == "B17-REPLY"],
-        b17Notices = length [() | p <- posts, "seat" `elem` from p, "ambiguous recovery" `T.isInfixOf` post p],
+        b17Replies = length [() | p <- posts, "seat" `elem` from (addressed (stamped p)), post (stamped p) == "B17-REPLY"],
+        b17Notices = length [() | p <- posts, "seat" `elem` from (addressed (stamped p)), "ambiguous recovery" `T.isInfixOf` post (stamped p)],
         b17Exits = exits,
         b17Transaction = transaction,
         b17Cursor = cursor,
@@ -310,11 +309,7 @@ runtimeTopic = do
     _ <-
       postLocal
         root
-        ( \newStamp ->
-            (mkPost "seat" ["human"] "independent earlier publication" newStamp)
-              { edge = [stamp (stamped cause)]
-              }
-        )
+        (\newStamp -> testPost newStamp ["seat"] ["human"] [stamp (stamped cause)] "independent earlier publication")
     _ <- postLocal root (mkPost "runner" ["seat"] (markGlyph Landed))
     (code, _, err) <- runKimi root "seat"
     calls <- T.lines <$> callLog root
@@ -326,7 +321,7 @@ runtimeTopic = do
         && length calls == 1
         && cursor == 3
         && transaction == Just 1
-        && not (any (\p -> "seat" `elem` from p && "ambiguous recovery" `T.isInfixOf` post p) posts)
+        && not (any (\p -> "seat" `elem` from (addressed (stamped p)) && "ambiguous recovery" `T.isInfixOf` post (stamped p)) posts)
     removePathForcibly root
 
   -- A restricted receiver quarantines a disallowed sender without invoking or
@@ -399,7 +394,7 @@ runtimeTopic = do
           && length (filter (not . T.null) (T.lines admittedTranscript)) == 2
           && not admittedActive
           && length admittedPosts == 4
-          && length [p | p <- admittedPosts, "seat" `elem` from p, null (to p), null (edge p)] == 2
+          && length [p | p <- admittedPosts, "seat" `elem` from (addressed (stamped p)), null (to (addressed (stamped p))), null (to (edged (stamped p)))] == 2
           && emptyQuarantine == (ExitSuccess, "", "")
           && T.null (T.pack admitErr)
 
@@ -458,21 +453,21 @@ runtimeTopic = do
     _ <- postLocal root (mkPost "runner" ["ops"] (markGlyph Landed))
     (code, _, err) <- runKimi root "ops"
     posts <- logPosts root
-    let replies = [p | p <- posts, "ops" `elem` from p, not (null (to p))]
-        outputs = [p | p <- posts, "ops" `elem` from p, null (to p)]
+    let replies = [p | p <- posts, "ops" `elem` from (addressed (stamped p)), not (null (to (addressed (stamped p))))]
+        outputs = [p | p <- posts, "ops" `elem` from (addressed (stamped p)), null (to (addressed (stamped p)))]
     transcript <- TIO.readFile (root </> ".transcripts" </> "ops.jsonl")
     assert ("multi-sender seat exits cleanly" <> if code == ExitSuccess then "" else ": " <> err) $
       code == ExitSuccess
     assert "explicit bus post chooses its audience and ancestry; raw reply output stays unaddressed" $
       case (replies, outputs) of
         ([reply], [output]) ->
-          to reply == ["tony", "alex"]
-            && edge reply == [1]
-            && post reply == "intentional report"
+          to (addressed (stamped reply)) == ["tony", "alex"]
+            && to (edged (stamped reply)) == [1]
+            && post (stamped reply) == "intentional report"
             && deliversTo reply ["tony"]
             && deliversTo reply ["alex"]
-            && null (edge output)
-            && "@tony: raw local reply" `T.isInfixOf` post output
+            && null (to (edged (stamped output)))
+            && "@tony: raw local reply" `T.isInfixOf` post (stamped output)
             && length posts == 5
             && "@tony: raw local reply" `T.isInfixOf` transcript
         _ -> False
@@ -500,7 +495,7 @@ runtimeTopic = do
     sid <- T.strip <$> TIO.readFile (root </> ".sessions" </> "seat.sid")
     cursor <- readCursor root "seat"
     posts <- logPosts root
-    let outputs = [p | p <- posts, "seat" `elem` from p, null (to p), null (edge p)]
+    let outputs = [p | p <- posts, "seat" `elem` from (addressed (stamped p)), null (to (addressed (stamped p))), null (to (edged (stamped p)))]
     assert ("stale recovery exits cleanly" <> if code == ExitSuccess then "" else ": " <> err) $
       code == ExitSuccess
     assert "stale recovery makes one resumed refusal and one fresh success" $
@@ -512,7 +507,7 @@ runtimeTopic = do
       sid == "new-sid"
         && cursor == 2
         && length outputs == 2
-        && any (\p -> "recovered" `T.isInfixOf` post p) outputs
+        && any (\p -> "recovered" `T.isInfixOf` post (stamped p)) outputs
     removePathForcibly root
 
   -- Interruption leaves the batch unsettled. A later explicit launch is the
@@ -560,7 +555,7 @@ runtimeTopic = do
         && length calls == 1
         && cursor == 3
         && not active
-        && not (any (\p -> "seat" `elem` from p && "ambiguous recovery" `T.isInfixOf` post p) posts)
+        && not (any (\p -> "seat" `elem` from (addressed (stamped p)) && "ambiguous recovery" `T.isInfixOf` post (stamped p)) posts)
     removePathForcibly root
 
   -- Kill the seat after the child starts but before any Backend outcome.
@@ -613,13 +608,13 @@ runtimeTopic = do
     (firstCode, _, _) <- runKimi root "seat"
     firstCalls <- T.lines <$> callLog root
     firstPosts <- logPosts root
-    let firstReplies = [p | p <- firstPosts, "seat" `elem` from p, null (to p), null (edge p), "raw-local-once" `T.isInfixOf` post p]
+    let firstReplies = [p | p <- firstPosts, "seat" `elem` from (addressed (stamped p)), null (to (addressed (stamped p))), null (to (edged (stamped p))), "raw-local-once" `T.isInfixOf` post (stamped p)]
     firstCursor <- readCursor root "seat"
     removeDirectory (root </> ".transaction-seat")
     (secondCode, _, _) <- runKimi root "seat"
     secondCalls <- T.lines <$> callLog root
     secondPosts <- logPosts root
-    let secondReplies = [p | p <- secondPosts, "seat" `elem` from p, null (to p), null (edge p), "raw-local-once" `T.isInfixOf` post p]
+    let secondReplies = [p | p <- secondPosts, "seat" `elem` from (addressed (stamped p)), null (to (addressed (stamped p))), null (to (edged (stamped p))), "raw-local-once" `T.isInfixOf` post (stamped p)]
     assert "forced post-turn crash retains unaddressed output and no cursor" $
       firstCode /= ExitSuccess
         && length firstCalls == 1
@@ -629,7 +624,7 @@ runtimeTopic = do
       secondCode == ExitSuccess
         && length secondCalls == 1
         && length secondReplies == 1
-        && any (\p -> "seat" `elem` from p && "ambiguous recovery" `T.isInfixOf` post p) secondPosts
+        && any (\p -> "seat" `elem` from (addressed (stamped p)) && "ambiguous recovery" `T.isInfixOf` post (stamped p)) secondPosts
     removePathForcibly root
 
   -- Terminal evidence is not optional: if its append fails, settlement stops
@@ -653,7 +648,7 @@ runtimeTopic = do
     assert "failed transcript evidence retains unaddressed raw output and a dead heartbeat" $
       firstCode /= ExitSuccess
         && length firstCalls == 1
-        && any (\p -> "seat" `elem` from p && null (to p) && null (edge p) && "raw-local" `T.isInfixOf` post p) firstPosts
+        && any (\p -> "seat" `elem` from (addressed (stamped p)) && null (to (addressed (stamped p))) && null (to (edged (stamped p))) && "raw-local" `T.isInfixOf` post (stamped p)) firstPosts
         && fmap (\(state, _, _) -> state) heartbeat == Just Dead
     assert "missing terminal evidence recovers as ambiguous without another invocation" $
       secondCode == ExitSuccess
@@ -720,7 +715,7 @@ runtimeTopic = do
         && length calls == 3
         && cursor == 2
         && transaction == Just 1
-        && any (\p -> "seat" `elem` from p && null (to p) && null (edge p) && "recovered" `T.isInfixOf` post p) posts
+        && any (\p -> "seat" `elem` from (addressed (stamped p)) && null (to (addressed (stamped p))) && null (to (edged (stamped p))) && "recovered" `T.isInfixOf` post (stamped p)) posts
     removePathForcibly root
 
   -- Startup and spawn availability are environment failures, not fabricated
@@ -789,9 +784,9 @@ runtimeTopic = do
         notices =
           [ p
           | p <- posts,
-            "seat" `elem` from p,
-            null (to p),
-            "backend failed on posts 0" `T.isInfixOf` post p
+            "seat" `elem` from (addressed (stamped p)),
+            null (to (addressed (stamped p))),
+            "backend failed on posts 0" `T.isInfixOf` post (stamped p)
           ]
         code = fromMaybe (ExitFailure 124) exited
     putStrLn $
@@ -813,12 +808,12 @@ runtimeTopic = do
         && transaction == Nothing
         && not active
         && case posts of
-          (original : _) -> "runner" `elem` from original && to original == ["seat"] && post original == "TASK active watcher failure"
+          (original : _) -> "runner" `elem` from (addressed (stamped original)) && to (addressed (stamped original)) == ["seat"] && post (stamped original) == "TASK active watcher failure"
           [] -> False
     assert "active-watcher failure keeps an unaddressed notice and stdout/stderr tails" $
       case notices of
         [notice] ->
-          null (to notice)
+          null (to (addressed (stamped notice)))
             && "\"outcome\":\"failed\"" `T.isInfixOf` transcript
             && "\"exit_code\":3" `T.isInfixOf` transcript
             && "STDOUT-TAIL-MARKER" `T.isInfixOf` transcript

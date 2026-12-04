@@ -60,10 +60,9 @@ module Free.Agent.Bus.Cli
   )
 where
 
-import Circuit.Parser.Framing (Stored, encodeRow)
+import Circuit.Parser.Framing (TimedPost, encodeRow)
 import Circuit.Parser.Json (Json (..), decodeJson)
-import Circuit.Post (Post (..), Stamp, deliversTo, mkPost)
-import Circuit.Shared (stamped)
+import Circuit.Post (Addressed (..), Post, PostF (..), Stamp, Stamped (..), deliversTo, mkPost)
 import Control.Exception (IOException, SomeException, displayException, try)
 import Control.Monad (forM_, unless, when)
 import Data.Char (isAlphaNum)
@@ -99,6 +98,9 @@ import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.Posix.Signals (nullSignal, signalProcess)
 import System.Posix.Types (CPid)
 
+wirePostF :: TimedPost -> PostF [] Text Text
+wirePostF = stamped . stamped
+
 -- | Cascade depth: 0 is a census, 1 adds rows, 2 adds verbatim evidence.
 newtype Depth = Depth Int
   deriving (Eq, Show)
@@ -130,11 +132,7 @@ nameArg :: Parser Text
 nameArg = argument (T.pack <$> str) (metavar "NAME" <> help "Agent name")
 
 recipientReader :: ReadM Text
-recipientReader = eitherReader $ \s ->
-  let name = T.pack s
-   in if T.isInfixOf "," name
-        then Left ("recipient contains a comma: " <> s)
-        else Right name
+recipientReader = T.pack <$> str
 
 namesArg :: Parser [Text]
 namesArg =
@@ -188,7 +186,7 @@ parsePostText line = decodeJson (TE.encodeUtf8 line) >>= decodePost
       routes <- requiredArray "to" fields >>= traverse jsonText
       provenance <- optionalThread fields
       content <- requiredText "body" fields
-      pure (\newStamp -> Post newStamp authors routes provenance content)
+      pure (\newStamp -> Stamped newStamp (PostF (Addressed authors routes) (Addressed [] provenance) content))
     decodePost _ = Left "post: expected object"
 
     requiredText key fields = requiredField key fields >>= jsonText
@@ -224,8 +222,9 @@ parsePostText line = decodeJson (TE.encodeUtf8 line) >>= decodePost
         (q, r) = c `divMod` (10 ^ negate e)
     jsonStamp _ = Left "thread: expected number"
 
-applyThreadFlag :: Maybe Stamp -> Post Text a -> Post Text a
-applyThreadFlag mthr p = p {edge = maybe (edge p) pure mthr}
+applyThreadFlag :: Maybe Stamp -> Post [] Text a -> Post [] Text a
+applyThreadFlag mthr (Stamped identity (PostF addressing edges payload)) =
+  Stamped identity (PostF addressing (edges {to = maybe (to edges) pure mthr}) payload)
 
 checkThreadId :: FilePath -> Stamp -> IO (Either Text ())
 checkThreadId root' tid = do
@@ -252,7 +251,7 @@ postCmd =
     <*> many
       ( option
           recipientReader
-          (long "to" <> metavar "NAME" <> help "Recipient name (repeatable, no commas)")
+          (long "to" <> metavar "NAME" <> help "Recipient name (repeatable)")
       )
     <*> optional
       ( option
@@ -415,7 +414,7 @@ resolveRoot root = do
     _ -> root
 
 -- | Post to a root, refusing loudly when there is no bus there.
-postChecked :: FilePath -> Pending Text Text -> IO (Stored)
+postChecked :: FilePath -> Pending Text Text -> IO (TimedPost)
 postChecked root p = do
   requireBus root
   postLocal root p
@@ -447,9 +446,6 @@ runPost root mfrom mto mbody mthr = do
   -- changed.
   built <- case mfrom of
     Just fromName -> do
-      when (any T.null mto) $ do
-        TIO.hPutStrLn stderr "🔴 post: empty recipient name — omit --to to post unaddressed (visible in the log, delivered to no seat)"
-        exitFailure
       bodyText <- case mbody of
         Just b -> do
           -- A body named twice is ambiguous: refuse rather than silently drop
@@ -466,10 +462,7 @@ runPost root mfrom mto mbody mthr = do
             then do
               TIO.hPutStrLn stderr "🔴 post: nothing to post — pass --body TEXT or pipe the body on stdin"
               exitFailure
-            else T.strip <$> TIO.getContents
-      when (T.null bodyText) $ do
-        TIO.hPutStrLn stderr "🔴 post: empty body"
-        exitFailure
+            else TIO.getContents
       pure (\newStamp -> mkPost newStamp [fromName] mto bodyText)
     Nothing -> case mbody of
       Just _ -> do
@@ -515,7 +508,7 @@ runWatch root names = do
 -- | Strictly decode the complete log. A malformed row is an error, never an
 -- empty view; the diagnostic carries its 1-based row and 0-based character
 -- offset.
-loadPosts :: FilePath -> IO [Stored]
+loadPosts :: FilePath -> IO [TimedPost]
 loadPosts = readLogStrict
 
 -- | Read a thread (all posts sharing a root id with the given post), or
@@ -537,7 +530,7 @@ runRead root names since mThread depth = do
         Nothing -> pure 0
         Just (SinceId pid) -> pure pid
         Just (SinceCursor name) -> readCursorAll root' name
-      traverse_ (TIO.putStrLn . renderStored depth) (readSince posts names sinceId)
+      traverse_ (TIO.putStrLn . renderWirePost depth) (readSince posts names sinceId)
 
 -- | Print NAME's unread mail: posts addressed to NAME with id at or after
 -- @.cursor-NAME@ (the cursor holds the next unread id, as 'readCursor' and
@@ -553,7 +546,7 @@ runInbox root name markRead depth = do
   posts <- loadPosts path
   sinceId <- readCursorAll root' name
   let shown = readSince posts [name] sinceId
-  traverse_ (TIO.putStrLn . renderStored depth) shown
+  traverse_ (TIO.putStrLn . renderWirePost depth) shown
   when (markRead && not (null shown)) $
     writeCursor root' name (highestId shown + 1)
 
@@ -564,7 +557,7 @@ runQuarantined root name = do
   root' <- resolveRoot root
   requireBus root'
   posts <- quarantinedPosts root' name
-  traverse_ (TIO.putStrLn . renderStored (Depth 2)) posts
+  traverse_ (TIO.putStrLn . renderWirePost (Depth 2)) posts
 
 -- | Move currently quarantined ids into the receiver's admitted set. This
 -- writes no bus post and changes no cursor; the live watcher reviews the set.
@@ -579,7 +572,7 @@ runAdmit root name ids = do
       TIO.putStrLn ("✓ admitted for " <> name <> ": " <> T.intercalate "," (map (T.pack . show) admitted))
 
 -- | The highest id in a non-empty set of stored posts.
-highestId :: [Stored] -> Stamp
+highestId :: [TimedPost] -> Stamp
 highestId = maximum . map (stamp . stamped)
 
 -- | Record NAME as the human attached to this root: write the per-root
@@ -664,7 +657,7 @@ runReady protocol root depth = do
   requireBus root'
   view <- try @SomeException $ do
     posts <- loadPosts (root' </> "log.jsonl")
-    traverse_ (TIO.putStrLn . renderStored depth) (readyPosts protocol posts)
+    traverse_ (TIO.putStrLn . renderWirePost depth) (readyPosts protocol posts)
     traverse_ (TIO.hPutStrLn stderr) (readyWarnings protocol posts)
   case view of
     Right () -> pure ()
@@ -679,13 +672,13 @@ runReady protocol root depth = do
 
 -- | Open TASK offers that have no claim, owner DONE, or unresolved blocker.
 -- A directed TASK is assigned at creation and is therefore not an open offer.
-readyPosts :: Protocol -> [Stored] -> [Stored]
-readyPosts protocol posts = filter isReady [task | task <- posts, isRootTask protocol task, null (to (stamped task))]
+readyPosts :: Protocol -> [TimedPost] -> [TimedPost]
+readyPosts protocol posts = filter isReady [task | task <- posts, isRootTask protocol task, null (to (addressed (wirePostF task)))]
   where
     index = componentIndex posts
     -- Target id to the blockers that cite it, built once: scanning the
     -- whole log for a @LINK@ per task is the quadratic this hoist removes.
-    blockersByTarget = Map.fromListWith (++) [(linkTarget link, [linkBlocker link]) | stored <- posts, Just link <- [parseBlockLink protocol (post (stamped stored))]]
+    blockersByTarget = Map.fromListWith (++) [(linkTarget link, [linkBlocker link]) | stored <- posts, Just link <- [parseBlockLink protocol (post (wirePostF stored))]]
 
     -- Root-TASK ids whose owner has posted a DONE in the task's own
     -- component: a blocker id is resolved exactly when it names such a
@@ -715,7 +708,7 @@ readyPosts protocol posts = filter isReady [task | task <- posts, isRootTask pro
 
 -- | Diagnose CLAIM and DONE posts that cannot settle any incomplete public
 -- offer because they lie outside every such offer's thread component.
-readyWarnings :: Protocol -> [Stored] -> [Text]
+readyWarnings :: Protocol -> [TimedPost] -> [Text]
 readyWarnings protocol posts =
   [ warning stray offer
   | stray <- posts,
@@ -724,7 +717,7 @@ readyWarnings protocol posts =
     Just offer <- [resemblingOffer stray offers]
   ]
   where
-    hasKind kind stored = hasPostKind protocol kind (post (stamped stored))
+    hasKind kind stored = hasPostKind protocol kind (post (wirePostF stored))
     -- Shared across strays: recomputing the components and the offer set
     -- per stray turned a page of lint into minutes on a long log. The
     -- component index is built once here and reused for every offer lookup.
@@ -735,7 +728,7 @@ readyWarnings protocol posts =
     offerComponentIds = Set.fromList [stamp (stamped p) | comp <- offerComponents, p <- comp]
     offers = openOffers posts
 
-    taskOffers = filter (\task -> isRootTask protocol task && null (to (stamped task)))
+    taskOffers = filter (\task -> isRootTask protocol task && null (to (addressed (wirePostF task))))
 
     openOffers =
       filter
@@ -750,7 +743,7 @@ readyWarnings protocol posts =
     warning stray offer =
       let strayId = T.pack (show (stamp (stamped stray)))
           offerId = T.pack (show (stamp (stamped offer)))
-          kind = maybe "" (kindWord protocol) (parsePostKind protocol (post (stamped stray)))
+          kind = maybe "" (kindWord protocol) (parsePostKind protocol (post (wirePostF stray)))
        in "🟡 post "
             <> strayId
             <> " "
@@ -758,7 +751,7 @@ readyWarnings protocol posts =
             <> " is outside every open offer component; resembles offer "
             <> offerId
             <> " — re-post from the bus root you queried: bus post --from "
-            <> T.intercalate "," (from (stamped stray))
+            <> T.intercalate "," (from (addressed (wirePostF stray)))
             <> " --thread "
             <> offerId
             <> " --body "
@@ -775,7 +768,7 @@ idDistance a b
 
 -- | Choose the closest-looking offer without changing offer or component
 -- semantics: an explicit id wins, then shared body tokens, then id distance.
-resemblingOffer :: Stored -> [Stored] -> Maybe (Stored)
+resemblingOffer :: TimedPost -> [TimedPost] -> Maybe (TimedPost)
 resemblingOffer stray offers =
   listToMaybe
     [ offer
@@ -785,14 +778,14 @@ resemblingOffer stray offers =
     ]
   where
     strayId = stamp (stamped stray)
-    strayTokens = bodyTokens (post (stamped stray))
+    strayTokens = bodyTokens (post (wirePostF stray))
     resemblance offer =
       let (explicitId, sharedTokens) = scores offer
        in (Down explicitId, Down sharedTokens, idDistance strayId (stamp (stamped offer)))
 
     scores offer =
       let offerId = stamp (stamped offer)
-          offerTokens = bodyTokens (post (stamped offer))
+          offerTokens = bodyTokens (post (wirePostF offer))
        in (T.pack (show offerId) `elem` strayTokens, length (filter (`elem` offerTokens) strayTokens))
 
     bodyTokens = T.words . T.toLower . T.map (\c -> if isAlphaNum c then c else ' ')
@@ -800,7 +793,7 @@ resemblingOffer stray offers =
 -- | The thread component holding a post, looked up by post id from a
 -- partition built once by 'componentIndex'. The fallback to @[task]@ keeps
 -- the prior behaviour when a post belongs to no slice.
-componentOf :: Map.Map Stamp [Stored] -> Stored -> [Stored]
+componentOf :: Map.Map Stamp [TimedPost] -> TimedPost -> [TimedPost]
 componentOf index task =
   case Map.lookup (stamp (stamped task)) index of
     Just vs -> sortOn (stamp . stamped) vs
@@ -810,58 +803,58 @@ componentOf index task =
 -- groups every post by its thread root; flattening it into a @Map@ turns
 -- each READY component lookup from a whole-log re-slice into a single
 -- logarithmic lookup, which is what keeps @bus ready@ linear on long logs.
-componentIndex :: [Stored] -> Map.Map Stamp [Stored]
+componentIndex :: [TimedPost] -> Map.Map Stamp [TimedPost]
 componentIndex posts =
   Map.fromList [(stamp (stamped p), vs) | (_, vs) <- slicePosts ByThread posts, p <- vs]
 
-taskOwner :: Protocol -> Stored -> [Stored] -> Maybe Name
+taskOwner :: Protocol -> TimedPost -> [TimedPost] -> Maybe Name
 taskOwner protocol task component =
-  case to (stamped task) of
+  case to (addressed (wirePostF task)) of
     [assignee] -> Just assignee
-    [] -> listToMaybe [author | reply <- component, hasPostKind protocol Claim (post (stamped reply)), author <- from (stamped reply)]
+    [] -> listToMaybe [author | reply <- component, hasPostKind protocol Claim (post (wirePostF reply)), author <- from (addressed (wirePostF reply))]
     _ -> Nothing
 
-taskComplete :: Protocol -> Maybe Name -> [Stored] -> Bool
+taskComplete :: Protocol -> Maybe Name -> [TimedPost] -> Bool
 taskComplete protocol owner component =
-  maybe False (\name -> any (\reply -> hasPostKind protocol Done (post (stamped reply)) && name `elem` from (stamped reply)) component) owner
+  maybe False (\name -> any (\reply -> hasPostKind protocol Done (post (wirePostF reply)) && name `elem` from (addressed (wirePostF reply))) component) owner
 
-isRootTask :: Protocol -> Stored -> Bool
-isRootTask protocol stored = null (edge (stamped stored)) && hasPostKind protocol Task (post (stamped stored))
+isRootTask :: Protocol -> TimedPost -> Bool
+isRootTask protocol stored = null (to (edged (wirePostF stored))) && hasPostKind protocol Task (post (wirePostF stored))
 
 -- | The thread view: the connected component of the given id under the
 -- schema's @edge@ field (with legacy @thread@ accepted on decode). Roots carry
 -- @edge = []@, replies cite their ancestors, so the root of a post is the least
 -- ancestor present in the log — the same walk Free.Agent.Flow uses to slice by
 -- thread.
-runThreadView :: [Stored] -> Stamp -> Depth -> IO ()
+runThreadView :: [TimedPost] -> Stamp -> Depth -> IO ()
 runThreadView posts tid depth =
   case [vs | (_, vs) <- slicePosts ByThread posts, any ((== tid) . stamp . stamped) vs] of
-    (vs : _) -> traverse_ (TIO.putStrLn . renderStored depth) (sortOn (stamp . stamped) vs)
+    (vs : _) -> traverse_ (TIO.putStrLn . renderWirePost depth) (sortOn (stamp . stamped) vs)
     [] -> do
       TIO.putStrLn ("🔴 no post with id " <> T.pack (show tid))
       exitFailure
 
 -- | Render a stored post at a cascade depth: the route, the line, the
 -- verbatim frame.
-renderStored :: Depth -> Stored -> Text
-renderStored = renderStoredWith (const "")
+renderWirePost :: Depth -> TimedPost -> Text
+renderWirePost = renderWirePostWith (const "")
 
--- | 'renderStored' with a per-name label appended to the names of the head
+-- | 'renderWirePost' with a per-name label appended to the names of the head
 -- line. The label is evidence for a reader — this name is a person, not a
 -- seat — and it never reaches depth 2, which is the log's own frame.
 --
 -- The label annotates names the row already carries; it adds, removes and
 -- reorders nothing, so a view's rows are the same rows with or without it.
-renderStoredWith :: (Name -> Text) -> Depth -> Stored -> Text
-renderStoredWith label (Depth d) stored
+renderWirePostWith :: (Name -> Text) -> Depth -> TimedPost -> Text
+renderWirePostWith label (Depth d) stored
   | d <= 0 = headLine
   | d == 1 = headLine <> " " <> excerpt
   | otherwise = encodeRow stored
   where
-    p = stamped stored
-    headLine = pid <> " " <> T.intercalate "," (map mark (from p)) <> "→" <> route
+    p = wirePostF stored
+    headLine = pid <> " " <> T.intercalate "," (map mark (from (addressed p))) <> "→" <> route
     pid = T.pack (show (stamp (stamped stored)))
-    route = case [n | n <- to p, not (T.null n)] of
+    route = case to (addressed p) of
       [] -> "public"
       ns -> T.intercalate "," (map mark ns)
     mark n = n <> label n
@@ -938,11 +931,11 @@ data StatusRow = StatusRow
     statusUnread :: Int,
     statusCursor :: Maybe Stamp,
     statusHeartbeat :: Maybe Heartbeat,
-    statusLast :: Maybe (Stored)
+    statusLast :: Maybe (TimedPost)
   }
 
 data StatusSnapshot = StatusSnapshot
-  { snapshotLast :: Maybe (Stored),
+  { snapshotLast :: Maybe (TimedPost),
     snapshotRows :: [StatusRow]
   }
 
@@ -989,12 +982,12 @@ readStatus root threshold = do
     lastFor n posts =
       listToMaybe $
         sortOn (Down . stamp . stamped) $
-          [s | s <- posts, n `elem` from (stamped s) || n `elem` to (stamped s)]
+          [s | s <- posts, n `elem` from (addressed (wirePostF s)) || n `elem` to (addressed (wirePostF s))]
 
     participants posts =
       (Set.toList . Set.fromList)
-        ( concatMap (from . stamped) posts
-            ++ concat [[n | n <- to (stamped s), not (T.null n)] | s <- posts]
+        ( concatMap (from . addressed . wirePostF) posts
+            ++ concatMap (to . addressed . wirePostF) posts
         )
 
 renderStatus :: Depth -> StatusSnapshot -> Text
@@ -1006,7 +999,7 @@ renderStatus (Depth d) snapshot =
       | d <= 0 = []
       | otherwise = concatMap (renderStatusRow d) rows
 
-statusHeader :: Maybe (Stored) -> [StatusRow] -> Text
+statusHeader :: Maybe (TimedPost) -> [StatusRow] -> Text
 statusHeader mlast rows =
   T.intercalate " " (counts <> ["| " <> lastText])
   where

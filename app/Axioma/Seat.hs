@@ -9,7 +9,7 @@ module Axioma.Seat
 where
 
 import Axioma.Common (assert, mkPost, tempRoot)
-import Circuit.Post (Post (..))
+import Circuit.Post (Addressed (..), Post, PostF (..), Stamped (..))
 import Control.Monad (when)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -31,19 +31,19 @@ seatTopic = do
 
   do
     let h = mkHost "echo" (pure . map ("echo:" <>))
-        sh :: Agent [Post Text Text]
+        sh :: Agent [Post [] Text Text]
         sh = hostBody h
         p = mkPost "human" ["ops"] "hi there" 0
     outs <- runAgent sh [p]
     assert "host replies only to the sender" $
-      map post outs == ["echo:hi", "echo:there"]
-        && all (\x -> to x == ["human"]) outs
-        && all (\x -> from x == ["echo"]) outs
-        && all (\x -> edge x == []) outs
+      map (post . stamped) outs == ["echo:hi", "echo:there"]
+        && all (\x -> to (addressed (stamped x)) == ["human"]) outs
+        && all (\x -> from (addressed (stamped x)) == ["echo"]) outs
+        && all (\x -> to (edged (stamped x)) == []) outs
 
   do
     let h = mkHost "echo" (pure . map ("echo:" <>))
-        sh :: Agent [Post Text Text]
+        sh :: Agent [Post [] Text Text]
         sh = hostBody h
         posts =
           [ mkPost "human" ["echo"] "one two" 0,
@@ -51,21 +51,21 @@ seatTopic = do
           ]
     outs <- runAgent sh posts
     assert "host emits one reply batch per committed post" $
-      map post outs == ["echo:one", "echo:two", "echo:three"]
+      map (post . stamped) outs == ["echo:one", "echo:two", "echo:three"]
         && length outs == 3
-        && all (\x -> to x == ["human"]) outs
-        && all (\x -> from x == ["echo"]) outs
+        && all (\x -> to (addressed (stamped x)) == ["human"]) outs
+        && all (\x -> from (addressed (stamped x)) == ["echo"]) outs
 
   do
     let h = (mkHost "echo" (pure . map ("echo:" <>))) {hostBodyMode = BodyLines}
-        sh :: Agent [Post Text Text]
+        sh :: Agent [Post [] Text Text]
         sh = hostBody h
         p = mkPost "human" ["echo"] "hi\nthere" 0
     outs <- runAgent sh [p]
     assert "host BodyLines splits on newlines" $
-      map post outs == ["echo:hi", "echo:there"]
-        && all (\x -> to x == ["human"]) outs
-        && all (\x -> from x == ["echo"]) outs
+      map (post . stamped) outs == ["echo:hi", "echo:there"]
+        && all (\x -> to (addressed (stamped x)) == ["human"]) outs
+        && all (\x -> from (addressed (stamped x)) == ["echo"]) outs
 
   -------------------------------------------------------------------------
   -- Real-host sketch: external process
@@ -74,12 +74,12 @@ seatTopic = do
 
   do
     let h = processHost "shell" "echo" ["hello"]
-        sh :: Agent [Post Text Text]
+        sh :: Agent [Post [] Text Text]
         sh = hostBody h
         p = mkPost "human" ["shell"] "ignored" 0
     outs <- runAgent sh [p]
     assert "process host runs echo and replies" $
-      map post outs == ["hello ignored"] && all (\x -> to x == ["human"]) outs
+      map (post . stamped) outs == ["hello ignored"] && all (\x -> to (addressed (stamped x)) == ["human"]) outs
 
   -------------------------------------------------------------------------
   -- Real-host sketch: live CLI host (fake binary, exact oracle)

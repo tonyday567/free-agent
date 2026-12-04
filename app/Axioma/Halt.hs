@@ -15,8 +15,7 @@ module Axioma.Halt
 where
 
 import Axioma.Common (assert, mkPost, tempRoot)
-import Circuit.Post (Post (..), Stamp, post)
-import Circuit.Shared (stamped)
+import Circuit.Post (Post, PostF (..), Stamp, Stamped (..), post)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (unless)
 import Data.IORef (modifyIORef', newIORef, readIORef)
@@ -40,10 +39,10 @@ yin215 = "🟢 tranche 1 done. rev 580087c619b10ecfd9fbf1fccd4e87a7a6a3d311 (cof
 yin223 :: Text
 yin223 = "🟢 tranche 4 done. loom/bus-postmortem.md at a7189b9418ede2a640b322dafde796c993461019 (coffee, main). 247 lines, every claim citing post ids."
 
-markOf' :: (Stamp -> Post Text Text) -> Maybe Mark
+markOf' :: (Stamp -> Post [] Text Text) -> Maybe Mark
 markOf' = markOf . ($ 0)
 
-controlMark' :: (Stamp -> Post Text Text) -> Maybe Mark
+controlMark' :: (Stamp -> Post [] Text Text) -> Maybe Mark
 controlMark' = controlMark . ($ 0)
 
 haltTopic :: IO ()
@@ -78,7 +77,7 @@ haltTopic = do
   done <- newEmptyMVar
   grant <- newDeliveryGrant 100
   let handler storedBatch = do
-        modifyIORef' seen (map (post . stamped) storedBatch :)
+        modifyIORef' seen (map (post . stamped . stamped) storedBatch :)
         pure
           Turn
             { awaitTurn = pure (TurnResponse []),

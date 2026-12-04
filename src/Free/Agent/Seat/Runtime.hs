@@ -9,9 +9,8 @@ module Free.Agent.Seat.Runtime
   )
 where
 
-import Circuit.Parser.Framing (Stored)
-import Circuit.Post (Post (..), Stamp, mkPost)
-import Circuit.Shared (stamped)
+import Circuit.Parser.Framing (TimedPost)
+import Circuit.Post (Addressed (..), PostF (..), Stamp, Stamped (..), mkPost)
 import Control.Exception (IOException, bracket, onException, throwIO, try)
 import Control.Monad (forM, forM_)
 import Data.IORef (newIORef, readIORef, writeIORef)
@@ -65,7 +64,7 @@ data Seat = Seat
     seatRoot :: FilePath,
     seatQuiesce :: Maybe QuiesceConfig,
     seatBackend :: Backend,
-    seatPrompt :: [Stored] -> IO Text,
+    seatPrompt :: [TimedPost] -> IO Text,
     seatAfterCompleted :: IO [Pending Text Text]
   }
 
@@ -124,10 +123,13 @@ runSeat seat = do
                 | isEscalate mark ->
                     forM_ (seatQuiesce seat) $ \qc -> do
                       let relay newStamp =
-                            (mkPost newStamp [agentName] [] (markGlyph Escalate <> " escalation received; standing down"))
-                              { edge = [stamp (stamped stored)],
-                                to = [qcPitboss qc]
-                              }
+                            Stamped
+                              newStamp
+                              ( PostF
+                                  (Addressed [agentName] [qcPitboss qc])
+                                  (Addressed [] [stamp (stamped stored)])
+                                  (markGlyph Escalate <> " escalation received; standing down")
+                              )
                       _ <- appendPost relay
                       pure ()
               _ -> pure ()
@@ -141,17 +143,17 @@ runSeat seat = do
             | stopping stored = controlFlow stored
             | otherwise = do
                 let (ordinary, remaining) = break stopping (stored : rest)
-                    addressed = filter (notElem agentName . from . stamped) ordinary
+                    deliverable = filter (notElem agentName . from . addressed . stamped . stamped) ordinary
                     batchCursor = stamp (stamped (last ordinary)) + 1
                 current <- readCursor root agentName
                 let nextCursor = max current batchCursor
-                if null addressed
+                if null deliverable
                   then do
                     clearAdmitted root agentName (map (stamp . stamped) ordinary)
                     writeCursor root agentName nextCursor
                     runBatch remaining
                   else
-                    deliverBatch addressed nextCursor >>= \case
+                    deliverBatch deliverable nextCursor >>= \case
                       Continue -> runBatch remaining
                       Halt -> pure Halt
 
@@ -162,7 +164,7 @@ runSeat seat = do
               else attempt 1 AutomaticSession
             where
               batchIds = map (stamp . stamped) storedBatch
-              senders = nub [sender | p <- map stamped storedBatch, sender <- from p, sender /= agentName]
+              senders = nub [sender | p <- map stamped storedBatch, sender <- from (addressed (stamped p)), sender /= agentName]
               ids = T.intercalate "," (map (T.pack . show) batchIds)
               senderNote
                 | null senders = ""
@@ -242,7 +244,7 @@ runSeat seat = do
                 forM (filter keep posts) $ \pending ->
                   appendPost pending
                 where
-                  keep pending = not (isSuppressedReply defaultProtocol (post (pending nextCursor)))
+                  keep pending = not (isSuppressedReply defaultProtocol (post (stamped (pending nextCursor))))
 
               recordTranscript n outcome started ended =
                 appendBackendTranscript transcript (stamp (stamped (last storedBatch))) started ended (Just n) outcome
@@ -286,7 +288,7 @@ runSeat seat = do
               admitted <- readAdmitted root agentName
               let permitted stored =
                     stamp (stamped stored) `elem` admitted
-                      || maybe True (\permittedSenders -> any (`elem` permittedSenders) (from (stamped stored))) (seatWakeFrom seat)
+                      || maybe True (\permittedSenders -> any (`elem` permittedSenders) (from (addressed (stamped (stamped stored))))) (seatWakeFrom seat)
                   (allowed, denied) = partition permitted storedBatch
               quarantinePosts root agentName (map (stamp . stamped) denied)
               if null allowed
@@ -406,8 +408,8 @@ readBatchFootprint root agentName ids = do
             [ stamp (stamped stored)
             | stored <- posts,
               let post = stamped stored,
-              agentName `elem` from post,
-              any (`elem` ids) (edge post)
+              agentName `elem` from (addressed (stamped post)),
+              any (`elem` ids) (to (edged (stamped post)))
             ]
     readTranscript = do
       let path = root </> ".transcripts" </> T.unpack agentName <> ".jsonl"

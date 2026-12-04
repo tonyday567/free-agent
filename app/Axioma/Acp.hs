@@ -11,8 +11,7 @@ import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
 import Circuit.Parser.Framing (decodeRow)
 import Circuit.Parser.Json (Json (..), decodeJson)
-import Circuit.Post (Post (..))
-import Circuit.Shared (stamped)
+import Circuit.Post (Addressed (..), PostF (..), Stamped (..))
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Monad (when)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
@@ -73,7 +72,7 @@ acpTopic = do
     outs <- runAgent sh [ask]
     assert "R2a the ACP seat answers from the streamed chunk" $
       case outs of
-        [o] -> from o == ["acp-seat"] && post o == "acp says hi"
+        [o] -> from (addressed (stamped o)) == ["acp-seat"] && post (stamped o) == "acp says hi"
         _ -> False
 
   acpBodyWitness
@@ -129,12 +128,12 @@ acpTopic = do
     code <- takeMVar done
     content <- TIO.readFile (root </> "log.jsonl")
     let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        replies = [stamped s | s <- parsed, "acp1" `elem` from (stamped s)]
+        replies = [stamped s | s <- parsed, "acp1" `elem` from (addressed (stamped (stamped s)))]
     assert "R2a raw acp reply output is logged without inferred audience or ancestry" $
       code == ExitSuccess
         && length replies == 1
         && length parsed == 3
-        && all (\p -> null (to p) && null (edge p) && post p == "@acp1: acp ack: ok") replies
+        && all (\p -> null (to (addressed (stamped p))) && null (to (edged (stamped p))) && post (stamped p) == "@acp1: acp ack: ok") replies
     removePathForcibly root
 
 acpBodyWitness :: IO ()

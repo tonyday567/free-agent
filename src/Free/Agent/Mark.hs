@@ -20,7 +20,7 @@ module Free.Agent.Mark
   )
 where
 
-import Circuit.Post (Post (..))
+import Circuit.Post (Post, PostF (..), Stamped (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 
@@ -68,8 +68,8 @@ parseMark t = go [minBound .. maxBound]
         glyph = markGlyph m
 
 -- | The mark carried by a post's payload, if any.
-markOf :: Post Text Text -> Maybe Mark
-markOf = parseMark . post
+markOf :: Post [] Text Text -> Maybe Mark
+markOf = parseMark . post . stamped
 
 -- | The mark a post is controlled by, if it is written in the control form.
 --
@@ -82,14 +82,14 @@ markOf = parseMark . post
 --
 -- The reason for a command rides below the glyph, on later lines, where it
 -- costs the command nothing.
-controlMark :: Post Text Text -> Maybe Mark
+controlMark :: Post [] Text Text -> Maybe Mark
 controlMark p =
   case parseMark line of
     Just m
       | line == markGlyph m || line == markGlyph m <> "\xFE0F" -> Just m
     _ -> Nothing
   where
-    line = T.strip (T.takeWhile (/= '\n') (post p))
+    line = T.strip (T.takeWhile (/= '\n') (post (stamped p)))
 
 -- | Halt marks: the exchange is over. 'Landed' and 'StandDown'.
 -- 'Timeout' is deliberately not one — a timeout decides nothing.

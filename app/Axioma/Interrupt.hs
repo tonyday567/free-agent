@@ -27,8 +27,7 @@ module Axioma.Interrupt
 where
 
 import Axioma.Common (assert, mkPost, tempRoot)
-import Circuit.Post (Post (..), post)
-import Circuit.Shared (stamped)
+import Circuit.Post (PostF (..), Stamped (..), post)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, fromException, throwIO, try)
 import Control.Monad (void)
@@ -341,7 +340,7 @@ interruptTopic = do
   doneD <- newEmptyMVar
   grantD <- newDeliveryGrant 100
   let handlerD storedBatch = do
-        modifyIORef' seenD (++ map (post . stamped) storedBatch)
+        modifyIORef' seenD (++ map (post . stamped . stamped) storedBatch)
         n <- readIORef attemptsD
         writeIORef attemptsD (n + 1)
         if n < 2 then pure (failingTurn "backend down") else pure (settledTurn [])
@@ -423,7 +422,7 @@ interruptTopic = do
   doneH <- newEmptyMVar
   grantH <- newDeliveryGrant 100
   let handlerH storedBatch = do
-        modifyIORef' seenH (++ map (post . stamped) storedBatch)
+        modifyIORef' seenH (++ map (post . stamped . stamped) storedBatch)
         -- Append the next batch while this one still holds the drain lock.
         void (postLocal rootH (mkPost "human" ["seat"] "late"))
         threadDelay 400000

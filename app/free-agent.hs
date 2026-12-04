@@ -15,9 +15,8 @@
 --   free-agent status [ROOT] [--threshold SECS]
 module Main (main) where
 
-import Circuit.Parser.Framing (Stored)
-import Circuit.Post (Post (..), mkPost)
-import Circuit.Shared (stamped)
+import Circuit.Parser.Framing (TimedPost)
+import Circuit.Post (Addressed (..), PostF (..), Stamped (..), mkPost)
 import Control.Monad (forM_)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust)
@@ -317,14 +316,14 @@ buildQuiesce :: Maybe Int -> Maybe Name -> Maybe QuiesceConfig
 buildQuiesce Nothing _ = Nothing
 buildQuiesce (Just n) mp = Just (QuiesceConfig n (fromMaybe "pitboss" mp) 1000000)
 
-decoratePost :: Stored -> Stored
-decoratePost stored =
-  let p = stamped stored
-      pid = T.pack (show (stamp (stamped stored)))
-   in stored {stamped = p {post = "[post " <> pid <> "] " <> T.intercalate "," (from p) <> ": " <> post p}}
+decoratePost :: TimedPost -> TimedPost
+decoratePost (Stamped ts (Stamped identity (PostF addressing edges payload))) =
+  Stamped ts (Stamped identity (PostF addressing edges decorated))
+  where
+    decorated = "[post " <> T.pack (show identity) <> "] " <> T.intercalate "," (from addressing) <> ": " <> payload
 
-renderMail :: [Stored] -> Text
-renderMail = T.intercalate "\n\n" . map (post . stamped . decoratePost)
+renderMail :: [TimedPost] -> Text
+renderMail = T.intercalate "\n\n" . map (post . stamped . stamped . decoratePost)
 
 runHermes :: Int -> Maybe [Name] -> HermesConfig -> IO ()
 runHermes = runHermesAuto Nothing Nothing

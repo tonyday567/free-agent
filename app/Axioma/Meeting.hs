@@ -6,7 +6,7 @@ module Axioma.Meeting
   )
 where
 
-import Axioma.Common (assert, boxLabels, countSpiders, mkPost)
+import Axioma.Common (assert, boxLabels, countSpiders, mkPost, testPost)
 import Circuit.Diagram (SDiagram (..))
 import Circuit.Diagram.Hyper
   ( BoundaryEnd (..),
@@ -20,6 +20,7 @@ import Circuit.Diagram.Hyper
 import Circuit.Post hiding (mkPost)
 import Data.List (inits)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Free.Agent.Agent (runAgent)
 import Free.Agent.Diagram (meetingSkeleton, skeletonLabels)
 import Free.Agent.Lineage (chaseLog, dParents, lineage, valid)
@@ -39,7 +40,7 @@ meetingTopic = do
       hyperEquiv (meetingSkeleton convo) $
         SThenD (SBox "human" 0 1) (SThenD (SBox "a" 1 1) (SThenD (SBox "b" 1 1) (SBox "a" 1 1)))
     assert "single-thread provenance is the reversed speaker chain" $
-      map from (chaseLog convo) == [["a"], ["b"], ["a"], ["human"]]
+      map (from . addressed . stamped) (chaseLog convo) == [["a"], ["b"], ["a"], ["human"]]
 
   putStrLn "meeting skeleton: forks, syntheses, forgotten parents"
   do
@@ -59,7 +60,7 @@ meetingTopic = do
     let pA = mkPost "a" [] "1" 0
         pB = mkPost "b" [] "2" 1
         pC = mkPost "c" [] "3" 2
-        s = Post 3 ["s"] [] [0, 1, 2] "sum"
+        s = testPost 3 ["s"] [] [0, 1, 2] "sum"
         synSkel = meetingSkeleton [pA, pB, pC, s]
         hgSyn = normalise synSkel
     assert "synthesis: the box input descends from a merge of exactly the three parents' outputs" $
@@ -70,7 +71,7 @@ meetingTopic = do
       "spider" `elem` skeletonLabels synSkel
 
   do
-    let d = Post 1 ["a"] [] [99] "x"
+    let d = testPost 1 ["a"] [] [99] ("x" :: Text)
         hgD = normalise (meetingSkeleton [d])
     assert "forgotten parent: a free input wire feeds the box" $
       hgInArity hgD == 1 && Wire [InB 0] [PortEnd "a" In 0] `elem` hgWires hgD
@@ -84,7 +85,7 @@ meetingTopic = do
         a2 = replyTo 4 ["agent-1"] b1 "A2"
         b2 = replyTo 5 ["agent-2"] c1 "B2"
         c2 = replyTo 6 ["agent-3"] a1 "C2"
-        synth = Post 7 ["synth"] ["human"] [4, 5, 6] "S"
+        synth = testPost 7 ["synth"] ["human"] [4, 5, 6] "S"
         skel = meetingSkeleton [seed, a1, b1, c1, a2, b2, c2, synth]
     assert "panel skeleton has the 8 boxes in label order" $
       boxLabels skel
@@ -112,7 +113,7 @@ meetingTopic = do
     assert "posts downstream of the swap differ" $
       drop 4 log1 /= drop 4 log2
     assert "provenance stamps reproduce exactly between identical replays" $
-      map edge log1 == map edge log2
+      map (to . edged . stamped) log1 == map (to . edged . stamped) log2
 
   putStrLn "derivations as 2-cells"
   do
@@ -122,12 +123,12 @@ meetingTopic = do
     assert "every square in a meeting log is valid" $
       and [valid prior p | (prior, p) <- zip (inits log3) log3]
     assert "vertical pasting: the chase covers every author" $
-      Set.fromList (concatMap from (chaseLog log3)) == Set.fromList ["human", "a", "b", "c"]
+      Set.fromList (concatMap (from . addressed . stamped) (chaseLog log3)) == Set.fromList ["human", "a", "b", "c"]
     assert "the first reply chases only the seed and its own author" $
-      Set.fromList (concatMap from (chaseLog (take 2 log3))) == Set.fromList ["human", "a"]
+      Set.fromList (concatMap (from . addressed . stamped) (chaseLog (take 2 log3))) == Set.fromList ["human", "a"]
     assert "a square's vertical sources are the resolved parents" $
       case drop 5 log3 of
-        (p : _) -> map stamp (dParents (lineage (take 5 log3) p)) == edge p
+        (p : _) -> map stamp (dParents (lineage (take 5 log3) p)) == to (edged (stamped p))
         _ -> False
 
   putStrLn "query provenance"
@@ -137,16 +138,16 @@ meetingTopic = do
     replies <- runAgent replyAgent inputs
     assert "queryBody uses the actual parent stamp in the reply" $
       case replies of
-        [reply] -> edge reply == [1] && to reply == ["b"]
+        [reply] -> to (edged (stamped reply)) == [1] && to (addressed (stamped reply)) == ["b"]
         _ -> False
     assert "replyPosts excludes the replier and preserves other recipients" $
       let input = mkPost "query" ["query", "other"] "prompt" 0
        in case replyPosts "query" [input] "response" of
-            [pending] -> let reply = pending 1 in to reply == ["other"] && edge reply == [0]
+            [pending] -> let reply = pending 1 in to (addressed (stamped reply)) == ["other"] && to (edged (stamped reply)) == [0]
             _ -> False
     synthesisAgent <- synthBody "query" pure
     syntheses <- runAgent synthesisAgent inputs
     assert "synthBody cites every input stamp" $
       case syntheses of
-        [reply] -> edge reply == [0, 1] && to reply == ["a", "b"]
+        [reply] -> to (edged (stamped reply)) == [0, 1] && to (addressed (stamped reply)) == ["a", "b"]
         _ -> False

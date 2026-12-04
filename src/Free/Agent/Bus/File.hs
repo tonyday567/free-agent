@@ -38,10 +38,9 @@ module Free.Agent.Bus.File
 where
 
 import Circuit.Channel (Channel (..), Moore)
-import Circuit.Parser.Framing (Stored)
+import Circuit.Parser.Framing (TimedPost)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
-import Circuit.Post (Stamp, stamp)
-import Circuit.Shared (stamped)
+import Circuit.Post (Stamp, stamp, stamped)
 import Control.Concurrent.MVar (newMVar, withMVar)
 import Control.Concurrent.STM
   ( TVar,
@@ -364,7 +363,7 @@ tailLog ::
   -- | Optional quiescence config and verdict action.
   Maybe (QuiesceConfig, Decision -> IO ()) ->
   -- | Callback for one drained batch; return 'Halt' to stop.
-  ([Stored] -> IO Flow) ->
+  ([TimedPost] -> IO Flow) ->
   IO ()
 tailLog path names startCursor mQuiesce = tailLogWithReview path names startCursor mQuiesce (pure [])
 
@@ -378,8 +377,8 @@ tailLogWithReview ::
   [Name] ->
   Stamp ->
   Maybe (QuiesceConfig, Decision -> IO ()) ->
-  IO [Stored] ->
-  ([Stored] -> IO Flow) ->
+  IO [TimedPost] ->
+  ([TimedPost] -> IO Flow) ->
   IO ()
 tailLogWithReview path names startCursor mQuiesce review cb = do
   exists <- doesFileExist path
