@@ -7,8 +7,11 @@ module Axioma.Bus
 where
 
 import Axioma.Common (assert, mkPost, tempRoot)
+import Circuit.Category (K (..))
+import Circuit.Channel (Channel (..))
 import Circuit.Parser.Framing (RowError (..), Stored, decodeRow)
 import Circuit.Post (Post (..), Stamp, deliversTo)
+import Circuit.Post.Graph (nextStamp, toStamped)
 import Circuit.Shared (Stamped (..), stamped)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, bracket, evaluate, try)
@@ -23,7 +26,7 @@ import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, getCurrentTime, parseT
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Free.Agent.Agent (Pending, PureAgent, cellToAgent, loop, tape)
 import Free.Agent.Agent.Runner (runAgentLoop)
-import Free.Agent.Bus (decodeLogStrict, postLocal, readFileStrict)
+import Free.Agent.Bus (decodeLogStrict, initialiseStamper, postLocal, readFileStrict, readLogStrict, stamperBody, stamperGraph)
 import Free.Agent.Bus.Claim (claimTask, listClaims)
 import Free.Agent.Bus.Cli (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyThreadFlag, busParser, checkThreadId, readyPosts, readyWarnings, runBusCommand, runStatus, seatCircle)
 import Free.Agent.Bus.File (QuiesceConfig (..), readCursor, readTransaction, writeCursor, writeTransaction)
@@ -81,6 +84,28 @@ seatBinary = do
 
 busTopic :: IO ()
 busTopic = do
+  putStrLn "incremental JSONL stamper"
+  do
+    root <- tempRoot "free-agent-incremental-stamper"
+    _ <- postLocal root (mkPost "seed" ["seat"] "seed")
+    initial <- initialiseStamper root
+    let machine = stamperBody root
+    committed <- runK (commit machine) (initial, mkPost "alice" ["seat"] "one")
+    (observed, graph) <- runK (emit machine) committed
+    assert "incremental commits extend an initialised graph" $
+      nextStamp (stamperGraph observed) == 2
+        && map (post . stamped) (toStamped graph) == ["seed", "one"]
+    _ <- postLocal root (mkPost "external" ["seat"] "external")
+    (refreshed, externalGraph) <- runK (emit machine) observed
+    assert "emit independently reconciles an external append" $
+      nextStamp (stamperGraph refreshed) == 3
+        && map (post . stamped) (toStamped externalGraph) == ["seed", "one", "external"]
+    final <- runK (commit machine) (refreshed, mkPost "bob" ["seat"] "two")
+    disk <- readLogStrict (root </> "log.jsonl")
+    assert "the incremental graph and complete JSONL log agree" $
+      nextStamp (stamperGraph final) == 4 && toStamped (stamperGraph final) == disk
+    removePathForcibly root
+
   -------------------------------------------------------------------------
   -- Decode failures: a malformed row is named, not silently dropped (B12).
   -------------------------------------------------------------------------

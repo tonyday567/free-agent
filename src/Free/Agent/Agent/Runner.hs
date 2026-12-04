@@ -30,7 +30,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Free.Agent.Agent (Name, Pending)
-import Free.Agent.Bus (postLocal)
+import Free.Agent.Bus (commitStamper, initialiseStamper)
 import Free.Agent.Bus.File
   ( Decision (..),
     Flow (..),
@@ -157,10 +157,16 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
   pid <- getProcessID
   TIO.putStrLn $ "🟢 free-agent seat starting: " <> T.intercalate "," names <> " (pid=" <> T.pack (show pid) <> ")"
   TIO.putStrLn $ "   root: " <> T.pack root
-  let path = root </> "log.jsonl"
+  stamper <- initialiseStamper root >>= newIORef
+  let appendPost pending = do
+        state <- readIORef stamper
+        (newState, stored) <- commitStamper root (state, pending)
+        writeIORef stamper newState
+        pure stored
+      path = root </> "log.jsonl"
       onQuiesce d = do
         let qc = fromMaybe (error "quiesce action without config") mQuiesce
-        _ <- postLocal root (\newStamp -> mkPost newStamp [agentName] [qcPitboss qc] (decisionBody d))
+        _ <- appendPost (\newStamp -> mkPost newStamp [agentName] [qcPitboss qc] (decisionBody d))
         pure ()
       -- A mark is control, not content, and only in the control form: a
       -- glyph alone on the body's first line. A peer's status report
@@ -180,7 +186,7 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
                         { edge = [stamp (stamped stored)],
                           to = maybe [] (pure . qcPitboss) mQuiesce
                         }
-                forM_ mQuiesce $ \_ -> postLocal root relay
+                forM_ mQuiesce $ \_ -> appendPost relay
           _ -> pure ()
         writeCursor root agentName (stamp (stamped stored) + 1)
         pure Halt
@@ -239,7 +245,7 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
                     writeIORef skips 0
                     writeIORef failures 0
                     let keep pending = not (isSuppressedReply defaultProtocol (post (pending nextCursor)))
-                    published <- traverse (postLocal root) (filter keep replies)
+                    published <- traverse appendPost (filter keep replies)
                     writeTransaction root agentName nextCursor
                     writeCursor root agentName nextCursor
                     pure $
@@ -369,8 +375,7 @@ runAgentLoop agentName names root mQuiesce grant handleBatch = do
           notice bodyLine = do
             evidence <- batchEvidence root agentName batchIds
             void $
-              postLocal
-                root
+              appendPost
                 ( \newStamp ->
                     mkPost
                       newStamp

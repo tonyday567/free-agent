@@ -11,7 +11,13 @@
 module Free.Agent.Bus
   ( -- * Append
     postLocal,
-    postLocalWith,
+
+    -- * Incremental stamper
+    Stamper (..),
+    WireGraph,
+    initialiseStamper,
+    commitStamper,
+    stamperBody,
 
     -- * Decode and selection
     readLogStrict,
@@ -26,68 +32,114 @@ module Free.Agent.Bus
   )
 where
 
+import Circuit.Category (K (..))
+import Circuit.Channel (Body, Channel (..))
 import Circuit.Parser.Framing (RowError (..), Stored, decodeLog, encodeRow)
 import Circuit.Post (Post (..), Stamp, deliversTo)
+import Circuit.Post.Graph (PostGraph, fromStamped, insertStamped, nextStamp)
 import Circuit.Shared (Stamped (..), stamped)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Monad (unless)
+import Control.Monad (foldM, unless, when)
 import Data.ByteString qualified as BS
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Text.IO qualified as TIO
-import Data.Time (UTCTime, getCurrentTime)
-import Free.Agent.Agent (Name)
+import Data.Time (UTCTime (..), getCurrentTime)
+import Free.Agent.Agent (Name, Pending)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
 import System.FilePath ((<.>), (</>))
-import System.IO (Handle, IOMode (AppendMode, ReadMode), withFile)
+import System.IO (Handle, IOMode (AppendMode, ReadMode), SeekMode (AbsoluteSeek), hFileSize, hSeek, withFile)
 import System.IO.Unsafe (unsafePerformIO)
 
--- | Append one post to @root/log.jsonl@.
---
--- Timestamp and id are assigned from file truth under the exclusive lock.
--- The id is the current count of complete lines. The append handle is closed
--- before the stamped receipt is returned; no recipient side files are written.
-postLocal :: FilePath -> (Stamp -> Post Text Text) -> IO Stored
+-- | Append one post through a one-shot incremental channel. Long-lived runners
+-- should initialise once and use 'commitStamper' or 'stamperBody' instead.
+postLocal :: FilePath -> Pending Text Text -> IO Stored
 postLocal root make = do
-  (stored, ()) <- postLocalWith root (\_ next _ -> ([make next], ()))
-  case stored of
-    [receipt] -> pure receipt
-    _ -> ioError (userError "Free.Agent.Bus: single-post append did not produce one receipt")
+  state <- initialiseStamper root
+  snd <$> commitStamper root (state, make)
 
--- | Decide and append one locked batch from current file truth.
---
--- The decision receives the strictly decoded prior posts, the next
--- file-positional id and one timestamp. It returns the posts to append and a
--- result computed from the same file truth. The posts must carry the
--- consecutive stamps supplied by that truth and are appended in one open/close
--- window. Provenance must point backwards; forgotten earlier references are
--- allowed. There is no public unlocked append.
-postLocalWith :: FilePath -> ([Stored] -> Stamp -> UTCTime -> ([Post Text Text], b)) -> IO ([Stored], b)
-postLocalWith root decide = do
+-- | The JSONL wire graph: payload and timestamp indexed by post identity.
+type WireGraph = PostGraph Text (Stamped UTCTime Text)
+
+-- | Incremental file truth: the graph and byte offset.
+data Stamper = Stamper
+  { stamperGraph :: WireGraph,
+    stamperOffset :: Integer
+  }
+  deriving (Eq, Show)
+
+-- | Read the complete log once to initialise an incremental channel.
+initialiseStamper :: FilePath -> IO Stamper
+initialiseStamper root = withStamperLock root $ \path -> do
+  bytes <- BS.readFile path
+  stored <- decodeBytes path bytes
+  graph <- either (duplicateStamp path) pure (fromStamped stored)
+  pure (Stamper graph (fromIntegral (BS.length bytes)))
+
+-- | Independent refresh and commit services over one incremental channel.
+stamperBody :: FilePath -> Body (,) (,) Stamper Stamper (K IO) (Pending Text Text) WireGraph
+stamperBody root = Channel (K (fmap fst . commitStamper root)) (K (refreshStamper root))
+
+refreshStamper :: FilePath -> Stamper -> IO (Stamper, WireGraph)
+refreshStamper root state = withStamperLock root $ \path -> do
+  refreshed <- syncLocked path state
+  pure (refreshed, stamperGraph refreshed)
+
+commitStamper :: FilePath -> (Stamper, Pending Text Text) -> IO (Stamper, Stored)
+commitStamper root (state, make) = withStamperLock root $ \path -> do
+  synced <- syncLocked path state
+  now <- getCurrentTime
+  let ts = UTCTime (utctDay now) (fromIntegral (floor (utctDayTime now) :: Integer))
+      identity = nextStamp (stamperGraph synced)
+      p = make identity
+      stored = Stamped ts p
+  unless (stamp p == identity && all (< identity) (edge p)) $
+    ioError (userError "Free.Agent.Bus: invalid commit stamp or forward provenance")
+  graph <- either (duplicateStamp path) pure (insertStamped stored (stamperGraph synced))
+  let bytes = TE.encodeUtf8 (encodeRow stored <> "\n")
+  withFile path AppendMode $ \h -> BS.hPut h bytes
+  pure (Stamper graph (stamperOffset synced + fromIntegral (BS.length bytes)), stored)
+
+withStamperLock :: FilePath -> (FilePath -> IO a) -> IO a
+withStamperLock root action = do
   createDirectoryIfMissing True root
   let path = root </> "log.jsonl"
   withLogLock (path <.> "lock") $ do
     exists <- doesFileExist path
     unless exists $ withFile path AppendMode (\_ -> pure ())
-    bytes <- BS.readFile path
-    prior <-
-      either
-        (ioError . userError . formatDecodeErrors path)
-        pure
-        (decodeLogStrict (TE.decodeUtf8 bytes))
-    ts <- getCurrentTime
-    let nextId = fromIntegral (BS.count 0x0A bytes)
-        (posts, result) = decide prior nextId ts
-        expected = take (length posts) [nextId ..]
-        valid = map stamp posts == expected && and [all (< stamp p) (edge p) | p <- posts]
-        stored = map (Stamped ts) posts
-    unless valid $ ioError (userError "Free.Agent.Bus: invalid commit stamps or forward provenance")
-    withFile path AppendMode $ \h ->
-      TIO.hPutStr h (T.concat (map ((<> "\n") . encodeRow) stored))
-    pure (stored, result)
+    action path
+
+syncLocked :: FilePath -> Stamper -> IO Stamper
+syncLocked path state = do
+  bytes <- readTail path (stamperOffset state)
+  stored <- decodeBytes path bytes
+  graph <- either (duplicateStamp path) pure (foldM (flip insertStamped) (stamperGraph state) stored)
+  pure
+    Stamper
+      { stamperGraph = graph,
+        stamperOffset = stamperOffset state + fromIntegral (BS.length bytes)
+      }
+
+readTail :: FilePath -> Integer -> IO BS.ByteString
+readTail path offset = withFile path ReadMode $ \h -> do
+  size <- hFileSize h
+  when (size < offset) $
+    ioError (userError ("Free.Agent.Bus: log shrank from " <> show offset <> " to " <> show size <> " bytes"))
+  hSeek h AbsoluteSeek offset
+  let remaining = size - offset
+  bytes <- BS.hGet h (fromIntegral remaining)
+  when (fromIntegral (BS.length bytes) /= remaining) $
+    ioError (userError "Free.Agent.Bus: short incremental read")
+  pure bytes
+
+decodeBytes :: FilePath -> BS.ByteString -> IO [Stored]
+decodeBytes path =
+  either (ioError . userError . formatDecodeErrors path) pure . decodeLogStrict . TE.decodeUtf8
+
+duplicateStamp :: FilePath -> Stamp -> IO a
+duplicateStamp path identity = ioError (userError ("Free.Agent.Bus: duplicate post stamp " <> show identity <> " in " <> path))
 
 -- | Acquire the log's exclusive lock without blocking the runtime in flock.
 --

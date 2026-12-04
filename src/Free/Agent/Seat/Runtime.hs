@@ -23,7 +23,7 @@ import Data.Text.IO qualified as TIO
 import Data.Time.Clock (getCurrentTime)
 import Free.Agent.Agent (Name, Pending)
 import Free.Agent.Backend
-import Free.Agent.Bus (postLocal, readFileStrict, readLogStrict)
+import Free.Agent.Bus (commitStamper, initialiseStamper, readFileStrict, readLogStrict)
 import Free.Agent.Bus.File
   ( Decision (..),
     Flow (..),
@@ -104,10 +104,16 @@ runSeat seat = do
       TIO.putStrLn $ "   root: " <> T.pack root
       budget <- newIORef (max 0 (seatBudget seat))
       skips <- newIORef (0 :: Int)
+      stamper <- initialiseStamper root >>= newIORef
 
-      let onQuiesce decision = do
+      let appendPost pending = do
+            state <- readIORef stamper
+            (newState, stored) <- commitStamper root (state, pending)
+            writeIORef stamper newState
+            pure stored
+          onQuiesce decision = do
             let qc = fromMaybe (error "quiesce action without config") (seatQuiesce seat)
-            _ <- postLocal root (\newStamp -> mkPost newStamp [agentName] [qcPitboss qc] (decisionBody decision))
+            _ <- appendPost (\newStamp -> mkPost newStamp [agentName] [qcPitboss qc] (decisionBody decision))
             pure ()
           stopping stored = case controlMark (stamped stored) of
             Just mark -> isHalt mark || isEscalate mark
@@ -122,7 +128,7 @@ runSeat seat = do
                               { edge = [stamp (stamped stored)],
                                 to = [qcPitboss qc]
                               }
-                      _ <- postLocal root relay
+                      _ <- appendPost relay
                       pure ()
               _ -> pure ()
             current <- readCursor root agentName
@@ -164,7 +170,7 @@ runSeat seat = do
 
               notice line = do
                 footprint <- readBatchFootprint root agentName batchIds
-                postLocal root $ \newStamp ->
+                appendPost $ \newStamp ->
                   mkPost newStamp [agentName] [] $
                     line
                       <> senderNote
@@ -200,7 +206,7 @@ runSeat seat = do
                 event <- nextEvent session
                 case event of
                   Output output -> do
-                    _ <- postLocal root (\newStamp -> mkPost newStamp [agentName] [] (outputText output))
+                    _ <- appendPost (\newStamp -> mkPost newStamp [agentName] [] (outputText output))
                     drain n sessionChoice started
                   Settled (Unavailable why) -> clearActive >> environmentFailed why
                   Settled outcome -> do
@@ -234,7 +240,7 @@ runSeat seat = do
 
               publish posts =
                 forM (filter keep posts) $ \pending ->
-                  postLocal root pending
+                  appendPost pending
                 where
                   keep pending = not (isSuppressedReply defaultProtocol (post (pending nextCursor)))
 
