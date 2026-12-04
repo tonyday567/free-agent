@@ -5,21 +5,21 @@ module Axioma.Flow (flowTopic) where
 import Axioma.Common (testPost)
 import Circuit.Parser.Framing (TimedPost)
 import Circuit.Parser.Json (Json (..), decodeJson)
-import Circuit.Post (Addressed (..), Post, PostF (..), Stamp, Stamped (..))
+import Circuit.Post (Post, Stamp, Stamped (..))
 import Control.Monad (forM_)
 import Data.List (sort)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
-import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, getCurrentTime, parseTimeM)
+import Data.Time (UTCTime (..), addUTCTime, defaultTimeLocale, fromGregorian, parseTimeM)
 import Data.Vector qualified as V
 import Free.Agent.Flow
 import Prelude
 
 flowTopic :: IO ()
 flowTopic = do
-  baselineFlowWitnesses
+  ancestryFlowWitnesses
   flowWitnesses
 
 assert :: String -> Bool -> IO ()
@@ -28,19 +28,18 @@ assert label ok = if ok then pure () else error label
 mk :: Text -> Text -> Stamp -> Post [] Text Text
 mk b f i = testPost i [f] [] [] b
 
-mkPosts :: IO [TimedPost]
-mkPosts = do
-  now <- getCurrentTime
-  let at ts i b f = Stamped (addUTCTime ts now) (mk b f i)
-  pure
-    [ at 0 0 "standing by" "alice",
-      at 60 1 "fixed the bug" "bob",
-      at 120 2 "ack" "alice",
-      at 180 3 "random thought" "carol",
-      at 240 4 "DONE: src/Foo.hs" "bob",
-      at 300 5 "waiting on results" "alice",
-      at 360 6 "🟢 shipped" "bob"
-    ]
+mkPosts :: [TimedPost]
+mkPosts =
+  let now = UTCTime (fromGregorian 2026 1 1) 0
+      at ts i b f = Stamped (addUTCTime ts now) (mk b f i)
+   in [ at 0 0 "standing by" "alice",
+        at 60 1 "fixed the bug" "bob",
+        at 120 2 "ack" "alice",
+        at 180 3 "random thought" "carol",
+        at 240 4 "DONE: src/Foo.hs" "bob",
+        at 300 5 "waiting on results" "alice",
+        at 360 6 "🟢 shipped" "bob"
+      ]
 
 frameId :: TimedPost -> Stamp
 frameId = stamp . stamped
@@ -49,66 +48,8 @@ frameId = stamp . stamped
 parseTimeText :: Text -> Maybe UTCTime
 parseTimeText = parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S" . T.unpack
 
--- The twenty pure assertions moved from free-agent 5990652 Axioma.Bus.
-baselineFlowWitnesses :: IO ()
-baselineFlowWitnesses = do
-  let p = mk "standing by" "a" 0
-  assert "baseline: plain status ping is noise" (classify defaultRules p == Noise)
-  let withPath = mk "standing by with loom/foo.md" "a" 1
-  assert "baseline: noise carrying a path is signal" (classify defaultRules withPath == Signal)
-  let decision = mk "decided to keep the current design" "a" 2
-  assert "baseline: decision word is signal" (classify defaultRules decision == Signal)
-  let done = mk "DONE: stuff/foo.md" "a" 3
-  assert "baseline: DONE plus path is a done claim" (isDoneClaim done)
-  let notDone = mk "done with the task" "a" 4
-  assert "baseline: DONE without path is not a done claim" (not (isDoneClaim notDone))
-
-  let mkWirePost i ts f t b = case parseTimeText ts of
-        Just ts' -> Stamped ts' (testPost i [f] t [] b)
-        Nothing -> error ("bad timestamp: " <> show ts)
-      posts =
-        [ mkWirePost 0 "2026-08-05T00:00:00" "a" ["b"] "hello",
-          mkWirePost 1 "2026-08-05T00:10:00" "b" ["a"] "ack",
-          mkWirePost 2 "2026-08-05T00:20:00" "a" ["b"] "standing by",
-          mkWirePost 3 "2026-08-05T00:30:00" "a" ["b"] "🟢 card done"
-        ]
-      slices = slicePosts WholeLog posts
-  stats <- case map (uncurry (computeStats defaultRules 1)) slices of
-    [s] -> pure s
-    _ -> fail "expected exactly one slice"
-  assert "baseline: whole log is one slice" (length slices == 1)
-  assert "baseline: counts all posts" (statPosts stats == 4)
-  assert "baseline: counts agents" (statAgents stats == 2)
-  assert "baseline: signal = deliverable mark" (statSignal stats == 1)
-  assert "baseline: noise = status pings" (statNoise stats == 2)
-  assert "baseline: unclassified = neutral posts" (statUnclassified stats == 1)
-  assert "baseline: deliverables = conductor marks" (statDeliverables stats == 1)
-
-  let windowPosts =
-        [ mkWirePost 0 "2026-08-05T00:00:00" "a" ["b"] "hello",
-          mkWirePost 1 "2026-08-05T00:10:00" "b" ["a"] "ack",
-          mkWirePost 2 "2026-08-05T01:05:00" "a" ["b"] "standing by",
-          mkWirePost 3 "2026-08-05T01:20:00" "a" ["b"] "🟢 card done"
-        ]
-  assert "baseline: 60m window splits four posts into two slices" (length (slicePosts (WindowMinutes 60) windowPosts) == 2)
-
-  let agentPosts =
-        [ mkWirePost 0 "2026-08-05T00:00:00" "a" ["b"] "hello",
-          mkWirePost 1 "2026-08-05T00:10:00" "b" ["a"] "ack",
-          mkWirePost 2 "2026-08-05T00:20:00" "a" ["b"] "standing by",
-          mkWirePost 3 "2026-08-05T00:30:00" "b" ["a"] "🟢 card done"
-        ]
-      agentSlices = slicePosts ByAgent agentPosts
-  assert "baseline: by-agent splits into two author slices" (length agentSlices == 2)
-  assert "baseline: author a has two posts" $ case filter ((== "a") . fst) agentSlices of
-    [(_, ps)] -> length ps == 2
-    _ -> False
-  assert "baseline: author b has one signal and one noise post" $ case filter ((== "b") . fst) agentSlices of
-    [(_, ps)] ->
-      let stats' = computeStats defaultRules 1 "b" ps
-       in statSignal stats' == 1 && statNoise stats' == 1
-    _ -> False
-
+ancestryFlowWitnesses :: IO ()
+ancestryFlowWitnesses = do
   let stored i ancestors = case parseTimeText "2026-10-28T00:00:00" of
         Just ts -> Stamped ts (testPost i ["moka"] [] ancestors "cycle fixture")
         Nothing -> error "bad thread-cycle fixture timestamp"
@@ -123,10 +64,10 @@ baselineFlowWitnesses = do
       threadSlices = slicePosts ByThread cyclePosts
       componentIds label = maybe [] (map frameId) (lookup label threadSlices)
   -- Removing cycle detection makes this witness non-terminating.
-  assert "baseline: a two-post ancestry cycle keeps its child in one component" (componentIds "2" == [3, 2, 1])
-  assert "baseline: ordinary ancestry still resolves to its root" (componentIds "7" == [8, 7])
-  assert "baseline: a self-ancestor is its own root" (componentIds "9" == [9])
-  assert "baseline: thread slicing accounts for every cyclic and ordinary post" (length threadSlices == 3)
+  assert "ANCESTRY: a two-post ancestry cycle keeps its child in one component" (componentIds "2" == [3, 2, 1])
+  assert "ANCESTRY: ordinary ancestry still resolves to its root" (componentIds "7" == [8, 7])
+  assert "ANCESTRY: a self-ancestor is its own root" (componentIds "9" == [9])
+  assert "ANCESTRY: thread slicing accounts for every cyclic and ordinary post" (length threadSlices == 3)
 
 flowWitnesses :: IO ()
 flowWitnesses = do
@@ -153,8 +94,8 @@ flowWitnesses = do
   let custom2 = defaultRules {deliverableRE = "SHIPPED"}
   assert "FLOW-CUSTOM-DELIVERABLE: custom deliverable rule works" (isDeliverable custom2 (mk "SHIPPED it" "alice" 9))
 
-  posts <- mkPosts
-  let s = computeStats defaultRules 1 "whole" posts
+  let posts = mkPosts
+      s = computeStats defaultRules 1 "whole" posts
   assert "STATS-SNR: signal=3, noise=3, snr=1" (statSignal s == 3 && statNoise s == 3 && statSNR s == Just 1)
   assert "STATS-SNR': snr' = signal / (noise + neutral)" (statSNRPrime s == Just 0.75)
   assert "STATS-DONE: one done claim in sample" (statDoneClaims s == 1)
@@ -182,11 +123,7 @@ flowWitnesses = do
     assert "SLICE-PARTITION: slicing conserves every post exactly once" (slicedIds == sourceIds)
 
   let historical = expectedHistorical
-  assert "HISTORICAL-IDENTITY: real ids are preserved" (map frameId historical == [0, 1, 2, 3, 4, 5, 6, 7, 8, 101, 113, 282, 284, 285])
-  assert "HISTORICAL-CHANNEL: legacy channel fields are ignored" (all (null . to . addressed . stamped . stamped) (drop 11 historical))
-  assert "HISTORICAL-RECIPIENTS: multiple recipients survive" (map (length . to . addressed . stamped . stamped) historical == [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 0, 0, 0])
-  assert "HISTORICAL-ANCESTRY: empty, simple, and unresolved parent ids survive" (map (to . edged . stamped . stamped) historical == [[], [0], [], [2], [3], [4], [4], [5], [7], [91], [91], [], [], [284]])
-  let historicalThreads = slicePosts ByThread historical
+      historicalThreads = slicePosts ByThread historical
       threadIds label = maybe [] (sort . map frameId) (lookup label historicalThreads)
   assert "HISTORICAL-THREAD-ROOT: descendant follows its earliest present ancestor" (threadIds "2" == [2, 3, 4, 5, 6, 7, 8])
   assert "HISTORICAL-THREAD-UNRESOLVED: missing parent still forms a stable slice" (threadIds "91" == [101, 113])

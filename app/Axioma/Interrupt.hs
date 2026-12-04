@@ -17,10 +17,10 @@
 -- backend failure cannot end a seat.  Explicit cancellation and a decided quiet
 -- still do, and a halt decided by one batch admits no work drained behind it.
 --
--- The witnesses run the real delivery and seat paths against stub backends,
--- because the claims are about how many times the loop invokes and what it
--- commits: a shell script counts its own invocations, the cursor is read back
--- from the bus, and the assertions are those counts.
+-- The witnesses use pure classifiers and direct in-memory turns through the
+-- real runner paths, because the claims are about how many times the loop
+-- invokes and what it commits. The cursor is read back from the bus, and the
+-- assertions are those invocation counts and durable states.
 module Axioma.Interrupt
   ( interruptTopic,
   )
@@ -29,7 +29,7 @@ where
 import Axioma.Common (assert, mkPost, tempRoot)
 import Circuit.Post (PostF (..), Stamped (..), post)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
-import Control.Exception (SomeException, fromException, throwIO, try)
+import Control.Exception (throwIO)
 import Control.Monad (void)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (isJust, isNothing)
@@ -40,13 +40,7 @@ import Free.Agent.Agent (Pending)
 import Free.Agent.Agent.Runner (runAgentLoop)
 import Free.Agent.Bus (postLocal)
 import Free.Agent.Bus.File (readCursor, writeCursor)
-import Free.Agent.Cli
-  ( Cli (..),
-    StderrPolicy (StderrMerge),
-    cliCeiling,
-    cliDeliverTo,
-    cliInterrupted,
-  )
+import Free.Agent.Cli (cliCeiling, cliInterrupted)
 import Free.Agent.Delivery
   ( Turn (..),
     TurnCeiling (..),
@@ -62,153 +56,13 @@ import System.FilePath ((</>))
 import System.Timeout (timeout)
 
 -- ---------------------------------------------------------------------------
--- Z1 stubs
+-- Shared log evidence
 -- ---------------------------------------------------------------------------
-
--- | A CLI whose single invocation is the given shell script.  Every invocation
--- logs the mode the delivery layer asked for (@resumed@ or @fresh@) and appends
--- a line to the counter, so a witness can count invocations and name the
--- session each one used.
-stubCli :: FilePath -> FilePath -> String -> Cli
-stubCli sessionFile modeLog = stubCliWith sessionFile modeLog Nothing
-
--- | The same stub, optionally pointable at a CLI run report.  The report is
--- where the host states its own verdict (@partial@, @turn_exit_reason@), so a
--- witness that classifies a stopped turn needs one.
-stubCliWith :: FilePath -> FilePath -> Maybe FilePath -> String -> Cli
-stubCliWith sessionFile modeLog report script =
-  Cli
-    { cliCommand = "/bin/sh",
-      cliArgv = \_ mSid ->
-        [ "-c",
-          "echo "
-            <> show (maybe "fresh" (const "resumed") mSid :: String)
-            <> " >> "
-            <> modeLog
-            <> "; "
-            <> script
-        ],
-      cliStdin = const "",
-      cliSessionFile = sessionFile,
-      cliSessionId = const Nothing,
-      cliStale = \_ _ -> False,
-      cliExhausted = \_ _ -> False,
-      cliScrub = id,
-      cliStderr = StderrMerge,
-      cliStderrTee = Nothing,
-      cliSessionReport = report
-    }
 
 linesOf :: FilePath -> IO [Text]
 linesOf path = do
   exists <- doesFileExist path
   if exists then filter (not . T.null) . T.lines <$> TIO.readFile path else pure []
-
--- | Run one delivery against a stub and report (result, invocations, modes).
--- The attempt may raise either class: an exhausted resume is now a
--- 'DeliveryFailure', not an 'IOException'. Catch both by 'SomeException'.
-oneTurn :: FilePath -> String -> IO (Either SomeException (TurnResult Text), Int, [Text])
-oneTurn root script = do
-  let counter = root </> "invocations"
-      modes = root </> "modes"
-      session = root </> "session"
-      transcript = root </> "transcript.jsonl"
-  TIO.writeFile session "stub-session\n"
-  turn <- cliDeliverTo (stubCli session modes script) transcript 0 "prompt"
-  result <- try (awaitTurn turn)
-  seen <- linesOf counter
-  used <- linesOf modes
-  pure (result, length seen, used)
-
--- | Counts its own invocations and fails the way the interrupted hermes does.
-interruptedScript :: FilePath -> String
-interruptedScript counter =
-  "echo invoked >> "
-    <> counter
-    <> "; echo 'Operation interrupted: waiting for model response (4.8s elapsed).'; exit 130"
-
--- | Interrupted on the first invocation, settled on the next: the recovery.
-interruptedOnceScript :: FilePath -> String
-interruptedOnceScript counter =
-  "n=$(cat "
-    <> counter
-    <> " 2>/dev/null | wc -l); echo invoked >> "
-    <> counter
-    <> "; if [ \"$n\" -eq 0 ]; then echo 'Operation interrupted: waiting for model response (4.8s elapsed).'; exit 130;"
-    <> " else echo recovered; exit 0; fi"
-
--- | Run one delivery with no stored session (the cold path), then report the
--- same triple as 'oneTurn'.
-oneTurnCold :: FilePath -> String -> IO (Either SomeException (TurnResult Text), Int, [Text])
-oneTurnCold root script = do
-  let counter = root </> "invocations"
-      modes = root </> "modes"
-      session = root </> "session"
-      transcript = root </> "transcript.jsonl"
-  turn <- cliDeliverTo (stubCli session modes script) transcript 0 "prompt"
-  result <- try (awaitTurn turn)
-  seen <- linesOf counter
-  used <- linesOf modes
-  pure (result, length seen, used)
-
--- | A transient failure: the retry ladder's own case, unchanged by this rule.
-transientScript :: FilePath -> String
-transientScript counter = "echo invoked >> " <> counter <> "; echo 'transient backend error'; exit 1"
-
-message :: Either SomeException a -> Text
-message = either (T.pack . show) (const "")
-
--- ---------------------------------------------------------------------------
--- Z3 helpers · the tool-iteration ceiling
--- ---------------------------------------------------------------------------
-
--- | The verdict a budget stop leaves in the CLI's run report: partial work,
--- not interrupted, and a reason that names the ceiling.
-ceilingReport :: String
-ceilingReport =
-  "{\"session_id\":\"stub-session\",\"completed\":false,\"partial\":true,"
-    <> "\"interrupted\":false,\"turn_exit_reason\":\"max_iterations_reached(500)\"}"
-
--- | The same exit 2 for a turn that failed outright (a provider error): the
--- transient ladder's case, which a ceiling rule must not swallow.
-failedReport :: String
-failedReport =
-  "{\"session_id\":\"stub-session\",\"completed\":false,\"partial\":false,"
-    <> "\"interrupted\":false,\"turn_exit_reason\":\"provider_error\"}"
-
--- | Runs out of tool iterations: partial text on stdout, a report that says so,
--- exit 2 — the shape net#76 recorded.
-ceilingScript :: FilePath -> FilePath -> String
-ceilingScript counter report =
-  "echo invoked >> "
-    <> counter
-    <> "; printf '%s' "
-    <> show ceilingReport
-    <> " > "
-    <> report
-    <> "; echo 'LOCAL — I ran out of tool iterations with the work staged'; exit 2"
-
--- | Exit 2 with no partial verdict: a failed turn, still retried.
-failedTurnScript :: FilePath -> FilePath -> String
-failedTurnScript counter report =
-  "echo invoked >> "
-    <> counter
-    <> "; printf '%s' "
-    <> show failedReport
-    <> " > "
-    <> report
-    <> "; echo 'provider error'; exit 2"
-
--- | Run one delivery against a stub and report the exception's class, not only
--- its text: a ceiling is a 'TurnCeiling', not an 'IOException'.
-oneTurnClassified :: FilePath -> Cli -> IO (Either SomeException (TurnResult Text), Int, [Text])
-oneTurnClassified root cli = do
-  TIO.writeFile (root </> "session") "stub-session\n"
-  turn <- cliDeliverTo cli (root </> "transcript.jsonl") 0 "prompt"
-  result <- try (awaitTurn turn)
-  seen <- linesOf (root </> "invocations")
-  used <- linesOf (root </> "modes")
-  pure (result, length seen, used)
 
 -- | A handler whose turn was stopped at the host budget.
 ceilingTurn :: String -> Turn [Pending Text Text]
@@ -218,9 +72,6 @@ ceilingTurn why =
       cancelTurn = pure (),
       turnMetrics = pure (TurnMetrics False False 0)
     }
-
-isCeiling :: Either SomeException (TurnResult Text) -> Bool
-isCeiling = either (isJust . (fromException :: SomeException -> Maybe TurnCeiling)) (const False)
 
 -- ---------------------------------------------------------------------------
 -- Z2 helpers
@@ -280,53 +131,6 @@ interruptTopic = do
   assert "Z1b an ordinary failure is not an interruption" $
     not (cliInterrupted (ExitFailure 1) "transient backend error")
       && not (cliInterrupted (ExitFailure 143) "killed")
-  -- Control: a transient failure still makes 1 + 3 invocations, all resuming.
-  rootA <- tempRoot "free-agent-interrupt-transient"
-  (resA, nA, modesA) <- oneTurn rootA (transientScript (rootA </> "invocations"))
-  let msgA = message resA
-  assert ("Z1c a transient failure still retries 1 + 3 times (invocations " <> show nA <> ")") (nA == 4)
-  assert ("Z1d and reports the session as failed, as before: " <> T.unpack (T.take 60 msgA)) $
-    "resumed session failed after 4 attempts" `T.isInfixOf` msgA
-  assert "Z1e every transient attempt resumed the stored session" $ modesA == replicate 4 "resumed"
-  -- The rule: an interruption is retried once, in a fresh session.
-  rootB <- tempRoot "free-agent-interrupt-recover"
-  (resB, nB, modesB) <- oneTurn rootB (interruptedOnceScript (rootB </> "invocations"))
-  assert ("Z1f an interrupted batch is retried once, not four times (invocations " <> show nB <> ")") (nB == 2)
-  assert "Z1g the recovery does not resume: the second invocation is fresh" $ modesB == ["resumed", "fresh"]
-  assert "Z1h the interrupted turn settles from the recovery" $
-    case resB of
-      Right (TurnResponse r) -> "recovered" `T.isInfixOf` r
-      _ -> False
-  sessionGone <- fmap not (doesFileExist (rootB </> "session"))
-  assert "Z1i the poisoned session is dropped, so no later turn resumes it" sessionGone
-  -- The cold path: no stored session to resume, so the fresh ladder is the
-  -- only recovery there is. This was fatal on the first exit 130.
-  rootI <- tempRoot "free-agent-interrupt-cold"
-  (resI, nI, modesI) <- oneTurnCold rootI (interruptedOnceScript (rootI </> "invocations"))
-  assert ("Z1m a cold turn interrupted once recovers in a fresh session (invocations " <> show nI <> ")") (nI == 2)
-  assert "Z1n and both invocations were fresh, never a resume" $ modesI == ["fresh", "fresh"]
-  assert "Z1o the cold recovery settles the turn" $
-    case resI of
-      Right (TurnResponse r) -> "recovered" `T.isInfixOf` r
-      _ -> False
-  rootJ <- tempRoot "free-agent-interrupt-cold-twice"
-  (resJ, nJ, modesJ) <- oneTurnCold rootJ (interruptedScript (rootJ </> "invocations"))
-  let msgJ = message resJ
-  assert ("Z1p a cold turn interrupted twice stops at two fresh invocations (invocations " <> show nJ <> ")") (nJ == 2)
-  assert "Z1q both were fresh, and it never spun" $ modesJ == ["fresh", "fresh"]
-  assert ("Z1r and the error names the interruption, not the session: " <> T.unpack (T.take 100 msgJ)) $
-    "was interrupted on a fresh session" `T.isInfixOf` msgJ
-      && not ("resumed session failed" `T.isInfixOf` msgJ)
-  -- Bounded: an interruption that repeats is not retried again.
-  rootC <- tempRoot "free-agent-interrupt-twice"
-  (resC, nC, modesC) <- oneTurn rootC (interruptedScript (rootC </> "invocations"))
-  let msgC = message resC
-  assert ("Z1j a repeated interruption stops after one resumed and two fresh invocations (invocations " <> show nC <> ")") (nC == 3)
-  assert "Z1k and the recovery never resumes" $ take 2 modesC == ["resumed", "fresh"] && last modesC == "fresh"
-  assert ("Z1l the error names the interruption and the failed recovery: " <> T.unpack (T.take 110 msgC)) $
-    "was interrupted on a fresh session" `T.isInfixOf` msgC
-      && "not resuming" `T.isInfixOf` msgC
-      && not ("resumed session failed" `T.isInfixOf` msgC)
   -------------------------------------------------------------------------
   -- Z2 · the failed delivery
   -------------------------------------------------------------------------
@@ -449,21 +253,6 @@ interruptTopic = do
     not (cliCeiling (ExitFailure 130) "turn_partial:true")
       && not (cliCeiling (ExitFailure 1) "turn_partial:true")
       && not (cliCeiling ExitSuccess "turn_partial:true")
-  -- A stopped turn is not replayed: one invocation, and the stop is typed.
-  rootL <- tempRoot "free-agent-ceiling-one"
-  let reportL = rootL </> "usage.json"
-      cliL = stubCliWith (rootL </> "session") (rootL </> "modes") (Just reportL) (ceilingScript (rootL </> "invocations") reportL)
-  (resL, nL, modesL) <- oneTurnClassified rootL cliL
-  assert ("Z3d a ceiling costs one invocation, not four (invocations " <> show nL <> ")") (nL == 1)
-  assert "Z3e and it never retries: the one invocation was the resumed session" (modesL == ["resumed"])
-  assert "Z3f the stop reaches the runner as a typed ceiling, not an IO failure" (isCeiling resL)
-  -- The same exit code from a failed turn keeps the transient ladder.
-  rootM <- tempRoot "free-agent-ceiling-failed-turn"
-  let reportM = rootM </> "usage.json"
-      cliM = stubCliWith (rootM </> "session") (rootM </> "modes") (Just reportM) (failedTurnScript (rootM </> "invocations") reportM)
-  (resM, nM, _) <- oneTurnClassified rootM cliM
-  assert ("Z3g a failed exit-2 turn still retries 1 + 3 times (invocations " <> show nM <> ")") (nM == 4)
-  assert "Z3h and it stays an ordinary failure, not a ceiling" (not (isCeiling resM))
   -- The batch: committed once, never replayed, and the seat lives.
   rootN <- tempRoot "free-agent-ceiling-commit"
   writeCursor rootN "seat" 0

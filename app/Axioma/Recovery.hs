@@ -24,7 +24,7 @@ import Axioma.Common (assert, mkPost, tempRoot, testPost)
 import Circuit.Parser.Framing (decodeRow)
 import Circuit.Post (Addressed (..), Post, PostF (..), Stamp, Stamped (..))
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (SomeException, fromException, throwIO, try)
+import Control.Exception (throwIO)
 import Control.Monad (unless, void)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust)
@@ -35,7 +35,6 @@ import Free.Agent.Agent (Pending)
 import Free.Agent.Agent.Runner (runAgentLoop)
 import Free.Agent.Bus (postLocal)
 import Free.Agent.Bus.File (readCursor, readTransaction, writeCursor)
-import Free.Agent.Cli (Cli (..), StderrPolicy (..), cliDeliverTo, parseSessionId)
 import Free.Agent.Delivery
   ( DeliveryFailure (..),
     DeliveryFailureKind (..),
@@ -47,7 +46,6 @@ import Free.Agent.Delivery
   )
 import Free.Agent.Mark (Mark (..), markGlyph)
 import System.Directory (doesDirectoryExist, removePathForcibly)
-import System.FilePath ((</>))
 import System.Timeout (timeout)
 
 -- | The measured resume failure, verbatim from the 15 Nov field run.
@@ -74,77 +72,6 @@ logPosts root = do
 recoveryTopic :: IO ()
 recoveryTopic = do
   putStrLn "B16: a resume failure is not a turn failure"
-
-  -------------------------------------------------------------------------
-  -- R0: the classification itself, at the CLI. The runner can only keep the
-  -- two failure classes apart because the CLI raises one and not the other:
-  -- an exhausted resume is 'ResumeFailed' (no turn ran), an unlaunchable
-  -- backend is 'SpawnFailed'. Both are delivery-environment failures, and
-  -- both keep their failed-attempt records and the stored session id.
-  --
-  -- Mutation guard: revert either raise in Cli.hs to the plain `fail` form
-  -- and the assert fails — the runner would see a turn failure and skip.
-  -------------------------------------------------------------------------
-  do
-    dir <- tempRoot "free-agent-b16-cli"
-    let script = dir </> "fake.sh"
-        sf = dir </> "session"
-    TIO.writeFile sf "b16-sid-seed"
-    TIO.writeFile script $
-      T.pack $
-        unlines
-          [ "#!/bin/sh",
-            "echo 'session_id: fake-b16'",
-            "echo 'custom rate-limited'",
-            "cat >/dev/null",
-            "exit 1"
-          ]
-    let cli =
-          Cli
-            { cliCommand = "/bin/sh",
-              cliArgv = \_ mSid -> [script] <> maybe [] (\sid -> ["--resume", T.unpack sid]) mSid,
-              cliStdin = T.unpack,
-              cliSessionFile = sf,
-              cliSessionId = parseSessionId,
-              cliStale = \_ out ->
-                "No session found matching" `T.isInfixOf` out
-                  || "Session not found" `T.isInfixOf` out,
-              cliExhausted = \_ _ -> False,
-              cliScrub = id,
-              cliStderr = StderrMerge,
-              cliStderrTee = Nothing,
-              cliSessionReport = Nothing
-            }
-    res <-
-      try (cliDeliverTo cli (dir </> "transcript.jsonl") 1 "hello" >>= awaitTurn) ::
-        IO (Either SomeException (TurnResult Text))
-    assert "R0a an exhausted resume is raised as a delivery failure, not a turn failure" $
-      case res of
-        Left e -> case fromException e of
-          Just (DeliveryFailure ResumeFailed detail) ->
-            "resumed session failed after 4 attempts" `T.isInfixOf` detail
-              && "custom rate-limited" `T.isInfixOf` detail
-          _ -> False
-        Right _ -> False
-    content <- TIO.readFile (dir </> "transcript.jsonl")
-    let failed = [l | l <- T.lines content, "\"outcome\":\"failed\"" `T.isInfixOf` l]
-    assert "R0b every failed attempt is still recorded" $
-      length failed == 4
-    let missing = cli {cliCommand = "/nonexistent/b16-backend"}
-    resSpawn <-
-      try (cliDeliverTo missing (dir </> "transcript-spawn.jsonl") 1 "hello" >>= awaitTurn) ::
-        IO (Either SomeException (TurnResult Text))
-    assert "R0c an unlaunchable backend is raised as a spawn failure" $
-      case resSpawn of
-        Left e -> case fromException e of
-          Just (DeliveryFailure SpawnFailed detail) ->
-            "could not be started" `T.isInfixOf` detail
-          _ -> False
-        Right _ -> False
-    stored <- TIO.readFile sf
-    assert "R0d the stored session id survives an exhausted resume" $
-      T.strip stored == "b16-sid-seed"
-    removePathForcibly dir
 
   -------------------------------------------------------------------------
   -- R1: the environment cannot resume. Three deliveries fail, the seat

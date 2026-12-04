@@ -4,7 +4,6 @@
 module Axioma.Common
   ( assert,
     iterateAgent,
-    runMono,
     mkPost,
     testPost,
     tempRoot,
@@ -13,7 +12,7 @@ module Axioma.Common
   )
 where
 
-import Circuit.Channel (Channel (..), Moore, scanM)
+import Circuit.Channel (Moore, scanM)
 import Circuit.Diagram (SDiagram (..))
 import Circuit.Post (Addressed (..), Post, PostF (..), Stamp, Stamped (..))
 import Control.Monad (unless)
@@ -35,11 +34,6 @@ assert msg ok = do
 -- initial observation.
 iterateAgent :: Moore (,) s (->) i o -> s -> [i] -> [o]
 iterateAgent machine s0 = drop 1 . scanM s0 machine
-
--- | The Eval-shaped reading of a body state: emit, and the step
--- function as an input-indexed state update.
-runMono :: Moore (,) s (->) i o -> s -> (o, i -> s)
-runMono (Channel k o) s = (snd (o s), \i -> k (s, i))
 
 mkPost :: Text -> [Text] -> Text -> Pending Text Text
 mkPost f t b newStamp = testPost newStamp [f] t [] b

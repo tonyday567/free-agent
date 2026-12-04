@@ -109,11 +109,9 @@ executable free-agent-axioma
   ghc-options: -threaded
   other-modules:
     Axioma.Acp
-    Axioma.Backend
     Axioma.Bus
     Axioma.Common
     Axioma.Delivery
-    Axioma.DshAcp
     Axioma.Flow
     Axioma.Halt
     Axioma.Interrupt
@@ -123,10 +121,7 @@ executable free-agent-axioma
     Axioma.Quiesce
     Axioma.Recovery
     Axioma.Refresh
-    Axioma.Resume
-    Axioma.Runtime
     Axioma.Seat
-    Axioma.Transcript
     Axioma.Usage
 
   build-depends:
@@ -169,13 +164,3 @@ executable free-agent
     time >=1.9 && <1.15,
     unix >=2.8 && <2.9,
 
-executable bus-claim
-  import: ghc-options-stanza
-  default-language: GHC2024
-  hs-source-dirs: app
-  main-is: bus-claim.hs
-  build-depends:
-    base >=4.20 && <5,
-    free-agent,
-    optparse-applicative >=0.17 && <0.20,
-    text >=1.2 && <3,

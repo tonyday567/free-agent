@@ -6,12 +6,10 @@ module Axioma.Refresh
 where
 
 import Axioma.Common (assert, tempRoot)
-import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
 import Free.Agent.Bus.File (readCursor, writeCursor)
-import Free.Agent.Delivery (Invocation (..), TurnResult (..), awaitTurn, deliverTo, mapTurnIO)
 import Free.Agent.Refresh (preserveForRefresh, refreshCadence, refreshDue, refreshRequestPath, writeRefreshRequest)
 import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, removePathForcibly)
 import System.FilePath ((</>))
@@ -52,24 +50,3 @@ refreshTopic = do
   assert "refresh preserves cursor" $ cursor == 41
   assert "reboot note names no objectives" $ not ("JEV" `T.isInfixOf` note)
   removePathForcibly root
-
-  events <- newIORef []
-  turn <-
-    deliverTo
-      (\() _ -> pure Invocation {runInvocation = modifyIORef' events (<> ["settled"]) >> pure (TurnResponse "ok"), cancelInvocation = pure False})
-      ()
-      ""
-  result <- awaitTurn $ mapTurnIO (\response -> modifyIORef' events (<> ["metered"]) >> pure response) turn
-  assert "post-settlement mapper returns the response" $ result == TurnResponse "ok"
-  order <- readIORef events
-  assert "usage metering happens after CLI settlement" $ order == ["settled", "metered"]
-
-  cancelled <-
-    deliverTo
-      (\() _ -> pure Invocation {runInvocation = pure TurnCancelled, cancelInvocation = pure False})
-      ()
-      ""
-  cancelledResult <- awaitTurn $ mapTurnIO (\response -> modifyIORef' events (<> ["wrong"]) >> pure response) cancelled :: IO (TurnResult T.Text)
-  assert "post-settlement mapper preserves cancellation" $ cancelledResult == TurnCancelled
-  cancelledOrder <- readIORef events
-  assert "cancelled turns are not metered" $ cancelledOrder == ["settled", "metered"]

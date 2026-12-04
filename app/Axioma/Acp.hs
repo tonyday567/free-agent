@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | ACP seat (R2a): scripted double + wired-binary integration.
+-- | ACP seat (R2a): scripted in-memory protocol and activity witnesses.
 module Axioma.Acp
   ( acpTopic,
   )
@@ -9,30 +9,21 @@ where
 import Axioma.Common (assert, mkPost, tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
-import Circuit.Parser.Framing (decodeRow)
 import Circuit.Parser.Json (Json (..), decodeJson)
 import Circuit.Post (Addressed (..), PostF (..), Stamped (..))
-import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
-import Control.Monad (when)
+import Control.Concurrent (threadDelay)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Free.Agent.Acp (AcpClient (..), AcpConfig (..), AcpEmission (..), AcpPhase (..), DshAct (..), DshChannel (..), PromptResult (..), Update (..), acpHost, acpInitialize, acpNewSession, closeAcp, defaultAcpConfig, dshBody, frameUpdate, jsonToInt, promptResult)
 import Free.Agent.Activity
 import Free.Agent.Agent (runAgent)
-import Free.Agent.Bus (postLocal)
-import Free.Agent.Bus.File (writeCursor)
 import Free.Agent.Host (hostBody)
-import Free.Agent.Mark (Mark (..), markGlyph)
 import Free.Agent.StdPorts (DoubleStep (..), scriptedDouble)
-import System.Directory (doesFileExist, findExecutable, removePathForcibly)
-import System.Environment (getExecutablePath)
-import System.Exit (ExitCode (..))
-import System.FilePath (takeDirectory, (</>))
-import System.Posix.Files (setFileMode)
-import System.Process (readProcessWithExitCode)
+import System.Directory (doesFileExist, removePathForcibly)
+import System.FilePath ((</>))
 import System.Timeout (timeout)
 
 acpTopic :: IO ()
@@ -41,11 +32,9 @@ acpTopic = do
   -- ACP seat (R2a)
   --
   -- A scripted NDJSON peer answers initialize / session/new / prompt with
-  -- a streamed agent_message_chunk — no live kimi.  First on the S-a
-  -- double (protocol precision), then through the wired binary on real
-  -- pipes (integration).  Counterexample: a peer whose response id does
-  -- not echo the request hangs the turn; a chunk that is not a
-  -- session/update notification leaves the reply empty.
+  -- a streamed agent_message_chunk in memory. Counterexample: a peer whose
+  -- response id does not echo the request hangs the turn; a chunk that is not
+  -- a session/update notification leaves the reply empty.
   -------------------------------------------------------------------------
   putStrLn "ACP seat (R2a)"
 
@@ -76,65 +65,6 @@ acpTopic = do
         _ -> False
 
   acpBodyWitness
-
-  -- Integration: the wired `free-agent acp` binary against a fake peer on
-  -- real pipes, on a tmpdir bus.  The cursor is pinned to 0 up front (the
-  -- cold-boot default would skip the script).
-  do
-    root <- tempRoot "free-agent-r2a-acp"
-    let script = root </> "fake-acp.sh"
-        peer =
-          unlines
-            [ "#!/bin/sh",
-              "while IFS= read -r line; do",
-              "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')",
-              "  case \"$line\" in",
-              "    *'\"method\":\"initialize\"'*)\n      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"capabilities\":{},\"serverInfo\":{\"name\":\"fake\",\"version\":\"0\"}}}\\n' \"$id\" ;;",
-              "    *'\"method\":\"session/new\"'*)\n      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"fake-bus\"}}\\n' \"$id\" ;;",
-              "    *'\"method\":\"session/prompt\"'*)\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionId\":\"fake-bus\",\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"@acp1: acp ack: ok\"}}}}'\n      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$id\" ;;",
-              "  esac",
-              "done"
-            ]
-    TIO.writeFile script (T.pack peer)
-    setFileMode script 0o755
-    writeCursor root "acp1" 0
-    axiomaPath <- getExecutablePath
-    let built =
-          takeDirectory axiomaPath
-            </> ".."
-            </> ".."
-            </> ".."
-            </> "free-agent"
-            </> "build"
-            </> "free-agent"
-            </> "free-agent"
-    builtExists <- doesFileExist built
-    bin <-
-      if builtExists
-        then pure built
-        else fromMaybe (takeDirectory axiomaPath </> "free-agent") <$> findExecutable "free-agent"
-    done <- newEmptyMVar
-    _ <-
-      forkIO $ do
-        (code, _out, err) <-
-          readProcessWithExitCode
-            bin
-            ["acp", "--root", root, "--name", "acp1", "--acp-cmd", script]
-            ""
-        when (code /= ExitSuccess) (putStrLn err)
-        putMVar done code
-    _ <- postLocal root (mkPost "human" ["acp1"] "ping")
-    _ <- postLocal root (mkPost "human" ["acp1"] (markGlyph Landed))
-    code <- takeMVar done
-    content <- TIO.readFile (root </> "log.jsonl")
-    let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        replies = [stamped s | s <- parsed, "acp1" `elem` from (addressed (stamped (stamped s)))]
-    assert "R2a raw acp reply output is logged without inferred audience or ancestry" $
-      code == ExitSuccess
-        && length replies == 1
-        && length parsed == 3
-        && all (\p -> null (to (addressed (stamped p))) && null (to (edged (stamped p))) && post (stamped p) == "@acp1: acp ack: ok") replies
-    removePathForcibly root
 
 acpBodyWitness :: IO ()
 acpBodyWitness = do

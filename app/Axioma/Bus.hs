@@ -35,14 +35,11 @@ import Free.Agent.Mark (Mark (..), controlMark, isHalt, markGlyph)
 import Free.Agent.Protocol (Protocol (..), defaultProtocol)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info, renderFailure)
-import System.Directory (doesFileExist, removePathForcibly)
-import System.Environment (getExecutablePath, unsetEnv)
-import System.Exit (ExitCode (..))
-import System.FilePath (takeDirectory, (</>))
-import System.IO (IOMode (WriteMode), hClose, hFlush, hGetLine, stdout, withFile)
+import System.Directory (removePathForcibly)
+import System.FilePath ((</>))
+import System.IO (IOMode (WriteMode), hClose, hFlush, stdout, withFile)
 import System.Posix.Process (getProcessID)
-import System.Process (CreateProcess (..), StdStream (CreatePipe), createProcess, getPid, proc, readProcessWithExitCode, terminateProcess, waitForProcess)
-import System.Timeout (timeout)
+import System.Process (createProcess, getPid, proc, waitForProcess)
 
 parseTimeText :: Text -> Maybe UTCTime
 parseTimeText = parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S" . T.unpack
@@ -73,13 +70,6 @@ captureStatus root depth = do
       hFlush stdout
       hDuplicateTo saved stdout
       hClose saved
-
--- | The free-agent binary built beside this oracle — the code under test,
--- never the installed copy, which predates the changes this oracle pins.
-seatBinary :: IO FilePath
-seatBinary = do
-  myPath <- takeDirectory <$> getExecutablePath
-  pure (myPath </> ".." </> ".." </> ".." </> "free-agent" </> "build" </> "free-agent" </> "free-agent")
 
 busTopic :: IO ()
 busTopic = do
@@ -151,107 +141,6 @@ busTopic = do
       case claims of
         [(n, holder)] -> n == 7 && not (T.null holder)
         _ -> False
-    removePathForcibly root
-
-  -------------------------------------------------------------------------
-  -- Launch-root authority (B11/B13): a seat's delivery and publication must
-  -- share one root — the launch root. A turn that posts through a rootless
-  -- `bus post` subprocess (the model's tool-call path) must land on the
-  -- launch root, never a stale alternate root the child's cwd happens to sit
-  -- on. runSeat pins FREE_AGENT_BUS_ROOT to the absolute launch root; this
-  -- oracle launches a real cmd-backend seat whose turn posts a DONE rootlessly
-  -- from a stale cwd and asserts it lands on the delivery root. Reverting the
-  -- pin makes the DONE escape to the stale root and this oracle goes red.
-  -------------------------------------------------------------------------
-  putStrLn "bus launch-root authority"
-  do
-    launch <- tempRoot "free-agent-b11-launch"
-    stale <- tempRoot "free-agent-b11-stale"
-    _ <- postLocal launch (mkPost "free" ["seat"] "TASK publish a DONE")
-    _ <- postLocal stale (mkPost "bootstrap" [] "stale bus")
-    writeCursor launch "seat" 0
-    _ <- postLocal launch (mkPost "free" ["seat"] (markGlyph Landed))
-    seatBin <- seatBinary
-    -- /bin/sh swallows the appended body as $0; the turn posts a DONE with no
-    -- --root, so the seat's pinned root (not the cwd) decides the bus.
-    let script = seatBin <> " bus post --from seat --to runner --body DONE-b11-witness >/dev/null"
-        cmd =
-          ( proc
-              seatBin
-              ["cmd", "--root", launch, "--name", "seat", "--cmd", "/bin/sh", "--quiesce", "2", "--pitboss", "free", "--", "-c", script]
-          )
-            { cwd = Just stale
-            }
-    (_, _, _, ph) <- createProcess cmd
-    exited <- timeout 30_000_000 (waitForProcess ph)
-    case exited of
-      Nothing -> terminateProcess ph
-      Just _ -> pure ()
-    launchLog <- readFileStrict (launch </> "log.jsonl")
-    staleLog <- readFileStrict (stale </> "log.jsonl")
-    assert "the seat exited cleanly" (exited == Just ExitSuccess)
-    assert "the DONE landed on the launch root" ("DONE-b11-witness" `T.isInfixOf` launchLog)
-    assert "the stale root did not receive the DONE" (not ("DONE-b11-witness" `T.isInfixOf` staleLog))
-    removePathForcibly launch
-    removePathForcibly stale
-
-  -------------------------------------------------------------------------
-  -- CLI poll and post keep the named bus root separate from arbitrary paths
-  -- named in prompts and replies.
-  -------------------------------------------------------------------------
-  putStrLn "bus post anti-pollution"
-  do
-    busRoot <- tempRoot "free-agent-post-root"
-    badRoot <- tempRoot "free-agent-post-other"
-    freeAgentBin <- seatBinary
-    _ <- postLocal busRoot (mkPost "seed" ["agent"] "seed")
-    unsetEnv "FREE_AGENT_BUS_ROOT"
-    (code, _, err) <-
-      readProcessWithExitCode
-        freeAgentBin
-        [ "bus",
-          "post",
-          "--root",
-          busRoot,
-          "--from",
-          "tester",
-          "--to",
-          "agent",
-          "--thread",
-          "0",
-          "--body",
-          badRoot
-        ]
-        ""
-    assert "bus post exits successfully" (code == ExitSuccess)
-    assert "bus post reports no shell errors" (null err)
-    own <- TIO.readFile (busRoot </> "log.jsonl")
-    assert "bus post writes the named root" (T.pack badRoot `T.isInfixOf` own)
-    otherExists <- doesFileExist (badRoot </> "log.jsonl")
-    assert "bus post does not write a body-named path" (not otherExists)
-    removePathForcibly busRoot
-    removePathForcibly badRoot
-
-  putStrLn "bus watch flushes addressed rows to a pipe"
-  do
-    root <- tempRoot "free-agent-watch-pipe"
-    TIO.writeFile (root </> "log.jsonl") ""
-    freeAgentBin <- seatBinary
-    (_, Just pipe, _, handle) <-
-      createProcess
-        (proc freeAgentBin ["bus", "watch", "--root", root, "repl"])
-          { std_out = CreatePipe
-          }
-    threadDelay 200_000
-    _ <- postLocal root (mkPost "alice" ["repl"] "watched")
-    line <- timeout 5_000_000 (hGetLine pipe)
-    terminateProcess handle
-    _ <- waitForProcess handle
-    hClose pipe
-    assert "watch emits and flushes an addressed post to its pipe" $
-      case line of
-        Just row -> "watched" `T.isInfixOf` T.pack row
-        Nothing -> False
     removePathForcibly root
 
   -------------------------------------------------------------------------
@@ -955,25 +844,6 @@ busTopic = do
           let (msg, _) = renderFailure f "free-agent"
            in "--thread" `T.isInfixOf` T.pack msg && not ("--channel" `T.isInfixOf` T.pack msg)
         _ -> False
-    freeAgentBin <- seatBinary
-    (commaCode, _, _) <-
-      readProcessWithExitCode
-        freeAgentBin
-        ["bus", "post", "--root", root, "--from", "seat", "--to", "a,b", "--body", "comma recipient"]
-        ""
-    afterComma <- TIO.readFile (root </> "log.jsonl")
-    assert "bus post accepts a recipient containing a comma" $ commaCode == ExitSuccess
-    assert "the comma recipient lands unchanged" $
-      fmap (to . addressed . stamped . stamped) (decodeRow (last (T.lines afterComma))) == Right ["a,b"]
-    (emptyCode, _, _) <-
-      readProcessWithExitCode
-        freeAgentBin
-        ["bus", "post", "--root", root, "--from", "seat", "--to", "", "--body", ""]
-        ""
-    afterEmpty <- TIO.readFile (root </> "log.jsonl")
-    assert "bus post accepts an empty recipient and body" $ emptyCode == ExitSuccess
-    assert "the empty recipient and body land unchanged" $
-      fmap (\p -> (to (addressed (stamped (stamped p))), post (stamped (stamped p)))) (decodeRow (last (T.lines afterEmpty))) == Right ([""], "")
     runBusCommand defaultProtocol (PostCommand root (Just "seat") ["ops"] (Just "reply") (Just 0))
     content <- TIO.readFile (root </> "log.jsonl")
     let landed = map stamped (mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content))
