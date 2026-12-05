@@ -25,12 +25,13 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (NominalDiffTime, getCurrentTime)
 import Data.Version (showVersion)
-import Free.Agent.Acp (AcpConfig (..), defaultAcpConfig)
-import Free.Agent.Agent (Name)
-import Free.Agent.Backend (acpBackend, commandBackend, directHttpBackend, dshAcpBackend, dshBackend, gatewayBackend, hermesBackend, kimiBackend)
-import Free.Agent.Bus.Cli (BusCommand, Depth (..), busParser, depthOpt, runBusCommand, runStatus)
-import Free.Agent.Bus.File (QuiesceConfig (..))
-import Free.Agent.Cli.Config
+import FreeAgent.Agent (Name)
+import FreeAgent.Backend (BareConfig (..), acpBackend, commandBackend, defaultBareConfig, directHttpBackend, dshAcpBackend, dshBackend, gatewayBackend, hermesBackend, kimiBackend)
+import FreeAgent.Backend.Acp (AcpConfig (..), defaultAcpConfig)
+import FreeAgent.Backend.Gateway (GatewayConfig (..), defaultGatewayConfig)
+import FreeAgent.Backend.Usage (readHermesUsage, readUsageIdentity, renderUsageIdentity)
+import FreeAgent.Cli.Bus (BusCommand, Depth (..), busParser, depthOpt, runBusCommand, runStatus)
+import FreeAgent.Cli.Config
   ( AcpCliConfig (..),
     Backend (..),
     CommandConfig (..),
@@ -49,13 +50,11 @@ import Free.Agent.Cli.Config
     swallowedSeatOption,
     wakeFromOpt,
   )
-import Free.Agent.Gateway (GatewayConfig (..), defaultGatewayConfig)
-import Free.Agent.Host (BareConfig (..), defaultBareConfig)
-import Free.Agent.Mark (Mark (StandDown), markGlyph)
-import Free.Agent.Protocol (defaultProtocol, protocolSummary)
-import Free.Agent.Refresh (preserveForRefresh, refreshCadence, refreshDue, refreshExitCode, refreshRequestPath, writeRefreshRequest)
-import Free.Agent.Seat.Runtime (Seat (..), runSeat)
-import Free.Agent.Usage (readHermesUsage, readUsageIdentity, renderUsageIdentity)
+import FreeAgent.Protocol (defaultProtocol, protocolSummary)
+import FreeAgent.Protocol.Mark (Mark (StandDown), markGlyph)
+import FreeAgent.Protocol.Quiesce (QuiesceConfig (..))
+import FreeAgent.Protocol.Refresh (preserveForRefresh, refreshCadence, refreshDue, refreshExitCode, refreshRequestPath, writeRefreshRequest)
+import FreeAgent.Protocol.Runtime (Seat (..), runSeat)
 import Options.Applicative
 import Paths_free_agent (version)
 import System.Directory (createDirectoryIfMissing, doesFileExist, getHomeDirectory, makeAbsolute)

@@ -1,0 +1,1003 @@
+{-# LANGUAGE ApplicativeDo #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TypeApplications #-}
+
+-- | free-agent bus CLI.
+--
+-- Subcommands:
+--
+--   post [ROOT] [--from NAME] [--to NAME]... [--post TEXT] [--edge ID]...
+--   watch [ROOT] NAME [NAME...]
+--   read [ROOT] [NAME...] [--since ID | --cursor NAME] [--edge ID] [--depth 0|1|2]
+--   inbox [ROOT] NAME [--mark-read] [--depth 0|1|2]
+--   quarantined [ROOT] NAME
+--   admit [ROOT] NAME ID...
+--   attach [ROOT] NAME
+--   detach [ROOT] NAME
+--   ready [ROOT] [--depth 0|1|2]
+--   cursor [ROOT] get NAME
+--   cursor [ROOT] set NAME ID
+--   status [ROOT] [--threshold SECS] [--depth 0|1|2]
+--
+-- @post@ is the only posting command: the content is @--post TEXT@ or piped on
+-- stdin with @--from@, and a whole post line on stdin is the JSON mode where
+-- the caller states its own ancestry. Recipients are named by repeatable @--to@.
+--
+-- @inbox@ is the attached human's unread view: posts addressed to NAME at
+-- or after @.cursor-NAME@, printed, and — only with @--mark-read@ — the
+-- cursor advances to the id after the highest post printed, never to the
+-- log tip. A missing cursor means the name has seen nothing: everything
+-- addressed to it is unread, and the first @--mark-read@ bootstraps the
+-- cursor file. @attach@ writes the per-root @.human-NAME@ marker and @detach@
+-- removes it; the marker is evidence that a name is a person rather than a
+-- seat, so no delivery, READY, claim, DONE or completion path reads it.
+--
+-- @--since@ and @--cursor@ are alternatives, not a composition: both are
+-- accepted alone (@--since ID@, @--cursor NAME@) and naming both fails, so
+-- the help says so rather than leaving the "|" to be read as a combined
+-- form.
+--
+-- @--depth@ selects the cascade: 0 is a census, 1 adds seat rows, 2 adds
+-- heartbeat, cursor, and last-post evidence. The depth is always an explicit
+-- flag; the api never guesses the consumer.
+--
+-- @status@ reads one snapshot of heartbeats, pids, cursors, and the log:
+-- circle membership, directed unread counts, and last-post anchors.
+module FreeAgent.Cli.Bus
+  ( BusCommand (..),
+    Since (..),
+    Depth (..),
+    SeatCircle (..),
+    applyEdgeFlag,
+    busParser,
+    checkEdgeId,
+    depthOpt,
+    readyPosts,
+    readyWarnings,
+    runBusCommand,
+    runStatus,
+    seatCircle,
+  )
+where
+
+import Circuit.Parser.Framing (TimedPost, decodePendingPost, encodeRow)
+import Circuit.Parser.Json (decodeJson)
+import Circuit.Post (PendingPost, Post (..), deliversTo, pendingPost)
+import Control.Exception (IOException, SomeException, displayException, try)
+import Control.Monad (forM_, unless, when)
+import Data.Char (isAlphaNum)
+import Data.Foldable (traverse_)
+import Data.List (isPrefixOf, sort, sortOn)
+import Data.Map qualified as Map
+import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Ord (Down (..))
+import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Text.IO qualified as TIO
+import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
+import Data.Time.Format.ISO8601 (iso8601Show)
+import FreeAgent.Agent (Name)
+import FreeAgent.Cli.Config (rootOpt)
+import FreeAgent.Post.Flow (SliceMode (..), slicePosts)
+import FreeAgent.Protocol (BlockLink (..), PostKind (..), Protocol, hasPostKind, kindWord, parseBlockLink, parsePostKind)
+import FreeAgent.Protocol.Bus (postLocal, readLogStrict, readSince)
+import FreeAgent.Protocol.BusFile (Flow (Continue), Human (..), attachHuman, humanNames, readCursor, readCursorAll, readHuman, removeHuman, tailLog, writeCursor)
+import FreeAgent.Protocol.Heartbeat (HbState (..), Heartbeat, hbPath, hbText, readHeartbeat)
+import FreeAgent.Protocol.Wake (admitPosts, quarantinedPosts)
+import Numeric.Natural (Natural)
+import Options.Applicative
+import System.Directory (doesFileExist, listDirectory)
+import System.Environment (lookupEnv)
+import System.Exit (exitFailure)
+import System.FilePath ((</>))
+import System.IO (hFlush, hIsTerminalDevice, stderr, stdin, stdout)
+import System.IO.Error (isDoesNotExistError, isPermissionError)
+import System.Posix.Signals (nullSignal, signalProcess)
+import System.Posix.Types (CPid)
+
+wirePost :: TimedPost -> Post Natural [] Text Text
+wirePost = snd
+
+-- | Cascade depth: 0 is a census, 1 adds rows, 2 adds verbatim evidence.
+newtype Depth = Depth Int
+  deriving (Eq, Show)
+
+data Since = SinceId Natural | SinceCursor Text
+  deriving (Show)
+
+data BusCommand
+  = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) [Natural]
+  | WatchCommand FilePath [Text]
+  | ReadCommand FilePath [Text] (Maybe Since) (Maybe Natural) Depth
+  | InboxCommand FilePath Text Bool Depth
+  | QuarantinedCommand FilePath Text
+  | AdmitCommand FilePath Text [Natural]
+  | AttachCommand FilePath Text
+  | DetachCommand FilePath Text
+  | RetireCommand FilePath Text
+  | ReadyCommand FilePath Depth
+  | CursorGetCommand FilePath Text
+  | CursorSetCommand FilePath Text Natural
+  | StatusCommand FilePath NominalDiffTime Depth
+  deriving (Show)
+
+-- ---------------------------------------------------------------------------
+-- Parsers
+-- ---------------------------------------------------------------------------
+
+nameArg :: Parser Text
+nameArg = argument (T.pack <$> str) (metavar "NAME" <> help "Agent name")
+
+recipientReader :: ReadM Text
+recipientReader = T.pack <$> str
+
+namesArg :: Parser [Text]
+namesArg =
+  some
+    ( argument
+        (T.pack <$> str)
+        (metavar "NAME..." <> help "Subscriber name(s)")
+    )
+
+depthOpt :: Depth -> Parser Depth
+depthOpt dflt =
+  option
+    (eitherReader readDepth)
+    ( long "depth"
+        <> metavar "0|1|2"
+        <> value dflt
+        <> showDefault
+        <> help "Cascade depth: 0 summary, 1 rows, 2 evidence"
+    )
+  where
+    readDepth s = case reads s of
+      [(n, "")] | n >= (0 :: Int) && n <= 2 -> Right (Depth n)
+      _ -> Left ("expected 0, 1 or 2, got: " ++ s)
+
+edgeOpt :: Parser (Maybe Natural)
+edgeOpt =
+  optional
+    ( option
+        auto
+        ( long "edge"
+            <> metavar "ID"
+            <> help "Ancestry post id"
+        )
+    )
+
+edgesOpt :: Parser [Natural]
+edgesOpt =
+  many
+    ( option
+        auto
+        ( long "edge"
+            <> metavar "ID"
+            <> help "Ancestry post id (repeatable)"
+        )
+    )
+
+-- | A non-empty @--edge@ list overrides JSON ancestry. Each named parent must
+-- exist; raw JSON without a flag keeps its caller-stated ancestry unchanged.
+applyEdgeFlag :: [Natural] -> Post Natural [] Text a -> Post Natural [] Text a
+applyEdgeFlag edgeIds (Post identity authors routes provenance content) =
+  Post identity authors routes (if null edgeIds then provenance else edgeIds) content
+
+checkEdgeId :: FilePath -> Natural -> IO (Either Text ())
+checkEdgeId root' eid = do
+  exists <- doesFileExist (root' </> "log.jsonl")
+  if not exists
+    then pure (Right ())
+    else do
+      posts <- loadPosts (root' </> "log.jsonl")
+      let ids = map (stamp . snd) posts
+      pure $
+        if eid `elem` ids
+          then Right ()
+          else Left ("no post with id " <> T.pack (show eid) <> " — edges attach to an existing post")
+
+postCmd :: Parser BusCommand
+postCmd =
+  PostCommand
+    <$> rootOpt
+    <*> optional
+      ( option
+          (T.pack <$> str)
+          (long "from" <> metavar "NAME" <> help "Sender name")
+      )
+    <*> many
+      ( option
+          recipientReader
+          (long "to" <> metavar "NAME" <> help "Recipient name (repeatable)")
+      )
+    <*> optional
+      ( option
+          (T.pack <$> str)
+          (long "post" <> metavar "TEXT" <> help "Post content")
+      )
+    <*> edgesOpt
+
+watchCmd :: Parser BusCommand
+watchCmd = WatchCommand <$> rootOpt <*> namesArg
+
+readCmd :: Parser BusCommand
+readCmd = do
+  root <- rootOpt
+  names <- many (argument (T.pack <$> str) (metavar "NAME..." <> help "Subscriber name(s)"))
+  since <- optional sinceParser
+  edgeId <- edgeOpt
+  depth <- depthOpt (Depth 2)
+  pure (ReadCommand root names since edgeId depth)
+
+inboxCmd :: Parser BusCommand
+inboxCmd = do
+  root <- rootOpt
+  name <- nameArg
+  markRead <-
+    switch
+      ( long "mark-read"
+          <> help "Advance .cursor-NAME to the id after the highest post printed (default: leave the cursor alone)"
+      )
+  depth <- depthOpt (Depth 2)
+  pure (InboxCommand root name markRead depth)
+
+quarantinedCmd :: Parser BusCommand
+quarantinedCmd = QuarantinedCommand <$> rootOpt <*> nameArg
+
+admitCmd :: Parser BusCommand
+admitCmd = AdmitCommand <$> rootOpt <*> nameArg <*> some idArg
+  where
+    idArg = argument auto (metavar "ID..." <> help "Currently quarantined post id to admit")
+
+attachCmd :: Parser BusCommand
+attachCmd = AttachCommand <$> rootOpt <*> nameArg
+
+detachCmd :: Parser BusCommand
+detachCmd = DetachCommand <$> rootOpt <*> nameArg
+
+retireCmd :: Parser BusCommand
+retireCmd = RetireCommand <$> rootOpt <*> nameArg
+
+readyCmd :: Parser BusCommand
+readyCmd = ReadyCommand <$> rootOpt <*> depthOpt (Depth 1)
+
+-- | @--since@ and @--cursor@ are two independent options, and the parser
+-- cannot accept them together: @option auto@ claims the token after
+-- @--since@, so @--since --cursor NAME@ is read as @--since@ with the value
+-- @--cursor@ and fails to parse it. The help is therefore the half that was
+-- wrong — it left "|" to be read as a combined form — and it now states the
+-- exclusion instead.
+sinceParser :: Parser Since
+sinceParser =
+  ( SinceId
+      <$> option
+        auto
+        ( long "since"
+            <> metavar "ID"
+            <> help "Only posts with id >= ID; an alternative to --cursor NAME, not a prefix of it"
+        )
+  )
+    <|> ( SinceCursor . T.pack
+            <$> strOption
+              ( long "cursor"
+                  <> metavar "NAME"
+                  <> help "Only posts at or after .cursor-NAME; an alternative to --since ID"
+              )
+        )
+
+cursorGetCmd :: Parser BusCommand
+cursorGetCmd = CursorGetCommand <$> rootOpt <*> nameArg
+
+cursorSetCmd :: Parser BusCommand
+cursorSetCmd = CursorSetCommand <$> rootOpt <*> nameArg <*> idArg
+  where
+    idArg = argument auto (metavar "ID" <> help "Cursor value (next post id)")
+
+cursorCmd :: Parser BusCommand
+cursorCmd =
+  subparser
+    ( command "get" (info (cursorGetCmd <**> helper) (progDesc "Print current cursor"))
+        <> command "set" (info (cursorSetCmd <**> helper) (progDesc "Set cursor"))
+    )
+
+thresholdOpt :: Parser NominalDiffTime
+thresholdOpt =
+  option
+    (eitherReader readSeconds)
+    ( long "threshold"
+        <> short 't'
+        <> metavar "SECS"
+        <> value 900
+        <> showDefault
+        <> help "Seconds before an unverifiable heartbeat reads as non-fab"
+    )
+  where
+    readSeconds s =
+      case reads s of
+        [(n, "")] -> Right (fromInteger n :: NominalDiffTime)
+        _ -> Left ("expected a whole number of seconds, got: " ++ s)
+
+statusCmd :: Parser BusCommand
+statusCmd = StatusCommand <$> rootOpt <*> thresholdOpt <*> depthOpt (Depth 1)
+
+busParser :: Protocol -> Parser BusCommand
+busParser protocol =
+  subparser
+    ( command "post" (info (postCmd <**> helper) (progDesc "Post flags or JSON; --edge carries reply ancestry; the content is --post or piped on stdin"))
+        <> command "watch" (info (watchCmd <**> helper) (progDesc "Watch the log for posts addressed to NAMEs"))
+        <> command "read" (info (readCmd <**> helper) (progDesc "Read posts addressed to NAMEs, or a thread by id"))
+        <> command "inbox" (info (inboxCmd <**> helper) (progDesc "Print unread posts addressed to NAME; --mark-read advances .cursor-NAME to the last printed id"))
+        <> command "quarantined" (info (quarantinedCmd <**> helper) (progDesc "Print stored posts currently refused a wake for NAME"))
+        <> command "admit" (info (admitCmd <**> helper) (progDesc "Admit currently quarantined post IDs for one delivery to NAME"))
+        <> command "attach" (info (attachCmd <**> helper) (progDesc "Record NAME as the human attached to this root (evidence only; changes no delivery or READY path)"))
+        <> command "detach" (info (detachCmd <**> helper) (progDesc "Remove NAME's attached-human marker (the cursor and unread mail are untouched)"))
+        <> command "retire" (info (retireCmd <**> helper) (progDesc "Write the dead marker to NAME's heartbeat: the seat joins the retired circle, its cursor, log and transcripts stay as evidence; no process is signalled"))
+        <> command "ready" (info (readyCmd <**> helper) (progDesc (T.unpack ("List unclaimed open " <> kindWord protocol Task <> "s with no unresolved blocker"))))
+        <> command "cursor" (info (cursorCmd <**> helper) (progDesc "Read or write agent cursor"))
+        <> command "status" (info (statusCmd <**> helper) (progDesc "Unified seat census: circle counts, directed unread, and last-post anchors"))
+    )
+
+-- ---------------------------------------------------------------------------
+-- Main dispatch
+-- ---------------------------------------------------------------------------
+
+runBusCommand :: Protocol -> BusCommand -> IO ()
+runBusCommand _ (PostCommand root mfrom mto mpost edgeIds) =
+  runPost root mfrom mto mpost edgeIds
+runBusCommand _ (WatchCommand root names) = runWatch root names
+runBusCommand _ (ReadCommand root names since thr depth) = runRead root names since thr depth
+runBusCommand _ (InboxCommand root name markRead depth) = runInbox root name markRead depth
+runBusCommand _ (QuarantinedCommand root name) = runQuarantined root name
+runBusCommand _ (AdmitCommand root name ids) = runAdmit root name ids
+runBusCommand _ (AttachCommand root name) = runAttach root name
+runBusCommand _ (DetachCommand root name) = runDetach root name
+runBusCommand _ (RetireCommand root name) = runRetire root name
+runBusCommand protocol (ReadyCommand root depth) = runReady protocol root depth
+runBusCommand _ (CursorGetCommand root name) = runCursorGet root name
+runBusCommand _ (CursorSetCommand root name pid) = runCursorSet root name pid
+runBusCommand _ (StatusCommand root threshold depth) = runStatus root threshold depth
+
+-- ---------------------------------------------------------------------------
+-- act: post
+-- ---------------------------------------------------------------------------
+
+-- | Resolve the bus root: @FREE_AGENT_BUS_ROOT@ wins when @--root@ is the
+-- default @bus/@, so a shell in ~/coffee never grows a stray log.
+resolveRoot :: FilePath -> IO FilePath
+resolveRoot root = do
+  envRoot <- lookupEnv "FREE_AGENT_BUS_ROOT"
+  pure $ case envRoot of
+    Just r | root == "bus/" -> r
+    _ -> root
+
+-- | Post to a root, refusing loudly when there is no bus there.
+postChecked :: FilePath -> PendingPost Natural [] Text Text -> IO (TimedPost)
+postChecked root p = do
+  requireBus root
+  postLocal root p
+
+-- | The one wrong-root refusal: a root with no @log.jsonl@ is not a bus.
+noBusMessage :: FilePath -> Text
+noBusMessage root =
+  "🔴 "
+    <> T.pack root
+    <> " — no log.jsonl; not a bus. Set FREE_AGENT_BUS_ROOT or use --root."
+
+-- | Refuse loudly, and exit non-zero, unless ROOT holds a bus log.
+requireBus :: FilePath -> IO ()
+requireBus root = do
+  exists <- doesFileExist (root </> "log.jsonl")
+  unless exists $ do
+    TIO.putStrLn (noBusMessage root)
+    exitFailure
+
+-- | One command on the act path: content as an option or on stdin, sender and
+-- recipients defaulted, edges optional.
+runPost :: FilePath -> Maybe Text -> [Text] -> Maybe Text -> [Natural] -> IO ()
+runPost root mfrom mto mpost edgeIds = do
+  root' <- resolveRoot root
+  built <- case mfrom of
+    Just fromName -> do
+      postText <- case mpost of
+        Just content -> do
+          tty <- hIsTerminalDevice stdin
+          piped <- if tty then pure "" else T.strip <$> TIO.getContents
+          unless (T.null piped) $ do
+            TIO.hPutStrLn stderr "🔴 post: stdin and --post both name post content — pass one"
+            exitFailure
+          pure content
+        Nothing -> do
+          tty <- hIsTerminalDevice stdin
+          if tty
+            then do
+              TIO.hPutStrLn stderr "🔴 post: nothing to post — pass --post TEXT or pipe the post content on stdin"
+              exitFailure
+            else TIO.getContents
+      pure (pendingPost [fromName] mto postText)
+    Nothing -> case mpost of
+      Just _ -> do
+        TIO.putStrLn "🔴 post requires either --from (with --post or piped content) or JSON on stdin"
+        exitFailure
+      Nothing -> do
+        line <- TIO.getLine
+        case decodeJson (TE.encodeUtf8 line) of
+          Left why -> invalidJson (T.pack why)
+          Right json -> case decodePendingPost json of
+            Left why -> invalidJson why
+            Right pending -> pure pending
+  forM_ edgeIds $ \eid -> do
+    verdict <- checkEdgeId root' eid
+    case verdict of
+      Left why -> do
+        TIO.hPutStrLn stderr ("🔴 post: " <> why)
+        exitFailure
+      Right () -> pure ()
+  stored <- postChecked root' (applyEdgeFlag edgeIds . built)
+  TIO.putStrLn (encodeRow stored)
+  where
+    invalidJson why = do
+      TIO.putStrLn ("🔴 invalid post JSON: " <> why)
+      exitFailure
+
+-- ---------------------------------------------------------------------------
+-- watch
+-- ---------------------------------------------------------------------------
+
+runWatch :: FilePath -> [Text] -> IO ()
+runWatch root names = do
+  when (null names) $ do
+    TIO.putStrLn "🔴 watch requires at least one name"
+    exitFailure
+  let path = root </> "log.jsonl"
+  exists <- doesFileExist path
+  posts <- if exists then loadPosts path else pure []
+  let start = case posts of
+        [] -> 0
+        _ -> highestId posts + 1
+  tailLog path names start Nothing $ \batch -> do
+    traverse_ (TIO.putStrLn . encodeRow) batch
+    hFlush stdout
+    pure Continue
+
+-- | Strictly decode the complete log. A malformed row is an error, never an
+-- empty view; the diagnostic carries its 1-based row and 0-based character
+-- offset.
+loadPosts :: FilePath -> IO [TimedPost]
+loadPosts = readLogStrict
+
+-- | Read a thread (all posts sharing a root id with the given post), or
+-- posts addressed to NAMEs. A thread view ignores NAMEs. A path that is not
+-- a bus is refused like every other command refuses it.
+runRead :: FilePath -> [Text] -> Maybe Since -> Maybe Natural -> Depth -> IO ()
+runRead root names since mThread depth = do
+  root' <- resolveRoot root
+  requireBus root'
+  let path = root' </> "log.jsonl"
+  posts <- loadPosts path
+  case mThread of
+    Just tid -> runThreadView posts tid depth
+    Nothing -> do
+      when (null names) $ do
+        TIO.putStrLn "🔴 read requires NAME(s) or --edge ID"
+        exitFailure
+      sinceId <- case since of
+        Nothing -> pure 0
+        Just (SinceId pid) -> pure pid
+        Just (SinceCursor name) -> readCursorAll root' name
+      traverse_ (TIO.putStrLn . renderWirePost depth) (readSince posts names sinceId)
+
+-- | Print NAME's unread mail: posts addressed to NAME with id at or after
+-- @.cursor-NAME@ (the cursor holds the next unread id, as 'readCursor' and
+-- 'writeCursor' define it). The cursor is the name's own state and moves
+-- only with @--mark-read@, and then only to the id after the highest post
+-- printed: never to the log tip, never past a post that was not printed.
+-- The view labels nothing and changes no delivery path.
+runInbox :: FilePath -> Text -> Bool -> Depth -> IO ()
+runInbox root name markRead depth = do
+  root' <- resolveRoot root
+  requireBus root'
+  let path = root' </> "log.jsonl"
+  posts <- loadPosts path
+  sinceId <- readCursorAll root' name
+  let shown = readSince posts [name] sinceId
+  traverse_ (TIO.putStrLn . renderWirePost depth) shown
+  when (markRead && not (null shown)) $
+    writeCursor root' name (highestId shown + 1)
+
+-- | Inspect only the receiver's currently quarantined mail. These posts are
+-- stored, but are neither current backend work nor delivery-cursor evidence.
+runQuarantined :: FilePath -> Text -> IO ()
+runQuarantined root name = do
+  root' <- resolveRoot root
+  requireBus root'
+  posts <- quarantinedPosts root' name
+  traverse_ (TIO.putStrLn . renderWirePost (Depth 2)) posts
+
+-- | Move currently quarantined ids into the receiver's admitted set. This
+-- writes no bus post and changes no cursor; the live watcher reviews the set.
+runAdmit :: FilePath -> Text -> [Natural] -> IO ()
+runAdmit root name ids = do
+  root' <- resolveRoot root
+  requireBus root'
+  result <- admitPosts root' name ids
+  case result of
+    Left why -> TIO.hPutStrLn stderr ("🔴 admit: " <> why) >> exitFailure
+    Right admitted ->
+      TIO.putStrLn ("✓ admitted for " <> name <> ": " <> T.intercalate "," (map (T.pack . show) admitted))
+
+-- | The highest id in a non-empty set of stored posts.
+highestId :: [TimedPost] -> Natural
+highestId = maximum . map (stamp . snd)
+
+-- | Record NAME as the human attached to this root: write the per-root
+-- @.human-NAME@ marker carrying @root@, @name@, @attached_at@ and the
+-- cursor value read at attach time.
+--
+-- Idempotent: an existing marker is left byte-identical, so re-attaching
+-- never rewrites @attached_at@ and never moves the cursor. The marker is
+-- evidence, not authority — it changes no delivery, READY, claim, DONE or
+-- completion path, and it is not a second cursor owner.
+runAttach :: FilePath -> Text -> IO ()
+runAttach root name = do
+  root' <- resolveRoot root
+  requireBus root'
+  existing <- readHuman root' name
+  case existing of
+    Just h -> TIO.putStrLn ("✓ already " <> humanLine h)
+    Nothing -> do
+      h <- attachHuman root' name
+      TIO.putStrLn ("✓ " <> humanLine h)
+
+-- | The one line that says what the marker says: @attached as NAME on ROOT@.
+humanLine :: Human -> Text
+humanLine h =
+  "attached as "
+    <> humanName h
+    <> " on "
+    <> T.pack (humanRoot h)
+    <> " (cursor "
+    <> T.pack (show (humanCursor h))
+    <> ", since "
+    <> T.pack (iso8601Show (humanAttachedAt h))
+    <> ")"
+
+-- | Remove NAME's attached-human marker. The cursor and the log are
+-- untouched, so mail unread while detached stays unread.
+runDetach :: FilePath -> Text -> IO ()
+runDetach root name = do
+  root' <- resolveRoot root
+  requireBus root'
+  removed <- removeHuman root' name
+  TIO.putStrLn
+    ( "✓ "
+        <> (if removed then "detached" else "not attached")
+        <> " as "
+        <> name
+        <> " on "
+        <> T.pack root'
+    )
+
+-- | Retire a seat: write the @dead@ marker to its heartbeat. The seat joins
+-- the black retired circle in the next status; its cursor, log posts,
+-- transcripts and the heartbeat file itself stay as evidence. No process is
+-- signalled — a genuinely live seat's next heartbeat write overwrites the
+-- marker, which is the honest outcome of a mistaken retirement. The pid
+-- recorded is the seat's last known one, not the caller's.
+runRetire :: FilePath -> Text -> IO ()
+runRetire root name = do
+  root' <- resolveRoot root
+  requireBus root'
+  mhb <- readHeartbeat root' name
+  ts <- getCurrentTime
+  let mpid = case mhb of
+        Just (_, _, p) -> p
+        Nothing -> Nothing
+  TIO.writeFile
+    (hbPath root' name)
+    ( "dead "
+        <> T.pack (iso8601Show ts)
+        <> maybe "" (\p -> " " <> T.pack (show p)) mpid
+        <> "\n"
+    )
+  TIO.putStrLn ("⚫ " <> name <> " retired on " <> T.pack root')
+
+-- | Print the open offers, then the lint rows.  The root must be a bus
+-- like every other command requires, and a view that dies partway names
+-- its death on stderr and exits non-zero rather than trailing off like
+-- an empty queue.
+runReady :: Protocol -> FilePath -> Depth -> IO ()
+runReady protocol root depth = do
+  root' <- resolveRoot root
+  requireBus root'
+  view <- try @SomeException $ do
+    posts <- loadPosts (root' </> "log.jsonl")
+    traverse_ (TIO.putStrLn . renderWirePost depth) (readyPosts protocol posts)
+    traverse_ (TIO.hPutStrLn stderr) (readyWarnings protocol posts)
+  case view of
+    Right () -> pure ()
+    Left e -> do
+      TIO.hPutStrLn
+        stderr
+        ( "🔴 ready: the view died: "
+            <> T.pack (displayException e)
+            <> " — the rows above are not the full view"
+        )
+      exitFailure
+
+-- | Open TASK offers that have no claim, owner DONE, or unresolved blocker.
+-- A directed TASK is assigned at creation and is therefore not an open offer.
+readyPosts :: Protocol -> [TimedPost] -> [TimedPost]
+readyPosts protocol posts = filter isReady [task | task <- posts, isRootTask protocol task, null (to (wirePost task))]
+  where
+    index = componentIndex posts
+    -- Target id to the blockers that cite it, built once: scanning the
+    -- whole log for a @LINK@ per task is the quadratic this hoist removes.
+    blockersByTarget = Map.fromListWith (++) [(linkTarget link, [linkBlocker link]) | stored <- posts, Just link <- [parseBlockLink protocol (post (wirePost stored))]]
+
+    -- Root-TASK ids whose owner has posted a DONE in the task's own
+    -- component: a blocker id is resolved exactly when it names such a
+    -- task. Built once so resolving each blocker is one Set membership,
+    -- not a whole-log scan per blocker — the quadratic free's
+    -- blocker-heavy witness caught in @any@ over every post per blocker.
+    resolvedTaskIds =
+      Set.fromList
+        [ stamp (snd task)
+        | task <- posts,
+          isRootTask protocol task,
+          let component = componentOf index task,
+          taskComplete protocol (taskOwner protocol task component) component
+        ]
+
+    isReady task =
+      let component = componentOf index task
+          owner = taskOwner protocol task component
+          blockers = blockersFor (stamp (snd task))
+       in owner == Nothing
+            && not (taskComplete protocol owner component)
+            && all blockerResolved blockers
+
+    blockersFor taskId = Map.findWithDefault [] taskId blockersByTarget
+
+    blockerResolved blocker = Set.member blocker resolvedTaskIds
+
+-- | Diagnose CLAIM and DONE posts that cannot settle any incomplete public
+-- offer because they lie outside every such offer's thread component.
+readyWarnings :: Protocol -> [TimedPost] -> [Text]
+readyWarnings protocol posts =
+  [ warning stray offer
+  | stray <- posts,
+    hasKind Claim stray || hasKind Done stray,
+    outside stray,
+    Just offer <- [resemblingOffer stray offers]
+  ]
+  where
+    hasKind kind stored = hasPostKind protocol kind (post (wirePost stored))
+    -- Shared across strays: recomputing the components and the offer set
+    -- per stray turned a page of lint into minutes on a long log. The
+    -- component index is built once here and reused for every offer lookup.
+    index = componentIndex posts
+    offerComponents = map (componentOf index) (taskOffers posts)
+    -- Every post id held by a task-offer component, so a stray CLAIM/DONE
+    -- outside all of them is one Set test instead of a per-offer scan.
+    offerComponentIds = Set.fromList [stamp (snd p) | comp <- offerComponents, p <- comp]
+    offers = openOffers posts
+
+    taskOffers = filter (\task -> isRootTask protocol task && null (to (wirePost task)))
+
+    openOffers =
+      filter
+        ( \task ->
+            let component = componentOf index task
+             in not (taskComplete protocol (taskOwner protocol task component) component)
+        )
+        . taskOffers
+
+    outside stray = stamp (snd stray) `Set.notMember` offerComponentIds
+
+    warning stray offer =
+      let strayId = T.pack (show (stamp (snd stray)))
+          offerId = T.pack (show (stamp (snd offer)))
+          kind = maybe "" (kindWord protocol) (parsePostKind protocol (post (wirePost stray)))
+       in "🟡 post "
+            <> strayId
+            <> " "
+            <> kind
+            <> " is outside every open offer component; resembles offer "
+            <> offerId
+            <> " — re-post from the bus root you queried: bus post --from "
+            <> T.intercalate "," (from (wirePost stray))
+            <> " --edge "
+            <> offerId
+            <> " --post "
+            <> kind
+
+-- | Absolute distance between post ids.  'Natural' subtraction is
+-- partial: @abs (a - b)@ throws underflow when @a < b@ instead of
+-- returning the distance, so the difference is taken in the larger
+-- direction.
+idDistance :: Natural -> Natural -> Natural
+idDistance a b
+  | a >= b = a - b
+  | otherwise = b - a
+
+-- | Choose the closest-looking offer without changing offer or component
+-- semantics: an explicit id wins, then shared body tokens, then id distance.
+resemblingOffer :: TimedPost -> [TimedPost] -> Maybe (TimedPost)
+resemblingOffer stray offers =
+  listToMaybe
+    [ offer
+    | offer <- sortOn resemblance offers,
+      let (explicitId, sharedTokens) = scores offer,
+      explicitId || sharedTokens > 0
+    ]
+  where
+    strayId = stamp (snd stray)
+    strayTokens = bodyTokens (post (wirePost stray))
+    resemblance offer =
+      let (explicitId, sharedTokens) = scores offer
+       in (Down explicitId, Down sharedTokens, idDistance strayId (stamp (snd offer)))
+
+    scores offer =
+      let offerId = stamp (snd offer)
+          offerTokens = bodyTokens (post (wirePost offer))
+       in (T.pack (show offerId) `elem` strayTokens, length (filter (`elem` offerTokens) strayTokens))
+
+    bodyTokens = T.words . T.toLower . T.map (\c -> if isAlphaNum c then c else ' ')
+
+-- | The thread component holding a post, looked up by post id from a
+-- partition built once by 'componentIndex'. The fallback to @[task]@ keeps
+-- the prior behaviour when a post belongs to no slice.
+componentOf :: Map.Map Natural [TimedPost] -> TimedPost -> [TimedPost]
+componentOf index task =
+  case Map.lookup (stamp (snd task)) index of
+    Just vs -> sortOn (stamp . snd) vs
+    Nothing -> [task]
+
+-- | Post-id to thread-component index. 'slicePosts' 'ByThread' already
+-- groups every post by its thread root; flattening it into a @Map@ turns
+-- each READY component lookup from a whole-log re-slice into a single
+-- logarithmic lookup, which is what keeps @bus ready@ linear on long logs.
+componentIndex :: [TimedPost] -> Map.Map Natural [TimedPost]
+componentIndex posts =
+  Map.fromList [(stamp (snd p), vs) | (_, vs) <- slicePosts ByThread posts, p <- vs]
+
+taskOwner :: Protocol -> TimedPost -> [TimedPost] -> Maybe Name
+taskOwner protocol task component =
+  case to (wirePost task) of
+    [assignee] -> Just assignee
+    [] -> listToMaybe [author | reply <- component, hasPostKind protocol Claim (post (wirePost reply)), author <- from (wirePost reply)]
+    _ -> Nothing
+
+taskComplete :: Protocol -> Maybe Name -> [TimedPost] -> Bool
+taskComplete protocol owner component =
+  maybe False (\name -> any (\reply -> hasPostKind protocol Done (post (wirePost reply)) && name `elem` from (wirePost reply)) component) owner
+
+isRootTask :: Protocol -> TimedPost -> Bool
+isRootTask protocol stored = null (edge (wirePost stored)) && hasPostKind protocol Task (post (wirePost stored))
+
+-- | The thread view: the connected component of the given id under the
+-- schema's @edge@ field. Roots carry
+-- @edge = []@, replies cite their ancestors, so the root of a post is the least
+-- ancestor present in the log — the same walk FreeAgent.Post.Flow uses to slice by
+-- thread.
+runThreadView :: [TimedPost] -> Natural -> Depth -> IO ()
+runThreadView posts tid depth =
+  case [vs | (_, vs) <- slicePosts ByThread posts, any ((== tid) . stamp . snd) vs] of
+    (vs : _) -> traverse_ (TIO.putStrLn . renderWirePost depth) (sortOn (stamp . snd) vs)
+    [] -> do
+      TIO.putStrLn ("🔴 no post with id " <> T.pack (show tid))
+      exitFailure
+
+-- | Render a stored post at a cascade depth: the route, the line, the
+-- verbatim frame.
+renderWirePost :: Depth -> TimedPost -> Text
+renderWirePost = renderWirePostWith (const "")
+
+-- | 'renderWirePost' with a per-name label appended to the names of the head
+-- line. The label is evidence for a reader — this name is a person, not a
+-- seat — and it never reaches depth 2, which is the log's own frame.
+--
+-- The label annotates names the row already carries; it adds, removes and
+-- reorders nothing, so a view's rows are the same rows with or without it.
+renderWirePostWith :: (Name -> Text) -> Depth -> TimedPost -> Text
+renderWirePostWith label (Depth d) stored
+  | d <= 0 = headLine
+  | d == 1 = headLine <> " " <> excerpt
+  | otherwise = encodeRow stored
+  where
+    p = wirePost stored
+    headLine = pid <> " " <> T.intercalate "," (map mark (from p)) <> "→" <> route
+    pid = T.pack (show (stamp (snd stored)))
+    route = case to p of
+      [] -> "public"
+      ns -> T.intercalate "," (map mark ns)
+    mark n = n <> label n
+    excerpt = T.take 72 (T.takeWhile (/= '\n') (T.strip (post p)))
+
+-- ---------------------------------------------------------------------------
+-- cursor
+-- ---------------------------------------------------------------------------
+
+runCursorGet :: FilePath -> Text -> IO ()
+runCursorGet root name = do
+  pid <- readCursor root name
+  TIO.putStrLn (T.pack (show pid))
+
+runCursorSet :: FilePath -> Text -> Natural -> IO ()
+runCursorSet root name pid = writeCursor root name pid
+
+-- ---------------------------------------------------------------------------
+-- status
+-- ---------------------------------------------------------------------------
+
+-- | An idle seat parks: 🟡 past this many seconds of silence. Below it
+-- silence still reads as readiness; past it, as storage.
+idleParkedAfter :: NominalDiffTime
+idleParkedAfter = 3600
+
+pidAlive :: CPid -> IO (Maybe Bool)
+pidAlive pid = do
+  result <- try @IOException (signalProcess nullSignal pid)
+  pure $ case result of
+    Right () -> Just True
+    Left e
+      | isDoesNotExistError e -> Just False
+      | isPermissionError e -> Just True
+      | otherwise -> Nothing
+
+data SeatCircle = CircleWorking | CircleReady | CircleParked | CircleCrashed | CircleRetired | CircleNonFab
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+circleGlyph :: SeatCircle -> Text
+circleGlyph = \case
+  CircleWorking -> "🟣"
+  CircleReady -> "🟢"
+  CircleParked -> "🟡"
+  CircleCrashed -> "🔴"
+  CircleRetired -> "⚫"
+  CircleNonFab -> "⚪"
+
+-- | Classify the current fab presence. White means non-fab: there is no
+-- heartbeat, or a stale heartbeat has no process evidence. Explicit death is
+-- retired, while a dead pid without that marker is crashed.
+seatCircle :: NominalDiffTime -> UTCTime -> Maybe Heartbeat -> IO SeatCircle
+seatCircle _ _ Nothing = pure CircleNonFab
+seatCircle _ _ (Just (Dead, _, _)) = pure CircleRetired
+seatCircle threshold now (Just (st, ts, mpid)) = do
+  alive <- maybe (pure Nothing) pidAlive mpid
+  let age = diffUTCTime now ts
+      stale = age > threshold
+      circle
+        | alive == Just False = CircleCrashed
+        | st == Working && alive == Just True = CircleWorking
+        | (st == Wake || st == Idle) && alive == Just True =
+            if age > idleParkedAfter then CircleParked else CircleReady
+        | stale = CircleNonFab
+        | otherwise = case st of
+            Wake -> CircleReady
+            Idle -> CircleReady
+            Working -> CircleWorking
+  pure circle
+
+data StatusRow = StatusRow
+  { statusName :: Name,
+    statusCircle :: SeatCircle,
+    statusUnread :: Int,
+    statusCursor :: Maybe Natural,
+    statusHeartbeat :: Maybe Heartbeat,
+    statusLast :: Maybe (TimedPost)
+  }
+
+data StatusSnapshot = StatusSnapshot
+  { snapshotLast :: Maybe (TimedPost),
+    snapshotRows :: [StatusRow]
+  }
+
+-- | Read the one status model: circle membership, directed unread mail, and
+-- last posts. A missing cursor has the same meaning as in 'runInbox': every
+-- addressed post is unread. Reading status never advances a cursor.
+readStatus :: FilePath -> NominalDiffTime -> IO StatusSnapshot
+readStatus root threshold = do
+  requireBus root
+  posts <- loadPosts (root </> "log.jsonl")
+  now <- getCurrentTime
+  entries <- listDirectory root
+  let cursorNames = sort [T.pack (drop (length (".cursor-" :: String)) e) | e <- entries, ".cursor-" `isPrefixOf` e]
+      hbNames = sort [T.pack (drop (length (".hb-" :: String)) e) | e <- entries, ".hb-" `isPrefixOf` e]
+  humans <- humanNames root
+  rows <- traverse (statusRow now posts) ((Set.toList . Set.fromList) (hbNames ++ cursorNames ++ humans ++ participants posts))
+  pure
+    StatusSnapshot
+      { snapshotLast = listToMaybe (sortOn (Down . stamp . snd) posts),
+        snapshotRows = rows
+      }
+  where
+    statusRow now posts n = do
+      mcursor <- cursorIfExists n
+      mhb <- readHeartbeat root n
+      circle <- seatCircle threshold now mhb
+      let mailCursor = fromMaybe 0 mcursor
+          unread = length [() | s <- posts, stamp (snd s) >= mailCursor, deliversTo (snd s) [n]]
+      pure
+        StatusRow
+          { statusName = n,
+            statusCircle = circle,
+            statusUnread = unread,
+            statusCursor = mcursor,
+            statusHeartbeat = mhb,
+            statusLast = lastFor n posts
+          }
+
+    cursorIfExists n = do
+      let p = root </> (".cursor-" <> T.unpack n)
+      found <- doesFileExist p
+      if found then Just <$> readCursorAll root n else pure Nothing
+
+    lastFor n posts =
+      listToMaybe $
+        sortOn (Down . stamp . snd) $
+          [s | s <- posts, n `elem` from (wirePost s) || n `elem` to (wirePost s)]
+
+    participants posts =
+      (Set.toList . Set.fromList)
+        ( concatMap (from . wirePost) posts
+            ++ concatMap (to . wirePost) posts
+        )
+
+renderStatus :: Depth -> StatusSnapshot -> Text
+renderStatus (Depth d) snapshot =
+  T.intercalate "\n" (statusHeader (snapshotLast snapshot) rows : body) <> "\n"
+  where
+    rows = snapshotRows snapshot
+    body
+      | d <= 0 = []
+      | otherwise = concatMap (renderStatusRow d) rows
+
+statusHeader :: Maybe (TimedPost) -> [StatusRow] -> Text
+statusHeader mlast rows =
+  T.intercalate " " (counts <> ["| " <> lastText])
+  where
+    counts =
+      [ circleGlyph c <> " " <> T.pack (show (length members))
+      | c <- [minBound .. maxBound],
+        let members = filter ((== c) . statusCircle) rows,
+        not (null members)
+      ]
+    lastText = case mlast of
+      Nothing -> "last —"
+      Just s -> "last [#" <> T.pack (show (stamp (snd s))) <> "]"
+
+renderStatusRow :: Int -> StatusRow -> [Text]
+renderStatusRow d row =
+  (circleGlyph (statusCircle row) <> " " <> statusLine row) : (if d >= 2 then statusEvidence row else [])
+
+statusLine :: StatusRow -> Text
+statusLine row =
+  statusName row
+    <> " ("
+    <> T.pack (show (statusUnread row))
+    <> ") "
+    <> maybe "no posts" (\s -> "post [#" <> T.pack (show (stamp (snd s))) <> "]") (statusLast row)
+
+statusEvidence :: StatusRow -> [Text]
+statusEvidence row =
+  maybe [] heartbeatEvidence (statusHeartbeat row)
+    <> ["    cursor: " <> maybe "—" (T.pack . show) (statusCursor row)]
+    <> maybe [] (\s -> ["    log: " <> encodeRow s]) (statusLast row)
+  where
+    heartbeatEvidence (st, ts, mpid) =
+      [ "    hb: "
+          <> hbText st
+          <> " "
+          <> T.pack (iso8601Show ts)
+          <> " pid="
+          <> maybe "legacy" (T.pack . show) mpid
+      ]
+
+-- | Print the unified status snapshot. Depth 0 is the census, depth 1 adds
+-- seat rows, and depth 2 adds the heartbeat, cursor, and last-post evidence.
+runStatus :: FilePath -> NominalDiffTime -> Depth -> IO ()
+runStatus root threshold depth = do
+  snapshot <- readStatus root threshold
+  TIO.putStr (renderStatus depth snapshot)

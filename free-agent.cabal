@@ -47,28 +47,28 @@ library
   default-language: GHC2024
   hs-source-dirs: src
   exposed-modules:
-    Free.Agent.Acp
-    Free.Agent.Activity
-    Free.Agent.Agent
-    Free.Agent.Backend
-    Free.Agent.Bus
-    Free.Agent.Bus.Cli
-    Free.Agent.Bus.File
-    Free.Agent.Bus.Heartbeat
-    Free.Agent.Cli
-    Free.Agent.Cli.Config
-    Free.Agent.Flow
-    Free.Agent.Gateway
-    Free.Agent.Host
-    Free.Agent.Mark
-    Free.Agent.Name
-    Free.Agent.Protocol
-    Free.Agent.Refresh
-    Free.Agent.Seat.Backend
-    Free.Agent.Seat.Runtime
-    Free.Agent.StdPorts
-    Free.Agent.Usage
-    Free.Agent.Wake
+    FreeAgent.Backend.Acp
+    FreeAgent.Backend.Activity
+    FreeAgent.Agent
+    FreeAgent.Backend
+    FreeAgent.Protocol.Bus
+    FreeAgent.Cli.Bus
+    FreeAgent.Protocol.BusFile
+    FreeAgent.Protocol.Heartbeat
+    FreeAgent.Backend.Cli
+    FreeAgent.Cli.Config
+    FreeAgent.Post.Flow
+    FreeAgent.Backend.Gateway
+    FreeAgent.Host
+    FreeAgent.Protocol.Mark
+    FreeAgent.Post.Name
+    FreeAgent.Protocol
+    FreeAgent.Protocol.Refresh
+    FreeAgent.Protocol.Quiesce
+    FreeAgent.Protocol.Runtime
+    FreeAgent.Backend.StdPorts
+    FreeAgent.Backend.Usage
+    FreeAgent.Protocol.Wake
 
   build-depends:
     base >=4.20 && <5,
@@ -101,19 +101,23 @@ executable free-agent-axioma
   main-is: axioma.hs
   ghc-options: -threaded
   other-modules:
-    Axioma.Acp
-    Axioma.Bus
-    Axioma.Flow
-    Axioma.Halt
-    Axioma.Interrupt
-    Axioma.Lifecycle
-    Axioma.Meeting
-    Axioma.Ports
-    Axioma.Quiesce
-    Axioma.Refresh
-    Axioma.Seat
+    Axioma.Agent
+    Axioma.Agent.Host
+    Axioma.Backend.Acp
+    Axioma.Backend.Activity
+    Axioma.Backend.Cli
+    Axioma.Backend.StdPorts
+    Axioma.Backend.Usage
+    Axioma.Cli.Bus
+    Axioma.Post.Flow
+    Axioma.Protocol
+    Axioma.Protocol.Bus
+    Axioma.Protocol.BusFile
+    Axioma.Protocol.Heartbeat
+    Axioma.Protocol.Mark
+    Axioma.Protocol.Quiesce
+    Axioma.Protocol.Refresh
     Axioma.Test
-    Axioma.Usage
 
   build-depends:
     async >=2.2 && <2.3,

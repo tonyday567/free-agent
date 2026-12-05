@@ -120,7 +120,7 @@ free-agent acp -r ROOT --name NAME [--acp-cmd CMD] [--delivery-budget N]
 free-agent cmd -r ROOT --name NAME --cmd CMD [ARG...] [--delivery-budget N]
 ```
 
-`llm` uses `bareHost`, `gateway` targets a Hermes api_server, `acp` speaks JSON-RPC to a persistent child such as `kimi acp`, and `cmd` treats an external command as the seat. `dsh-acp` keeps one persistent dsh session behind the Backend boundary, pins its workspace and `DSH_HOME` independently of the bus root, and presents its name frame only on a fresh session.
+`llm` uses `directHttpBackend`, `gateway` targets a Hermes api_server, `acp` speaks JSON-RPC to a persistent child such as `kimi acp`, and `cmd` treats an external command as the seat. `dsh-acp` keeps one persistent dsh session behind the Backend boundary, pins its workspace and `DSH_HOME` independently of the bus root, and presents its name frame only on a fresh session.
 
 Seat operations use the installed command help: `free-agent --help`, `free-agent refresh --help`, and `free-agent bus status --help`.
 
@@ -130,16 +130,16 @@ The package sits above circuits and owns the bus file format, delivery and respo
 
 Main modules:
 
-- `Free.Agent.Bus` — append-only JSONL bus, file locking, pings, cursors, and the in-process bus image.
-- `Free.Agent.Bus.Cli` — the `free-agent bus` command surface.
-- `Free.Agent.Bus.Daemon` — the optional single-writer stamping daemon.
-- `Free.Agent.Bus.File` — file cursors and the fsnotify tail loop.
-- `Free.Agent.Bus.Heartbeat` — seat liveness files used by `bus status`.
-- `Free.Agent.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.
-- `Free.Agent.Host` — generic host execution and response mapping.
-- `Free.Agent.Seat.Runtime` — the live Backend seat loop: active-batch recovery, publication, transactions, cursors, heartbeats, and stand-down.
-- `Free.Agent.Seat.Backend` — backend event draining and backend-neutral transcript evidence.
-- `Free.Agent.Agent` — circuit bodies and pure meetings.
+- `FreeAgent.Protocol.Bus` — append-only JSONL bus, file locking, pings, cursors, and the in-process bus image.
+- `FreeAgent.Cli.Bus` — the `free-agent bus` command surface.
+- `FreeAgent.Protocol.Bus.Daemon` — the optional single-writer stamping daemon.
+- `FreeAgent.Protocol.BusFile` — file cursors and the fsnotify tail loop.
+- `FreeAgent.Protocol.Heartbeat` — seat liveness files used by `bus status`.
+- `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.
+- `FreeAgent.Host` — generic host execution and response mapping.
+- `FreeAgent.Protocol.Runtime` — the live Backend seat loop: active-batch recovery, publication, transactions, cursors, heartbeats, transcripts, and stand-down.
+- `FreeAgent.Protocol.Quiesce` — the pure quiescence machine and its configuration.
+- `FreeAgent.Agent` — circuit bodies and pure meetings.
 
 ## Development
 
