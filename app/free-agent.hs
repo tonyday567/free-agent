@@ -33,7 +33,7 @@ import FreeAgent.Backend.Usage (readHermesUsage, readUsageIdentity, renderUsageI
 import FreeAgent.Cli.Bus (BusCommand, Depth (..), busParser, depthOpt, runBusCommand, runStatus)
 import FreeAgent.Cli.Config
   ( AcpCliConfig (..),
-    Backend (..),
+    BackendConfig (..),
     CommandConfig (..),
     DshAcpConfig (..),
     DshConfig (..),
@@ -69,7 +69,7 @@ import System.Process (spawnProcess, waitForProcess)
 -- ---------------------------------------------------------------------------
 
 data Command
-  = AgentCmd Int (Maybe [Name]) Backend
+  = AgentCmd Int (Maybe [Name]) BackendConfig
   | BusCmd BusCommand
   | StatusCmd FilePath (Maybe NominalDiffTime) Depth
   | UsageCmd HermesUsageSource
@@ -290,7 +290,7 @@ main = do
     RefreshCmd budget threshold wakeFrom cfg -> runRefreshSupervisor budget threshold wakeFrom cfg
     RefreshChildCmd budget threshold note wakeFrom cfg -> runHermesAuto (Just threshold) note budget wakeFrom cfg
 
-runBackend :: Int -> Maybe [Name] -> Backend -> IO ()
+runBackend :: Int -> Maybe [Name] -> BackendConfig -> IO ()
 runBackend budget wakeFrom (BackendHermes cfg) = runHermes budget wakeFrom cfg
 runBackend budget wakeFrom (BackendKimi cfg) = runKimi budget wakeFrom cfg
 runBackend budget wakeFrom (BackendDsh cfg) = runDsh budget wakeFrom cfg

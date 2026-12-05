@@ -2,7 +2,7 @@
 
 -- | CLI configuration types and parsers for the unified @free-agent@ executable.
 module FreeAgent.Cli.Config
-  ( Backend (..),
+  ( BackendConfig (..),
     HermesConfig (..),
     KimiConfig (..),
     DshConfig (..),
@@ -40,7 +40,7 @@ import Options.Applicative
 -- Backend sum type
 -- ---------------------------------------------------------------------------
 
-data Backend
+data BackendConfig
   = BackendHermes HermesConfig
   | BackendKimi KimiConfig
   | BackendDsh DshConfig
