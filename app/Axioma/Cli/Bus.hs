@@ -13,13 +13,13 @@ import Circuit.Post (Post (..), deliversTo, pendingPost)
 import Control.Exception (SomeException, bracket, evaluate, try)
 import Control.Monad (when)
 import Data.Either (isLeft)
-import Data.Maybe (mapMaybe)
+import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, getCurrentTime, parseTimeM)
 import Data.Time.Format.ISO8601 (iso8601Show)
-import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyEdgeFlag, busParser, checkEdgeId, readyPosts, readyWarnings, runBusCommand, runStatus, seatCircle)
+import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyEdgeFlag, busParser, checkEdgeId, readyPosts, readyWarnings, runBusCommand, runStatus, seatCircle, threadComponents)
 import FreeAgent.Protocol (defaultProtocol)
 import FreeAgent.Protocol.Bus (postLocal, readFileStrict)
 import FreeAgent.Protocol.BusFile (readCursor, writeCursor)
@@ -323,6 +323,32 @@ cliBusTopic verbosity = do
         _ -> False
     pure [belowCheck, aboveCheck]
 
+  when (verbosity == Axioms) $ putStrLn "bus thread components"
+  threadChecks <- do
+    let stored i ancestors = case parseTimeText "2026-10-28T00:00:00" of
+          Just ts -> (ts, Post i ["moka"] [] ancestors "cycle fixture")
+          Nothing -> error "bad thread-cycle fixture timestamp"
+        cyclePosts =
+          [ stored 1 [2],
+            stored 2 [3],
+            stored 3 [2],
+            stored 7 [],
+            stored 8 [7],
+            stored 9 [9]
+          ]
+        unresolvedPosts = [stored 101 [91], stored 113 [91]]
+        componentIds posts pid =
+          maybe [] (map (stamp . snd)) $
+            listToMaybe [vs | vs <- threadComponents posts, any ((== pid) . stamp . snd) vs]
+        cycleIds = componentIds cyclePosts
+    sequence
+      [ checkV verbosity "a two-post ancestry cycle keeps its child in one component" (cycleIds 1 == [3, 2, 1]),
+        checkV verbosity "ordinary ancestry still resolves to its root" (cycleIds 8 == [8, 7]),
+        checkV verbosity "a self-ancestor is its own root" (cycleIds 9 == [9]),
+        checkV verbosity "thread grouping accounts for every cyclic and ordinary post" (length (threadComponents cyclePosts) == 3),
+        checkV verbosity "a missing parent still forms a stable group" (componentIds unresolvedPosts 101 == [113, 101])
+      ]
+
   when (verbosity == Axioms) $ putStrLn "bus post --edge"
   flagChecks <- do
     root <- tempRoot "free-agent-post-flags"
@@ -395,4 +421,4 @@ cliBusTopic verbosity = do
           && to (applyEdgeFlag [4, 5] jsonPost) == ["old"]
     removePathForcibly root
     pure (parseChecks <> [edgeCheck, deliveryCheck, validationCheck, untouchedCheck, audienceCheck])
-  pure (concat [decodeChecks, heartbeatChecks, statusChecks, readyChecks, conflictChecks, ancestryChecks, distanceChecks, flagChecks])
+  pure (concat [decodeChecks, heartbeatChecks, statusChecks, readyChecks, conflictChecks, ancestryChecks, distanceChecks, threadChecks, flagChecks])

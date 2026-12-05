@@ -57,6 +57,7 @@ module FreeAgent.Cli.Bus
     runBusCommand,
     runStatus,
     seatCircle,
+    threadComponents,
   )
 where
 
@@ -67,10 +68,10 @@ import Control.Exception (IOException, SomeException, displayException, try)
 import Control.Monad (forM_, unless, when)
 import Data.Char (isAlphaNum)
 import Data.Foldable (traverse_)
-import Data.List (isPrefixOf, sort, sortOn)
+import Data.List (isPrefixOf, minimumBy, sort, sortOn)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, listToMaybe)
-import Data.Ord (Down (..))
+import Data.Ord (Down (..), comparing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -80,7 +81,6 @@ import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import FreeAgent.Agent (Name)
 import FreeAgent.Cli.Config (rootOpt)
-import FreeAgent.Post.Flow (SliceMode (..), slicePosts)
 import FreeAgent.Protocol (BlockLink (..), PostKind (..), Protocol, hasPostKind, kindWord, parseBlockLink, parsePostKind)
 import FreeAgent.Protocol.Bus (postLocal, readLogStrict, readSince)
 import FreeAgent.Protocol.BusFile (Flow (Continue), Human (..), attachHuman, humanNames, readCursor, readCursorAll, readHuman, removeHuman, tailLog, writeCursor)
@@ -754,13 +754,34 @@ componentOf index task =
     Just vs -> sortOn (stamp . snd) vs
     Nothing -> [task]
 
--- | Post-id to thread-component index. 'slicePosts' 'ByThread' already
--- groups every post by its thread root; flattening it into a @Map@ turns
--- each READY component lookup from a whole-log re-slice into a single
--- logarithmic lookup, which is what keeps @bus ready@ linear on long logs.
+data ThreadRoot = ResolvedRoot Natural | UnresolvedParent Natural
+  deriving (Eq, Ord)
+
+-- | Group posts by the existing least-resolved-parent thread rule.
+threadComponents :: [TimedPost] -> [[TimedPost]]
+threadComponents posts = Map.elems groups
+  where
+    frameId = stamp . snd
+    rows = Map.fromListWith (flip (++)) [(frameId p, [p]) | p <- posts]
+    uniqueParent pid = case Map.lookup pid rows of
+      Just [p] -> Just p
+      _ -> Nothing
+    rootOf = go []
+      where
+        go seen p
+          | p `elem` seen =
+              ResolvedRoot (minimum (frameId p : map frameId (takeWhile (/= p) seen)))
+          | otherwise = case edge (snd p) of
+              [] -> ResolvedRoot (frameId p)
+              citations -> case [parent | cited <- citations, Just parent <- [uniqueParent cited]] of
+                [] -> UnresolvedParent (minimum citations)
+                parents -> go (p : seen) (minimumBy (comparing frameId) parents)
+    groups = Map.fromListWith (++) [(rootOf p, [p]) | p <- posts]
+
+-- | Post-id to thread-component index for READY.
 componentIndex :: [TimedPost] -> Map.Map Natural [TimedPost]
 componentIndex posts =
-  Map.fromList [(stamp (snd p), vs) | (_, vs) <- slicePosts ByThread posts, p <- vs]
+  Map.fromList [(stamp (snd p), vs) | vs <- threadComponents posts, p <- vs]
 
 taskOwner :: Protocol -> TimedPost -> [TimedPost] -> Maybe Name
 taskOwner protocol task component =
@@ -776,14 +797,10 @@ taskComplete protocol owner component =
 isRootTask :: Protocol -> TimedPost -> Bool
 isRootTask protocol stored = null (edge (wirePost stored)) && hasPostKind protocol Task (post (wirePost stored))
 
--- | The thread view: the connected component of the given id under the
--- schema's @edge@ field. Roots carry
--- @edge = []@, replies cite their ancestors, so the root of a post is the least
--- ancestor present in the log — the same walk FreeAgent.Post.Flow uses to slice by
--- thread.
+-- | Print the group selected by the least-resolved-parent thread rule.
 runThreadView :: [TimedPost] -> Natural -> Depth -> IO ()
 runThreadView posts tid depth =
-  case [vs | (_, vs) <- slicePosts ByThread posts, any ((== tid) . stamp . snd) vs] of
+  case [vs | vs <- threadComponents posts, any ((== tid) . stamp . snd) vs] of
     (vs : _) -> traverse_ (TIO.putStrLn . renderWirePost depth) (sortOn (stamp . snd) vs)
     [] -> do
       TIO.putStrLn ("🔴 no post with id " <> T.pack (show tid))
