@@ -21,7 +21,7 @@ import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, getCurrentTime, parseTimeM)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Free.Agent.Bus (decodeLogStrict, initialiseStamper, postLocal, readFileStrict, readLogStrict, stamperBody, stamperGraph)
-import Free.Agent.Bus.Cli (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyThreadFlag, busParser, checkThreadId, readyPosts, readyWarnings, runBusCommand, runStatus, seatCircle)
+import Free.Agent.Bus.Cli (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyEdgeFlag, busParser, checkEdgeId, readyPosts, readyWarnings, runBusCommand, runStatus, seatCircle)
 import Free.Agent.Bus.File (readCursor, writeCursor)
 import Free.Agent.Bus.Heartbeat (HbState (..), hbPath, parseHb, readHeartbeat, writeHeartbeat)
 import Free.Agent.Protocol (Protocol (..), defaultProtocol)
@@ -82,8 +82,8 @@ busTopic = do
   -------------------------------------------------------------------------
   putStrLn "bus malformed-row decode"
   do
-    let line0 = "{\"id\":0,\"ts\":\"2026-11-12T05:00:00\",\"from\":\"a\",\"to\":[\"b\"],\"thread\":[],\"body\":\"hi\"}\n"
-        bad = "{\"id\":1,\"ts\":\"2026-08-07T01:01:14.369092+00:00\",\"from\":\"a\",\"to\":[\"b\"],\"thread\":[],\"body\":\"x\"}\n"
+    let line0 = "{\"id\":0,\"ts\":\"2026-11-12T05:00:00\",\"from\":\"a\",\"to\":[\"b\"],\"edge\":[],\"post\":\"hi\"}\n"
+        bad = "{\"id\":1,\"ts\":\"2026-08-07T01:01:14.369092+00:00\",\"from\":\"a\",\"to\":[\"b\"],\"edge\":[],\"post\":\"x\"}\n"
     assert "a clean log decodes as one post" $
       case decodeLogStrict line0 of
         Right [_] -> True
@@ -98,7 +98,7 @@ busTopic = do
     -- The CLI refuses loudly: a malformed row exits non-zero rather than
     -- masquerading as an empty inbox (the B12 failure the probe showed).
     cliRoot <- tempRoot "free-agent-b12-cli"
-    TIO.writeFile (cliRoot </> "log.jsonl") ("{\"id\":0,\"ts\":\"BROKEN\",\"from\":\"a\",\"to\":[\"b\"],\"thread\":[],\"body\":\"x\"}\n")
+    TIO.writeFile (cliRoot </> "log.jsonl") ("{\"id\":0,\"ts\":\"BROKEN\",\"from\":\"a\",\"to\":[\"b\"],\"edge\":[],\"post\":\"x\"}\n")
     refused <- try @SomeException (runBusCommand defaultProtocol (ReadCommand cliRoot ["b"] (Just (SinceId 0)) Nothing (Depth 2)))
     assert "a malformed row makes bus read exit non-zero" (isLeft refused)
     removePathForcibly cliRoot
@@ -324,7 +324,7 @@ busTopic = do
         namesPostAndOffer warning =
           "post 31" `T.isInfixOf` warning
             && "offer 30" `T.isInfixOf` warning
-            && "--thread 30" `T.isInfixOf` warning
+            && "--edge 30" `T.isInfixOf` warning
     assert "an inside CLAIM removes its offer from READY" $
       readyIds [offer, claimInside] == []
     assert "an outside CLAIM leaves its offer READY" $
@@ -348,19 +348,19 @@ busTopic = do
         [warning] ->
           "post 34" `T.isInfixOf` warning
             && "offer 30" `T.isInfixOf` warning
-            && "--thread 30" `T.isInfixOf` warning
+            && "--edge 30" `T.isInfixOf` warning
         _ -> False
     assert "an addressed outside CLAIM is a claim, not a silent no-op" $
       case readyWarnings defaultProtocol [offer, stored 36 "mucho" ["moka"] [] "@moka: CLAIM · parcel alpha"] of
         [warning] ->
           "post 36" `T.isInfixOf` warning
             && "offer 30" `T.isInfixOf` warning
-            && "--thread 30" `T.isInfixOf` warning
+            && "--edge 30" `T.isInfixOf` warning
         _ -> False
     assert "the READY remedy names a command the same build has" $
       case readyWarnings defaultProtocol [offer, claimOutside] of
         [warning] ->
-          "bus post --from mucho --thread 30 --body CLAIM" `T.isInfixOf` warning
+          "bus post --from mucho --edge 30 --post CLAIM" `T.isInfixOf` warning
             && not ("bus say" `T.isInfixOf` warning)
         _ -> False
     assert "the READY remedy says where to stand, since the default root is bus/ beneath the free-agent home" $
@@ -397,56 +397,66 @@ busTopic = do
             _ -> False
         _ -> False
 
-  putStrLn "bus post --thread"
+  putStrLn "bus post --edge"
   do
     root <- tempRoot "free-agent-post-flags"
     _ <- postLocal root (pendingPost ["human"] ["seat"] "parent")
     let parseFlags = execParserPure defaultPrefs (info (busParser defaultProtocol) mempty)
-    assert "post --thread reaches the command record" $
-      case parseFlags ["post", "--root", root, "--from", "seat", "--body", "reply", "--thread", "0"] of
-        Success (PostCommand _ (Just "seat") _ (Just "reply") (Just 0)) -> True
+    assert "post --edge reaches the command record" $
+      case parseFlags ["post", "--root", root, "--from", "seat", "--post", "reply", "--edge", "0"] of
+        Success (PostCommand _ (Just "seat") _ (Just "reply") [0]) -> True
         _ -> False
-    assert "post without --thread stays a root" $
-      case parseFlags ["post", "--root", root, "--from", "seat", "--body", "reply"] of
-        Success (PostCommand _ _ _ _ Nothing) -> True
+    assert "post accepts repeated --edge flags" $
+      case parseFlags ["post", "--root", root, "--from", "seat", "--post", "reply", "--edge", "0", "--edge", "1"] of
+        Success (PostCommand _ _ _ _ [0, 1]) -> True
+        _ -> False
+    assert "post without --edge stays a root" $
+      case parseFlags ["post", "--root", root, "--from", "seat", "--post", "reply"] of
+        Success (PostCommand _ _ _ _ []) -> True
         _ -> False
     assert "post rejects the removed --channel flag" $
-      case parseFlags ["post", "--root", root, "--from", "seat", "--body", "reply", "--channel", "ops"] of
+      case parseFlags ["post", "--root", root, "--from", "seat", "--post", "reply", "--channel", "ops"] of
         Failure _ -> True
         _ -> False
+    assert "post rejects the removed --body and --thread flags" $
+      case ( parseFlags ["post", "--root", root, "--from", "seat", "--body", "reply"],
+             parseFlags ["post", "--root", root, "--from", "seat", "--post", "reply", "--thread", "0"]
+           ) of
+        (Failure _, Failure _) -> True
+        _ -> False
     -- `bus say` was removed: post is the surviving command, and it takes the
-    -- piped body say used to take (the parser allows --from with no --body).
+    -- piped content say used to take (the parser allows --from with no --post).
     assert "bus say is gone from the interface" $
       case parseFlags ["say", "--root", root, "--from", "seat", "--to", "human", "hello"] of
         Failure _ -> True
         _ -> False
-    assert "post accepts --from with no --body, which is the piped-body form" $
+    assert "post accepts --from with no --post, which is the piped-content form" $
       case parseFlags ["post", "--root", root, "--from", "seat", "--to", "human"] of
-        Success (PostCommand _ (Just "seat") ["human"] Nothing Nothing) -> True
+        Success (PostCommand _ (Just "seat") ["human"] Nothing []) -> True
         _ -> False
-    assert "post --help names --thread and not --channel" $
+    assert "post --help names --post and --edge without the removed flags" $
       case parseFlags ["post", "--help"] of
         Failure f ->
-          let (msg, _) = renderFailure f "free-agent"
-           in "--thread" `T.isInfixOf` T.pack msg && not ("--channel" `T.isInfixOf` T.pack msg)
+          let msg = T.pack (fst (renderFailure f "free-agent"))
+           in all (`T.isInfixOf` msg) ["--post", "--edge"]
+                && all (not . (`T.isInfixOf` msg)) ["--channel", "--body", "--thread"]
         _ -> False
-    runBusCommand defaultProtocol (PostCommand root (Just "seat") ["ops"] (Just "reply") (Just 0))
+    runBusCommand defaultProtocol (PostCommand root (Just "seat") ["ops"] (Just "reply") [0])
     content <- TIO.readFile (root </> "log.jsonl")
     let landed = map snd (mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content))
         replyPost = last landed
-    assert "post --thread stores one ancestry edge to the named post" $
+    assert "post --edge stores one ancestry edge to the named post" $
       edge replyPost == [0]
     assert "post delivers to its audience and not to its sender" $
       deliversTo replyPost ["ops"] && not (deliversTo replyPost ["seat"])
-    -- One rule for every post: the parent must exist.
-    present <- checkThreadId root 0
-    missing <- checkThreadId root 99
-    assert "the shared --thread rule accepts an existing id and refuses a typo" $
+    present <- checkEdgeId root 0
+    missing <- checkEdgeId root 99
+    assert "the shared --edge rule accepts an existing id and refuses a typo" $
       present == Right () && case missing of Left _ -> True; Right _ -> False
-    let jsonPost = pendingPost ["a"] ["old"] "body" 0 :: Post Natural [] Text Text
-    assert "no thread flag leaves a JSON post untouched" $
-      applyThreadFlag Nothing jsonPost == jsonPost
-    assert "a thread flag sets one edge without changing the audience" $
-      edge (applyThreadFlag (Just 4) jsonPost) == [4]
-        && to (applyThreadFlag (Just 4) jsonPost) == ["old"]
+    let jsonPost = pendingPost ["a"] ["old"] "content" 0 :: Post Natural [] Text Text
+    assert "no edge flag leaves a JSON post untouched" $
+      applyEdgeFlag [] jsonPost == jsonPost
+    assert "an edge flag sets ancestry without changing the audience" $
+      edge (applyEdgeFlag [4, 5] jsonPost) == [4, 5]
+        && to (applyEdgeFlag [4, 5] jsonPost) == ["old"]
     removePathForcibly root

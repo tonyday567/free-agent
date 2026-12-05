@@ -6,9 +6,9 @@
 --
 -- Subcommands:
 --
---   post [ROOT] [--from NAME] [--to NAME]... [--body TEXT]
+--   post [ROOT] [--from NAME] [--to NAME]... [--post TEXT] [--edge ID]...
 --   watch [ROOT] NAME [NAME...]
---   read [ROOT] [NAME...] [--since ID | --cursor NAME] [--thread ID] [--depth 0|1|2]
+--   read [ROOT] [NAME...] [--since ID | --cursor NAME] [--edge ID] [--depth 0|1|2]
 --   inbox [ROOT] NAME [--mark-read] [--depth 0|1|2]
 --   quarantined [ROOT] NAME
 --   admit [ROOT] NAME ID...
@@ -19,7 +19,7 @@
 --   cursor [ROOT] set NAME ID
 --   status [ROOT] [--threshold SECS] [--depth 0|1|2]
 --
--- @post@ is the only posting command: the body is @--body TEXT@ or piped on
+-- @post@ is the only posting command: the content is @--post TEXT@ or piped on
 -- stdin with @--from@, and a whole post line on stdin is the JSON mode where
 -- the caller states its own ancestry. Recipients are named by repeatable @--to@.
 --
@@ -48,9 +48,9 @@ module Free.Agent.Bus.Cli
     Since (..),
     Depth (..),
     SeatCircle (..),
-    applyThreadFlag,
+    applyEdgeFlag,
     busParser,
-    checkThreadId,
+    checkEdgeId,
     depthOpt,
     readyPosts,
     readyWarnings,
@@ -60,8 +60,8 @@ module Free.Agent.Bus.Cli
   )
 where
 
-import Circuit.Parser.Framing (TimedPost, encodeRow)
-import Circuit.Parser.Json (Json (..), decodeJson)
+import Circuit.Parser.Framing (TimedPost, decodePendingPost, encodeRow)
+import Circuit.Parser.Json (decodeJson)
 import Circuit.Post (PendingPost, Post (..), deliversTo, pendingPost)
 import Control.Exception (IOException, SomeException, displayException, try)
 import Control.Monad (forM_, unless, when)
@@ -71,7 +71,6 @@ import Data.List (isPrefixOf, sort, sortOn)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Ord (Down (..))
-import Data.Scientific (base10Exponent, coefficient)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -79,7 +78,6 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
-import Data.Vector qualified as V
 import Free.Agent.Agent (Name)
 import Free.Agent.Bus (postLocal, readLogStrict, readSince)
 import Free.Agent.Bus.File (Flow (Continue), Human (..), attachHuman, humanNames, readCursor, readCursorAll, readHuman, removeHuman, tailLog, writeCursor)
@@ -110,7 +108,7 @@ data Since = SinceId Natural | SinceCursor Text
   deriving (Show)
 
 data BusCommand
-  = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) (Maybe Natural)
+  = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) [Natural]
   | WatchCommand FilePath [Text]
   | ReadCommand FilePath [Text] (Maybe Since) (Maybe Natural) Depth
   | InboxCommand FilePath Text Bool Depth
@@ -158,77 +156,36 @@ depthOpt dflt =
       [(n, "")] | n >= (0 :: Int) && n <= 2 -> Right (Depth n)
       _ -> Left ("expected 0, 1 or 2, got: " ++ s)
 
-threadOpt :: Parser (Maybe Natural)
-threadOpt =
+edgeOpt :: Parser (Maybe Natural)
+edgeOpt =
   optional
     ( option
         auto
-        ( long "thread"
+        ( long "edge"
             <> metavar "ID"
-            <> help "Thread root (or any member) post id"
+            <> help "Ancestry post id"
         )
     )
 
--- | The @--thread@ rule shared by the flag path and the JSON path, so the two
--- paths agree on one thing: the parent must exist in the log. Ids are
--- append-order, so a parent missing at write time is a typo, not a post still
--- to come. The raw JSON path
--- keeps the log's tolerance for a dangling link: that ancestry is the caller's
--- own statement, while a flag is this tool's.
--- | Fold the @--thread@ flag into a post. A flag is this tool's statement, so
--- it wins over whatever the JSON said; without it the post is exactly what the
--- caller wrote, which is the compatibility rule the JSON path relies on.
--- | Parse the JSON accepted by @bus post@ on stdin.
-parsePostText :: Text -> Either String (PendingPost Natural [] Text Text)
-parsePostText line = decodeJson (TE.encodeUtf8 line) >>= decodePost
-  where
-    decodePost (JObject fields) = do
-      authors <- requiredAuthors fields
-      routes <- requiredArray "to" fields >>= traverse jsonText
-      provenance <- optionalThread fields
-      content <- requiredText "body" fields
-      pure (\newStamp -> Post newStamp authors routes provenance content)
-    decodePost _ = Left "post: expected object"
+edgesOpt :: Parser [Natural]
+edgesOpt =
+  many
+    ( option
+        auto
+        ( long "edge"
+            <> metavar "ID"
+            <> help "Ancestry post id (repeatable)"
+        )
+    )
 
-    requiredText key fields = requiredField key fields >>= jsonText
-    requiredArray key fields = requiredField key fields >>= jsonArray key
-    requiredAuthors fields =
-      requiredField "from" fields >>= \case
-        JString author -> pure [author]
-        JArray authors -> traverse jsonText (V.toList authors)
-        _ -> Left "from: expected string or array"
+-- | A non-empty @--edge@ list overrides JSON ancestry. Each named parent must
+-- exist; raw JSON without a flag keeps its caller-stated ancestry unchanged.
+applyEdgeFlag :: [Natural] -> Post Natural [] Text a -> Post Natural [] Text a
+applyEdgeFlag edgeIds (Post identity authors routes provenance content) =
+  Post identity authors routes (if null edgeIds then provenance else edgeIds) content
 
-    optionalThread fields = case lookup "edge" fields <|> lookup "thread" fields of
-      Nothing -> Right []
-      Just JNull -> Right []
-      Just json -> jsonArray "edge" json >>= traverse jsonStamp
-
-    requiredField key fields =
-      maybe (Left (T.unpack key <> ": missing")) Right (lookup key fields)
-
-    jsonText (JString text) = Right text
-    jsonText _ = Left "post: expected string"
-
-    jsonArray _ (JArray items) = Right (V.toList items)
-    jsonArray key _ = Left (T.unpack key <> ": expected array")
-
-    jsonStamp (JNumber number)
-      | c < 0 = Left "thread: expected nonnegative integer"
-      | e >= 0 = Right (fromInteger (c * 10 ^ e))
-      | r == 0 = Right (fromInteger q)
-      | otherwise = Left "thread: expected nonnegative integer"
-      where
-        c = coefficient number
-        e = base10Exponent number
-        (q, r) = c `divMod` (10 ^ negate e)
-    jsonStamp _ = Left "thread: expected number"
-
-applyThreadFlag :: Maybe Natural -> Post Natural [] Text a -> Post Natural [] Text a
-applyThreadFlag mthr (Post identity authors routes provenance content) =
-  Post identity authors routes (maybe provenance pure mthr) content
-
-checkThreadId :: FilePath -> Natural -> IO (Either Text ())
-checkThreadId root' tid = do
+checkEdgeId :: FilePath -> Natural -> IO (Either Text ())
+checkEdgeId root' eid = do
   exists <- doesFileExist (root' </> "log.jsonl")
   if not exists
     then pure (Right ())
@@ -236,9 +193,9 @@ checkThreadId root' tid = do
       posts <- loadPosts (root' </> "log.jsonl")
       let ids = map (stamp . snd) posts
       pure $
-        if tid `elem` ids
+        if eid `elem` ids
           then Right ()
-          else Left ("no post with id " <> T.pack (show tid) <> " — threads attach to an existing post")
+          else Left ("no post with id " <> T.pack (show eid) <> " — edges attach to an existing post")
 
 postCmd :: Parser BusCommand
 postCmd =
@@ -257,9 +214,9 @@ postCmd =
     <*> optional
       ( option
           (T.pack <$> str)
-          (long "body" <> metavar "TEXT" <> help "Post body")
+          (long "post" <> metavar "TEXT" <> help "Post content")
       )
-    <*> threadOpt
+    <*> edgesOpt
 
 watchCmd :: Parser BusCommand
 watchCmd = WatchCommand <$> rootOpt <*> namesArg
@@ -269,9 +226,9 @@ readCmd = do
   root <- rootOpt
   names <- many (argument (T.pack <$> str) (metavar "NAME..." <> help "Subscriber name(s)"))
   since <- optional sinceParser
-  thr <- threadOpt
+  edgeId <- edgeOpt
   depth <- depthOpt (Depth 2)
-  pure (ReadCommand root names since thr depth)
+  pure (ReadCommand root names since edgeId depth)
 
 inboxCmd :: Parser BusCommand
 inboxCmd = do
@@ -367,7 +324,7 @@ statusCmd = StatusCommand <$> rootOpt <*> thresholdOpt <*> depthOpt (Depth 1)
 busParser :: Protocol -> Parser BusCommand
 busParser protocol =
   subparser
-    ( command "post" (info (postCmd <**> helper) (progDesc "Post flags or JSON; --thread carries reply ancestry; the body is --body or piped on stdin"))
+    ( command "post" (info (postCmd <**> helper) (progDesc "Post flags or JSON; --edge carries reply ancestry; the content is --post or piped on stdin"))
         <> command "watch" (info (watchCmd <**> helper) (progDesc "Watch the log for posts addressed to NAMEs"))
         <> command "read" (info (readCmd <**> helper) (progDesc "Read posts addressed to NAMEs, or a thread by id"))
         <> command "inbox" (info (inboxCmd <**> helper) (progDesc "Print unread posts addressed to NAME; --mark-read advances .cursor-NAME to the last printed id"))
@@ -386,8 +343,8 @@ busParser protocol =
 -- ---------------------------------------------------------------------------
 
 runBusCommand :: Protocol -> BusCommand -> IO ()
-runBusCommand _ (PostCommand root mfrom mto mbody mthr) =
-  runPost root mfrom mto mbody mthr
+runBusCommand _ (PostCommand root mfrom mto mpost edgeIds) =
+  runPost root mfrom mto mpost edgeIds
 runBusCommand _ (WatchCommand root names) = runWatch root names
 runBusCommand _ (ReadCommand root names since thr depth) = runRead root names since thr depth
 runBusCommand _ (InboxCommand root name markRead depth) = runInbox root name markRead depth
@@ -435,56 +392,53 @@ requireBus root = do
     TIO.putStrLn (noBusMessage root)
     exitFailure
 
--- | One command on the act path: body as words or on stdin, sender and
--- recipients defaulted, thread optional.
-runPost :: FilePath -> Maybe Text -> [Text] -> Maybe Text -> Maybe Natural -> IO ()
-runPost root mfrom mto mbody mthr = do
+-- | One command on the act path: content as an option or on stdin, sender and
+-- recipients defaulted, edges optional.
+runPost :: FilePath -> Maybe Text -> [Text] -> Maybe Text -> [Natural] -> IO ()
+runPost root mfrom mto mpost edgeIds = do
   root' <- resolveRoot root
-  -- Two modes, chosen by `--from`: the flag mode (the body is `--body` or piped
-  -- stdin) and the JSON mode (a whole post line on stdin, which is the caller's
-  -- own statement of ancestry). The old positional-body @say@ body
-  -- path lives here, so a caller that pipes text keeps working with one word
-  -- changed.
   built <- case mfrom of
     Just fromName -> do
-      bodyText <- case mbody of
-        Just b -> do
-          -- A body named twice is ambiguous: refuse rather than silently drop
-          -- the pipe. A terminal on stdin is not a second body.
+      postText <- case mpost of
+        Just content -> do
           tty <- hIsTerminalDevice stdin
           piped <- if tty then pure "" else T.strip <$> TIO.getContents
           unless (T.null piped) $ do
-            TIO.hPutStrLn stderr "🔴 post: stdin and --body both name a body — pass one"
+            TIO.hPutStrLn stderr "🔴 post: stdin and --post both name post content — pass one"
             exitFailure
-          pure b
+          pure content
         Nothing -> do
           tty <- hIsTerminalDevice stdin
           if tty
             then do
-              TIO.hPutStrLn stderr "🔴 post: nothing to post — pass --body TEXT or pipe the body on stdin"
+              TIO.hPutStrLn stderr "🔴 post: nothing to post — pass --post TEXT or pipe the post content on stdin"
               exitFailure
             else TIO.getContents
-      pure (pendingPost [fromName] mto bodyText)
-    Nothing -> case mbody of
+      pure (pendingPost [fromName] mto postText)
+    Nothing -> case mpost of
       Just _ -> do
-        TIO.putStrLn "🔴 post requires either --from (with --body or a piped body) or JSON on stdin"
+        TIO.putStrLn "🔴 post requires either --from (with --post or piped content) or JSON on stdin"
         exitFailure
       Nothing -> do
         line <- TIO.getLine
-        case parsePostText line of
-          Left _ -> do
-            TIO.putStrLn "🔴 invalid post JSON"
-            exitFailure
-          Right pending -> pure pending
-  forM_ mthr $ \tid -> do
-    verdict <- checkThreadId root' tid
+        case decodeJson (TE.encodeUtf8 line) of
+          Left why -> invalidJson (T.pack why)
+          Right json -> case decodePendingPost json of
+            Left why -> invalidJson why
+            Right pending -> pure pending
+  forM_ edgeIds $ \eid -> do
+    verdict <- checkEdgeId root' eid
     case verdict of
       Left why -> do
         TIO.hPutStrLn stderr ("🔴 post: " <> why)
         exitFailure
       Right () -> pure ()
-  stored <- postChecked root' (applyThreadFlag mthr . built)
+  stored <- postChecked root' (applyEdgeFlag edgeIds . built)
   TIO.putStrLn (encodeRow stored)
+  where
+    invalidJson why = do
+      TIO.putStrLn ("🔴 invalid post JSON: " <> why)
+      exitFailure
 
 -- ---------------------------------------------------------------------------
 -- watch
@@ -525,7 +479,7 @@ runRead root names since mThread depth = do
     Just tid -> runThreadView posts tid depth
     Nothing -> do
       when (null names) $ do
-        TIO.putStrLn "🔴 read requires NAME(s) or --thread ID"
+        TIO.putStrLn "🔴 read requires NAME(s) or --edge ID"
         exitFailure
       sinceId <- case since of
         Nothing -> pure 0
@@ -753,9 +707,9 @@ readyWarnings protocol posts =
             <> offerId
             <> " — re-post from the bus root you queried: bus post --from "
             <> T.intercalate "," (from (wirePost stray))
-            <> " --thread "
+            <> " --edge "
             <> offerId
-            <> " --body "
+            <> " --post "
             <> kind
 
 -- | Absolute distance between post ids.  'Natural' subtraction is
@@ -823,7 +777,7 @@ isRootTask :: Protocol -> TimedPost -> Bool
 isRootTask protocol stored = null (edge (wirePost stored)) && hasPostKind protocol Task (post (wirePost stored))
 
 -- | The thread view: the connected component of the given id under the
--- schema's @edge@ field (with legacy @thread@ accepted on decode). Roots carry
+-- schema's @edge@ field. Roots carry
 -- @edge = []@, replies cite their ancestors, so the root of a post is the least
 -- ancestor present in the log — the same walk Free.Agent.Flow uses to slice by
 -- thread.
