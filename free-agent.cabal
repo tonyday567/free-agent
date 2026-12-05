@@ -98,6 +98,7 @@ executable free-agent-axioma
     Axioma.Backend.Acp
     Axioma.Backend.Activity
     Axioma.Backend.Cli
+    Axioma.Backend.Gateway
     Axioma.Backend.StdPorts
     Axioma.Backend.Usage
     Axioma.Cli.Bus

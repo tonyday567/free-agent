@@ -1,56 +1,32 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
--- | Hermes gateway api_server client: one persistent server-side session.
---
--- The api_server (part of @hermes gateway run@) offers @POST \/api\/sessions@
--- and @POST \/api\/sessions\/{id}\/chat\/stream@ — SSE event streams with
--- protocol-posted halt marks (@run.completed@, @done@).  Framing is the
--- 'frameAgent' mark machine at 'sseMarks': the blank line ends an event
--- frame, the event names are the halt alphabet.  No polling, no quiet
--- inference — the server posts its own marks.
+-- | Hermes gateway api_server session creation and SSE frame decoding.
 --
 -- Auth is a Bearer token read from the environment variable named by
 -- 'gwKeyEnv' (default @API_SERVER_KEY@, the platform's own convention).
 --
 -- Probe card: @coffee\/loom\/next-yin.md@ ("hermes server (api_server :8642)").
 module FreeAgent.Backend.Gateway
-  ( -- * Configuration
-    GatewayConfig (..),
+  ( GatewayConfig (..),
     defaultGatewayConfig,
-
-    -- * Client
     GatewayClient (..),
     openGateway,
-
-    -- * Turns
-    gatewayChat,
-
-    -- * SSE framing (exposed for pure tests)
     parseSseFrame,
   )
 where
 
-import Circuit.Channel (Channel (..), Moore)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Exception (throwIO)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as BL
-import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8)
-import FreeAgent.Backend.StdPorts (frameAgent, sseMarks)
 import Network.HTTP.Client
-import Network.HTTP.Types (RequestHeaders, statusCode)
+import Network.HTTP.Types (RequestHeaders)
 import System.Environment (lookupEnv)
 import Prelude
-
--- | Run one tick of a body: step the state, read the output at the new
--- state (post-step convention, matching 'scan').
-runCell :: Moore (,) s (->) a b -> s -> a -> (b, s)
-runCell (Channel k o) s i = let s' = k (s, i) in (snd (o s'), s')
 
 -- ---------------------------------------------------------------------------
 -- Configuration
@@ -113,66 +89,11 @@ openGateway cfg = do
         else pure (GatewayClient cfg mgr key sid)
 
 -- ---------------------------------------------------------------------------
--- Turns
--- ---------------------------------------------------------------------------
-
--- | One turn: POST @chat\/stream@, consume SSE events until the @done@
--- mark, return the completed reply text.
---
--- The reply is the @assistant.completed@ content when it arrives, else the
--- accumulated @assistant.delta@ stream. HTTP and stream failures come back
--- as 🔴-prefixed text, so a failing gateway surfaces as a bus post, not a crash.
-gatewayChat :: GatewayClient -> Text -> IO Text
-gatewayChat c msg = do
-  req0 <- parseRequest (T.unpack (gwBaseUrl (gcConfig c)) <> "/api/sessions/" <> T.unpack (gcSessionId c) <> "/chat/stream")
-  let req =
-        req0
-          { method = "POST",
-            requestHeaders = hdrs (gcKey c),
-            requestBody = RequestBodyLBS (BL.fromStrict (encodeJson (JObject [("message", JString msg)])))
-          }
-  withResponse req (gcManager c) $ \resp -> do
-    let status = statusCode (responseStatus resp)
-    if status < 200 || status >= 300
-      then do
-        body <- brReadSome (responseBody resp) 4096
-        pure ("🔴 HTTP " <> T.pack (show status) <> ": " <> decodeUtf8 (BL.toStrict body))
-      else go (responseBody resp) (BS.empty, []) mempty
-  where
-    sys = frameAgent sseMarks id
-
-    go body st (deltas, completed) = do
-      chunk <- brRead body
-      let input = if BS.null chunk then Nothing else Just chunk
-          (frames, st') = runCell sys st input
-          evs = mapMaybe parseSseFrame frames
-          (deltas', completed') = foldl' step (deltas, completed) evs
-      if any ((== "done") . fst) evs || BS.null chunk
-        then pure (finish (deltas', completed'))
-        else go body st' (deltas', completed')
-
-    step (deltas, completed) (ev, v) = case ev of
-      "assistant.delta" -> (deltas <> textAt ["delta"] v, completed)
-      "assistant.completed" -> (deltas, Just (textAt ["content"] v))
-      "run.failed" -> (deltas, Just ("🔴 run.failed: " <> textAt ["error"] v))
-      _ -> (deltas, completed)
-
-    finish (deltas, completed) =
-      let r = fromMaybe deltas completed
-       in if T.null (T.strip r) then "🔴 empty reply stream" else r
-
--- ---------------------------------------------------------------------------
 -- SSE framing
 -- ---------------------------------------------------------------------------
 
--- $setup
--- >>> import Data.ByteString.Char8 (pack)
-
 -- | Parse one SSE event frame (@event: x\\ndata: {…}@) into the event name
 -- and decoded JSON payload.  'Nothing' for comment\/keep-alive frames.
---
--- >>> parseSseFrame (pack "event: done\ndata: {\"seq\": 7}")
--- Just ("done",JObject [("seq",JNumber 7.0)])
 parseSseFrame :: BS.ByteString -> Maybe (Text, Json)
 parseSseFrame f = do
   let ls = BSC.lines f
