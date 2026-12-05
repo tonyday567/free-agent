@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | File-log, CLI, and runtime witnesses.
+-- | File-log and CLI witnesses.
 module Axioma.Bus
   ( busTopic,
   )
@@ -9,28 +9,21 @@ where
 import Axioma.Common (assert, pendingPost, tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
-import Circuit.Parser.Framing (RowError (..), TimedPost, decodeRow)
-import Circuit.Post (PendingPost, Post (..), deliversTo)
+import Circuit.Parser.Framing (RowError (..), decodeRow)
+import Circuit.Post (Post (..), deliversTo)
 import Circuit.Post.Graph (nextStamp, toPosts)
-import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, bracket, evaluate, try)
-import Control.Monad (replicateM)
 import Data.Either (isLeft)
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, getCurrentTime, parseTimeM)
 import Data.Time.Format.ISO8601 (iso8601Show)
-import Free.Agent.Agent (actionAgent, meeting, runAgentLoop, tape)
 import Free.Agent.Bus (decodeLogStrict, initialiseStamper, postLocal, readFileStrict, readLogStrict, stamperBody, stamperGraph)
-import Free.Agent.Bus.Claim (claimTask, listClaims)
 import Free.Agent.Bus.Cli (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyThreadFlag, busParser, checkThreadId, readyPosts, readyWarnings, runBusCommand, runStatus, seatCircle)
-import Free.Agent.Bus.File (QuiesceConfig (..), readCursor, readTransaction, writeCursor, writeTransaction)
+import Free.Agent.Bus.File (readCursor, writeCursor)
 import Free.Agent.Bus.Heartbeat (HbState (..), hbPath, parseHb, readHeartbeat, writeHeartbeat)
-import Free.Agent.Delivery (Invocation (..), Turn, TurnResult (..), deliverTo, newDeliveryGrant, replyAct)
-import Free.Agent.Mark (Mark (..), controlMark, isHalt, markGlyph)
 import Free.Agent.Protocol (Protocol (..), defaultProtocol)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Numeric.Natural (Natural)
@@ -43,18 +36,6 @@ import System.Process (createProcess, getPid, proc, waitForProcess)
 
 parseTimeText :: Text -> Maybe UTCTime
 parseTimeText = parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S" . T.unpack
-
-ioTurn :: IO [PendingPost Natural [] Text Text] -> IO (Turn [PendingPost Natural [] Text Text])
-ioTurn action =
-  deliverTo
-    (\_ _ -> pure Invocation {runInvocation = TurnResponse <$> action, cancelInvocation = pure False})
-    ()
-    ""
-
-runTestAgent :: Text -> [Text] -> FilePath -> Maybe QuiesceConfig -> ([TimedPost] -> IO (Turn [PendingPost Natural [] Text Text])) -> IO ()
-runTestAgent agentName names root mQuiesce handle = do
-  grant <- newDeliveryGrant 100
-  runAgentLoop agentName names root mQuiesce grant (actionAgent handle)
 
 captureStatus :: FilePath -> Depth -> IO Text
 captureStatus root depth = do
@@ -122,30 +103,6 @@ busTopic = do
     assert "a malformed row makes bus read exit non-zero" (isLeft refused)
     removePathForcibly cliRoot
 
-  -------------------------------------------------------------------------
-  -- Claims: exclusive creation has one winner; foreign markers do not make
-  -- the listing partial (B25/B26).
-  -------------------------------------------------------------------------
-  putStrLn "bus claim atomics and malformed markers"
-  do
-    root <- tempRoot "free-agent-claims"
-    completions <- replicateM 32 newEmptyMVar
-    mapM_
-      (\(n, done) -> forkIO (claimTask root 7 ("seat-" <> T.pack (show n)) >>= putMVar done))
-      (zip [1 :: Int ..] completions)
-    winners <- mapM takeMVar completions
-    assert "B25 concurrent claimants produce exactly one winner" $
-      length (filter id winners) == 1
-    TIO.writeFile (root </> ".claim-foreign") "other"
-    claims <- listClaims root
-    assert "B26 a foreign marker is skipped while the valid claim remains visible" $
-      case claims of
-        [(n, holder)] -> n == 7 && not (T.null holder)
-        _ -> False
-    removePathForcibly root
-
-  -------------------------------------------------------------------------
-  -- Heartbeat evidence maps to the six status circles.
   -------------------------------------------------------------------------
   putStrLn "bus heartbeat circles"
   do
@@ -439,368 +396,6 @@ busTopic = do
             [warning] -> "post 44" `T.isInfixOf` warning && "offer 43" `T.isInfixOf` warning
             _ -> False
         _ -> False
-
-  -------------------------------------------------------------------------
-  -- Explicit post acts (M1a): runAgentLoop adds no inferred cause or ancestry.
-  -- A handler that deliberately sets a thread keeps it; Q7 pins that path.
-  -------------------------------------------------------------------------
-  putStrLn "explicit post acts (M1a)"
-
-  do
-    root <- tempRoot "free-agent-m1a-ancestry"
-    let path = root </> "log.jsonl"
-        plant = do
-          _ <- postLocal root (pendingPost ["human"] ["m1a"] "ask")
-          postLocal root (pendingPost ["human"] ["m1a"] (markGlyph Landed))
-    -- Pin the cursor to 0 up front (the Q7 idiom): fork-first + plant is
-    -- a scheduling race under -threaded — if the plant wins, the seat's
-    -- latestStamp cold-boot skips the script.
-    writeCursor root "m1a" 0
-    done <- newEmptyMVar
-    _ <-
-      forkIO $
-        runTestAgent
-          "m1a"
-          ["m1a"]
-          root
-          Nothing
-          ( \storedBatch ->
-              ioTurn (pure [pendingPost ["m1a"] (from (snd stored)) ("ack: " <> post (snd stored)) | stored <- storedBatch])
-          )
-          >> putMVar done ()
-    _ <- plant
-    takeMVar done
-    content <- TIO.readFile path
-    let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        replies = [snd s | s <- parsed, "m1a" `elem` from (snd s)]
-    assert "M1a runAgentLoop does not infer ancestry for an explicit post act" $
-      case replies of
-        [r] -> post r == "ack: ask" && edge r == []
-        _ -> False
-    removePathForcibly root
-
-  -------------------------------------------------------------------------
-  -- Whole-batch delivery and transaction recovery over real bus files.
-  -------------------------------------------------------------------------
-  putStrLn "batch delivery and transaction recovery"
-
-  -- Two backlog posts cause one quiet turn. After its cursor commits, one live
-  -- post causes a second turn whose batch is a singleton. Neither turn posts.
-  do
-    root <- tempRoot "free-agent-batch-quiet"
-    writeCursor root "batch" 0
-    _ <- postLocal root (pendingPost ["human"] ["batch"] "one")
-    _ <- postLocal root (pendingPost ["human"] ["batch"] "two")
-    seen <- newIORef ([] :: [[Natural]])
-    done <- newEmptyMVar
-    _ <-
-      forkIO $
-        runTestAgent
-          "batch"
-          ["batch"]
-          root
-          Nothing
-          ( \storedBatch -> do
-              modifyIORef' seen (map (stamp . snd) storedBatch :)
-              ioTurn (pure [])
-          )
-          >> putMVar done ()
-    let awaitCursor target remaining = do
-          current <- readCursor root "batch"
-          if current == target
-            then pure ()
-            else
-              if remaining <= (0 :: Int)
-                then error "timed out waiting for the quiet batch cursor"
-                else threadDelay 10000 >> awaitCursor target (remaining - 1)
-    awaitCursor 2 500
-    _ <- postLocal root (pendingPost ["human"] ["batch"] "three")
-    _ <- postLocal root (pendingPost ["human"] ["batch"] (markGlyph Landed))
-    takeMVar done
-    batches <- reverse <$> readIORef seen
-    cursor <- readCursor root "batch"
-    transaction <- readTransaction root "batch"
-    content <- TIO.readFile (root </> "log.jsonl")
-    let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        publications = [snd s | s <- parsed, "batch" `elem` from (snd s)]
-    assert "backlog drains into one turn and live singleton delivery is a batch of one" $
-      batches == [[0, 1], [2]]
-    assert "quiet turns write the transaction before advancing past the batch" $
-      transaction == Just 3 && cursor == 4 && null publications
-    removePathForcibly root
-
-  -- A failed delivery leaves no commit evidence and the retry is handed the
-  -- same whole batch. A batch that fails twice is committed as a skip instead
-  -- (Axioma.Interrupt Z2 owns that witness), so what is measured here is the
-  -- atomicity of the attempts made before that decision.
-  do
-    root <- tempRoot "free-agent-batch-retry"
-    writeCursor root "recover" 0
-    _ <- postLocal root (pendingPost ["human"] ["recover"] "one")
-    _ <- postLocal root (pendingPost ["human"] ["recover"] "two")
-    _ <- postLocal root (pendingPost ["human"] ["recover"] (markGlyph Landed))
-    seen <- newIORef ([] :: [[Natural]])
-    attempts <- newIORef (0 :: Int)
-    afterFailure <- newIORef (Nothing :: Maybe (Natural, Maybe Natural))
-    done <- newEmptyMVar
-    _ <-
-      forkIO $
-        runTestAgent
-          "recover"
-          ["recover"]
-          root
-          Nothing
-          ( \storedBatch -> do
-              modifyIORef' seen (map (stamp . snd) storedBatch :)
-              n <- readIORef attempts
-              writeIORef attempts (n + 1)
-              if n == 0
-                then ioTurn (error "handler exploded")
-                else do
-                  -- What the failed attempt left behind, read before the retry
-                  -- touches anything.
-                  c <- readCursor root "recover"
-                  t <- readTransaction root "recover"
-                  writeIORef afterFailure (Just (c, t))
-                  ioTurn (pure [])
-          )
-          >> putMVar done ()
-    takeMVar done
-    batches <- reverse <$> readIORef seen
-    tries <- readIORef attempts
-    left <- readIORef afterFailure
-    cursor <- readCursor root "recover"
-    transaction <- readTransaction root "recover"
-    assert "a failed delivery leaves the batch and no commit evidence behind" $
-      left == Just (0, Nothing) && tries == 2
-    assert "the retry is presented the same whole batch" $
-      batches == [[0, 1], [0, 1]]
-    assert "the retried batch then commits once, transaction before cursor" $
-      cursor == 3 && transaction == Just 2
-    -- A completed batch is not presented again: the only new post is the
-    -- control mark that stops the loop.
-    _ <- postLocal root (pendingPost ["human"] ["recover"] (markGlyph Landed))
-    restarted <- newEmptyMVar
-    _ <-
-      forkIO $
-        runTestAgent
-          "recover"
-          ["recover"]
-          root
-          Nothing
-          ( \storedBatch -> do
-              modifyIORef' seen (map (stamp . snd) storedBatch :)
-              ioTurn (pure [])
-          )
-          >> putMVar restarted ()
-    takeMVar restarted
-    batchesAfter <- reverse <$> readIORef seen
-    assert "a completed batch is not presented again on restart" $
-      batchesAfter == [[0, 1], [0, 1]]
-    removePathForcibly root
-
-  -- This is the exact durable state left by a crash after .transaction and
-  -- before the cursor write: recovery finishes the cursor without a new turn.
-  do
-    root <- tempRoot "free-agent-transaction-recovery"
-    writeCursor root "marked" 0
-    _ <- postLocal root (pendingPost ["human"] ["marked"] "one")
-    _ <- postLocal root (pendingPost ["human"] ["marked"] "two")
-    _ <- postLocal root (pendingPost ["human"] ["marked"] (markGlyph Landed))
-    writeTransaction root "marked" 2
-    invocations <- newIORef (0 :: Int)
-    done <- newEmptyMVar
-    _ <-
-      forkIO $
-        runTestAgent
-          "marked"
-          ["marked"]
-          root
-          Nothing
-          (\_ -> ioTurn (modifyIORef' invocations (+ 1) >> pure []))
-          >> putMVar done ()
-    takeMVar done
-    invocationCount <- readIORef invocations
-    cursor <- readCursor root "marked"
-    assert "a transaction ahead of its cursor recovers without repeating the agent turn" $
-      invocationCount == 0 && cursor == 3
-    removePathForcibly root
-
-  -- An incoming 🔴 relayed to the pitboss cites the escalation it answers.
-  do
-    root <- tempRoot "free-agent-m1a-relay"
-    let path = root </> "log.jsonl"
-    -- Pin the cursor to 0 up front (the Q7 idiom; see the ancestry test).
-    writeCursor root "m1r" 0
-    done <- newEmptyMVar
-    -- The 🔴 is control: the handler must never run (it would error and
-    -- post a second escalation, breaking the singleton assertion below).
-    _ <-
-      forkIO $
-        runTestAgent
-          "m1r"
-          ["m1r"]
-          root
-          (Just (QuiesceConfig 3 "boss" 1_000_000))
-          ( \_ ->
-              ioTurn (error "handler should never run on an escalation mark")
-          )
-          >> putMVar done ()
-    _ <- postLocal root (pendingPost ["human"] ["m1r"] (markGlyph Escalate))
-    takeMVar done
-    content <- TIO.readFile path
-    let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        relays =
-          [ snd s
-          | s <- parsed,
-            "m1r" `elem` from (snd s),
-            to (snd s) == ["boss"]
-          ]
-    assert "M1a the escalation relay to the pitboss cites the ask" $
-      case relays of
-        [r] -> edge r == [0] && "escalation received" `T.isInfixOf` post r
-        _ -> False
-    removePathForcibly root
-
-  -------------------------------------------------------------------------
-  -- The seam (Q7): one deterministic seat, two machines.
-  --
-  -- The same index-citing behaviour runs through the pure 'meeting' and the
-  -- operational 'runAgentLoop'. Both handlers deliberately cite the parent's
-  -- id; the operational runner preserves that ancestry without inferring
-  -- another cause. The final logs must be the SAME
-  -- [Post Natural [] Text Text], including stamps.
-  --
-  -- Counterexamples this pins: a runner that drops or rewrites deliberate
-  -- ancestry, a cold-boot cursor that skips the script (the seat answers
-  -- nothing), a seat that answers the halt mark, and a silent pair of empty
-  -- logs (the non-triviality clause).
-  -------------------------------------------------------------------------
-  putStrLn "the seam (Q7)"
-  do
-    let seatName = "q7" :: Text
-        -- Pure side: the tape sees the whole addressed history
-        -- (post-step observation), so the parent's log index is
-        -- length hist - 1.  Halt marks are control: silence, and the
-        -- meeting quiesces.
-        q7Seat :: [Post Natural [] Text Text] -> [PendingPost Natural [] Text Text]
-        q7Seat hist =
-          let p = case hist of
-                (x : _) -> x
-                [] -> error "Q7: empty history"
-           in case controlMark p of
-                Just m
-                  | isHalt m -> []
-                _ -> [\newStamp -> Post newStamp [seatName] (from p) [stamp p] ("ack: " <> post p)]
-        agent = tape q7Seat
-        a = pendingPost ["human"] [seatName] "one"
-        b = pendingPost ["human"] [seatName] "two"
-        c = pendingPost ["human"] [seatName] "three"
-        stopper = pendingPost ["human"] [seatName] (markGlyph Landed)
-        pureTimeline = meeting [(seatName, agent)] [a 0, b 1, c 2, stopper 3]
-    -- Operational side: the cursor is pinned to 0 up front — the
-    -- cold-boot default (latestStamp) would skip the script, which is
-    -- exactly the divergence this test exists to catch.
-    root <- tempRoot "free-agent-q7-seam"
-    let logPath = root </> "log.jsonl"
-    writeCursor root seatName 0
-    -- Start the seat inside the first postLocal's flock window and gate it on
-    -- the full plant, so the gap-drain cannot see a partial script. A
-    -- fork-first or turn-taking driver is a scheduling race under -threaded.
-    done <- newEmptyMVar
-    planted <- newEmptyMVar
-    _ <- postLocal root a
-    _ <-
-      forkIO $ do
-        takeMVar planted
-        runTestAgent
-          seatName
-          [seatName]
-          root
-          Nothing
-          ( \storedBatch ->
-              ioTurn
-                ( pure
-                    [ \newStamp ->
-                        Post
-                          newStamp
-                          [seatName]
-                          (from (snd stored))
-                          [stamp (snd stored)]
-                          ("ack: " <> post (snd stored))
-                    | stored <- storedBatch
-                    ]
-                )
-          )
-        putMVar done ()
-    _ <- postLocal root b
-    _ <- postLocal root c
-    _ <- postLocal root stopper
-    putMVar planted ()
-    takeMVar done
-    content <- readFileStrict logPath
-    let fileLog = map snd (mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content))
-    assert "Q7 the run produced the full script plus replies (no silent pair)" $
-      length fileLog == 7 && length pureTimeline == 7
-    assert "Q7 the seam: meeting and runAgentLoop give the same exact final log" $
-      pureTimeline == fileLog
-    removePathForcibly root
-
-  putStrLn "explicit reply acts"
-  do
-    root <- tempRoot "free-agent-reply-act"
-    writeCursor root "quiet" 0
-    done <- newEmptyMVar
-    _ <-
-      forkIO $
-        runTestAgent
-          "quiet"
-          ["quiet"]
-          root
-          Nothing
-          (\_ -> ioTurn (pure (replyAct defaultProtocol "quiet" "LOCAL\nplain local response")))
-          >> putMVar done ()
-    _ <- postLocal root (pendingPost ["human"] ["quiet"] "*(no post)*")
-    _ <- postLocal root (pendingPost ["human"] ["quiet"] (markGlyph Landed))
-    takeMVar done
-    content <- TIO.readFile (root </> "log.jsonl")
-    let parsed = mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content)
-        replies = [snd s | s <- parsed, "quiet" `elem` from (snd s)]
-    assert "LOCAL response text publishes no reply act" $ replies == []
-    let acts = map ($ 0) (replyAct defaultProtocol "quiet" "@human: acknowledged")
-    assert "an addressed response publishes without inferred ancestry or extra audience" $
-      case acts of
-        [reply] ->
-          to reply == ["human"]
-            && post reply == "acknowledged"
-            && edge reply == []
-        _ -> False
-    removePathForcibly root
-
-  putStrLn "runner delivery refusal"
-  do
-    root <- tempRoot "free-agent-runner-refusal"
-    writeCursor root "bounded" 0
-    grant <- newDeliveryGrant 0
-    invocations <- newIORef (0 :: Int)
-    done <- newEmptyMVar
-    _ <-
-      forkIO $
-        runAgentLoop
-          "bounded"
-          ["bounded"]
-          root
-          Nothing
-          grant
-          (actionAgent (\_ -> ioTurn (modifyIORef' invocations (+ 1) >> pure [])))
-          >> putMVar done ()
-    _ <- postLocal root (pendingPost ["human"] ["bounded"] "must not invoke")
-    takeMVar done
-    invocationCount <- readIORef invocations
-    cursor <- readCursor root "bounded"
-    assert "an exhausted runner grant invokes no backend and leaves the cursor" $
-      invocationCount == 0 && cursor == 0
-    removePathForcibly root
 
   putStrLn "bus post --thread"
   do

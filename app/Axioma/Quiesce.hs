@@ -29,7 +29,7 @@ quiesceTopic = do
   --
   -- tailLog reads complete lines only; a writer mid-append is left for the
   -- next drain. A callback that returns 'Halt' stops after the whole drained
-  -- batch; control-within-batch belongs to runAgentLoop, not this file tail.
+  -- batch; control-within-batch belongs to Seat.Runtime, not this file tail.
   -------------------------------------------------------------------------
   putStrLn "tailLog"
   do

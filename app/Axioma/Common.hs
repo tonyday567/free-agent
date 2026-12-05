@@ -6,17 +6,13 @@ module Axioma.Common
     iterateAgent,
     pendingPost,
     tempRoot,
-    boxLabels,
-    countSpiders,
   )
 where
 
 import Circuit.Channel (Moore, scanM)
-import Circuit.Diagram (SDiagram (..))
 import Circuit.Post (pendingPost)
 import Control.Monad (unless)
 import Data.Text qualified as T
-import Free.Agent.Diagram (skeletonLabels)
 import Free.Agent.Protocol (ResultKind (..), defaultProtocol, resultWord)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removeFile)
 import System.Exit (exitFailure)
@@ -42,15 +38,3 @@ tempRoot name = do
   removeFile p
   createDirectoryIfMissing True p
   pure p
-
--- | The 'SBox' labels of a meeting skeleton, in composition order (meeting
--- skeletons contain only boxes, spiders and swaps besides wires).
-boxLabels :: SDiagram -> [String]
-boxLabels = filter (`notElem` ["spider", "swap"]) . skeletonLabels
-
--- | Count the spiders of a given arity in a diagram tree.
-countSpiders :: (Int, Int) -> SDiagram -> Int
-countSpiders (m, n) (SSpider m' n') = if m == m' && n == n' then 1 else 0
-countSpiders mn (SBeside f g) = countSpiders mn f + countSpiders mn g
-countSpiders mn (SThenD f g) = countSpiders mn f + countSpiders mn g
-countSpiders _ _ = 0

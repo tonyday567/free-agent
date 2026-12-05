@@ -8,7 +8,6 @@ module Main (main) where
 
 import Axioma.Acp (acpTopic)
 import Axioma.Bus (busTopic)
-import Axioma.Delivery (deliveryTopic)
 import Axioma.Flow (flowTopic)
 import Axioma.Halt (haltTopic)
 import Axioma.Interrupt (interruptTopic)
@@ -16,7 +15,6 @@ import Axioma.Lifecycle (lifecycleTopic)
 import Axioma.Meeting (meetingTopic)
 import Axioma.Ports (portsTopic)
 import Axioma.Quiesce (quiesceTopic)
-import Axioma.Recovery (recoveryTopic)
 import Axioma.Refresh (refreshTopic)
 import Axioma.Seat (seatTopic)
 import Axioma.Usage (usageTopic)
@@ -30,7 +28,6 @@ import System.Exit (exitFailure)
 data Topic
   = All
   | Seat
-  | Delivery
   | Meeting
   | Ports
   | Bus
@@ -39,7 +36,6 @@ data Topic
   | Interrupt
   | Quiesce
   | Refresh
-  | Recovery
   | Acp
   | Lifecycle
   | Usage
@@ -48,7 +44,6 @@ data Topic
 topicName :: Topic -> String
 topicName All = "all"
 topicName Seat = "seat"
-topicName Delivery = "delivery"
 topicName Meeting = "meeting"
 topicName Ports = "ports"
 topicName Bus = "bus"
@@ -57,7 +52,6 @@ topicName Halt = "halt"
 topicName Interrupt = "interrupt"
 topicName Quiesce = "quiesce"
 topicName Refresh = "refresh"
-topicName Recovery = "recovery"
 topicName Acp = "acp"
 topicName Lifecycle = "lifecycle"
 topicName Usage = "usage"
@@ -65,16 +59,14 @@ topicName Usage = "usage"
 topicDesc :: Topic -> String
 topicDesc All = "run all topics"
 topicDesc Seat = "pure host and BodyLines behaviour"
-topicDesc Delivery = "delivery settlement: quiet response, exactly-once await, explicit root and reply posts"
-topicDesc Meeting = "meeting skeletons, panel meeting, replay, derivations as 2-cells"
+topicDesc Meeting = "circuit agents and streaming meetings"
 topicDesc Ports = "process framing, death-as-content, merged stdio, and honest doubles (S1-S6)"
-topicDesc Bus = "file-log kernel, CLI projections, and runtime witnesses"
+topicDesc Bus = "file-log kernel and CLI projections"
 topicDesc Flow = "pure post-log classification, ancestry, slicing, statistics, and rendering"
 topicDesc Halt = "the halt form (Y1): a status label is content, a bare first line is control"
-topicDesc Interrupt = "interrupted handling: fresh-session retry and direct runner witnesses"
+topicDesc Interrupt = "backend interruption and tool-iteration ceiling classifiers"
 topicDesc Quiesce = "tailLog draining + the quiescence Moore (Q1-Q5)"
 topicDesc Refresh = "automatic same-name session refresh and durable handoff"
-topicDesc Recovery = "B16 recovery classes: a resume failure is not a turn failure, and what a skip records"
 topicDesc Acp = "ACP scripted protocol, body, activity, and transcript witnesses"
 topicDesc Lifecycle = "file-log lock stress and same-process handle exclusion"
 topicDesc Usage = "Hermes latest-prompt usage anchor"
@@ -117,7 +109,6 @@ runTopic All = do
           putStrLn ("  " <> T.unpack (resultWord defaultProtocol Fail) <> " " <> topicName topic <> ": " <> displayException err)
           pure False
 runTopic Seat = seatTopic
-runTopic Delivery = deliveryTopic
 runTopic Meeting = meetingTopic
 runTopic Ports = portsTopic
 runTopic Bus = busTopic
@@ -126,7 +117,6 @@ runTopic Halt = haltTopic
 runTopic Interrupt = interruptTopic
 runTopic Quiesce = quiesceTopic
 runTopic Refresh = refreshTopic
-runTopic Recovery = recoveryTopic
 runTopic Acp = acpTopic
 runTopic Lifecycle = lifecycleTopic
 runTopic Usage = usageTopic

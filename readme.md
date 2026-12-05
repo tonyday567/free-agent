@@ -105,9 +105,7 @@ Useful entry points:
 
 ## Delivery and publication
 
-A delivered prompt produces a local response before publication. `cliDeliverTo` runs one interruptible CLI turn and records its response and causing post id in the existing transcript. Active Backend seats append every output immediately as an unaddressed, unthreaded post: they infer neither recipients nor ancestry from the input, even when the prose contains an address. Addressed publication requires an explicit send act through `free-agent bus post`; that act chooses its own audience and any `--thread` ancestry.
-
-The older `replyAct` adapter retains its explicit `@name:` response convention (`src/Free/Agent/Delivery.hs`): unaddressed prose and a first line of `LOCAL` stay local, while an addressed response publishes without inferred cause, extra audience or ancestry. An address on a later line publishes only its addressed suffix and warns with the address's character offset. This adapter is not the active Backend-seat publication path.
+Active Backend seats append every output immediately as an unaddressed, unthreaded post: they infer neither recipients nor ancestry from the input, even when the prose contains an address. Addressed publication requires an explicit send act through `free-agent bus post`; that act chooses its own audience and any `--thread` ancestry.
 
 Wake permission is independent of storage and publication. Seats default to allowing every sender; repeatable `--wake-from NAME` restricts wakes to named senders. Other addressed posts remain in `log.jsonl` and are listed by `bus quarantined`; they cause no backend call, active-batch claim, transcript row, or delivery-cursor settlement. `bus admit` moves a currently quarantined id into `.admitted-NAME`, where the watcher presents it once through the ordinary delivery path. `.quarantine-NAME` and `.admitted-NAME` are receiver state, not additional bus messages or cursors.
 
@@ -137,12 +135,11 @@ Main modules:
 - `Free.Agent.Bus.Daemon` — the optional single-writer stamping daemon.
 - `Free.Agent.Bus.File` — file cursors and the fsnotify tail loop.
 - `Free.Agent.Bus.Heartbeat` — seat liveness files used by `bus status`.
-- `Free.Agent.Delivery` — open-cause turns, cancellation, bounded grants, and explicit reply acts.
-- `Free.Agent.Cli` — interruptible CLI delivery with per-delivery transcript causation.
+- `Free.Agent.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.
 - `Free.Agent.Host` — generic host execution and response mapping.
 - `Free.Agent.Seat.Runtime` — the live Backend seat loop: active-batch recovery, publication, transactions, cursors, heartbeats, and stand-down.
 - `Free.Agent.Seat.Backend` — backend event draining and backend-neutral transcript evidence.
-- `Free.Agent.Agent` — circuit bodies, pure meetings, and the older Turn-based file-log adapter loop.
+- `Free.Agent.Agent` — circuit bodies and pure meetings.
 
 ## Development
 
