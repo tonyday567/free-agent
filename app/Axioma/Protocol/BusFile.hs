@@ -43,7 +43,7 @@ busFileTopic verbosity = do
   collected <- newMVar []
   tid <-
     forkIO $
-      tailLog path ["test"] 0 Nothing $ \storedBatch -> do
+      tailLog path ["test"] 0 $ \storedBatch -> do
         modifyMVar_ collected (pure . (storedBatch :))
         pure (if any ((== "halt") . post . snd) storedBatch then Halt else Continue)
   threadDelay 200000

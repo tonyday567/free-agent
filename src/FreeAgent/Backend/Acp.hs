@@ -65,9 +65,6 @@ module FreeAgent.Backend.Acp
     AcpPhase (..),
     AcpEmission (..),
     dshBody,
-
-    -- * Seat
-    acpHost,
   )
 where
 
@@ -94,7 +91,6 @@ import FreeAgent.Backend.StdPorts
     openStdPorts,
   )
 import FreeAgent.Backend.StdPorts qualified as Ports
-import FreeAgent.Host (BodyMode (..), Host (..))
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getEnvironment)
 import System.FilePath (takeDirectory)
@@ -690,31 +686,3 @@ acpPromptWithResponseOnSend onSend client micros sid promptText = do
       case emission of
         AcpProtocol _ -> collect emitBody next
         AcpPromptDone response messages -> pure (response, promptResult response messages)
-
--- ---------------------------------------------------------------------------
--- Seat
--- ---------------------------------------------------------------------------
-
--- | ACP seat: one persistent child, one session, one prompt per body — the
--- multi-turn repl the one-shot CLI seats cannot be.  The caller owns the
--- lifecycle: 'openAcp', 'acpInitialize', 'acpNewSession' (whose session id
--- is passed here), and 'closeAcp' when the seat stands down.
-acpHost ::
-  -- | Seat name (used as the 'from' field of reply posts).
-  Text ->
-  -- | Deadline for initialize/new/prompt turns, in microseconds.
-  Int ->
-  -- | System prompt text prepended to every message.
-  Text ->
-  AcpClient ->
-  -- | The ACP session id, from 'acpNewSession'.
-  SessionId ->
-  Host
-acpHost name micros systemPrompt c sid =
-  Host
-    { hostName = name,
-      hostBodyMode = BodyWhole,
-      hostRun = \bodies -> do
-        r <- acpPrompt c micros sid (systemPrompt <> "\n\nUser messages:\n" <> T.unlines bodies)
-        pure [prReply r]
-    }

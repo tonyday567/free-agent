@@ -131,9 +131,7 @@ Main modules:
 - `FreeAgent.Protocol.BusFile` — file cursors and the fsnotify tail loop.
 - `FreeAgent.Protocol.Heartbeat` — seat liveness files used by `bus status`.
 - `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.
-- `FreeAgent.Host` — generic host execution and response mapping.
 - `FreeAgent.Protocol.Runtime` — the live Backend seat loop: active-batch recovery, publication, transactions, cursors, heartbeats, transcripts, and stand-down.
-- `FreeAgent.Protocol.Quiesce` — the pure quiescence machine and its configuration.
 - `FreeAgent.Agent` — circuit bodies and pure meetings.
 
 ## Development

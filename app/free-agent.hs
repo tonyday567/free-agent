@@ -51,7 +51,6 @@ import FreeAgent.Cli.Config
   )
 import FreeAgent.Protocol (defaultProtocol, protocolSummary)
 import FreeAgent.Protocol.Mark (Mark (StandDown), markGlyph)
-import FreeAgent.Protocol.Quiesce (QuiesceConfig (..))
 import FreeAgent.Protocol.Refresh (preserveForRefresh, refreshCadence, refreshDue, refreshExitCode, refreshRequestPath, writeRefreshRequest)
 import FreeAgent.Protocol.Runtime (Seat (..), runSeat)
 import Options.Applicative
@@ -112,9 +111,7 @@ toKimiConfig h =
       kcNames = hcNames h,
       kcSessionFile = hcSessionFile h,
       kcModel = hcModel h,
-      kcProvider = hcProvider h,
-      kcQuiesce = hcQuiesce h,
-      kcPitboss = hcPitboss h
+      kcProvider = hcProvider h
     }
 
 toGatewayConfig :: HermesConfig -> GatewayCliConfig
@@ -123,9 +120,7 @@ toGatewayConfig h =
     { gcwRoot = hcRoot h,
       gcwNames = hcNames h,
       gcwBaseUrl = gwBaseUrl defaultGatewayConfig,
-      gcwKeyEnv = gwKeyEnv defaultGatewayConfig,
-      gcwQuiesce = hcQuiesce h,
-      gcwPitboss = hcPitboss h
+      gcwKeyEnv = gwKeyEnv defaultGatewayConfig
     }
 
 deliveryBudgetOpt :: Parser Int
@@ -309,10 +304,6 @@ agentNameOf (n : _) = n
 defaultSessionFile :: FilePath -> [Name] -> FilePath
 defaultSessionFile root names = root </> ".sessions" </> T.unpack (agentNameOf names) <> ".sid"
 
-buildQuiesce :: Maybe Int -> Maybe Name -> Maybe QuiesceConfig
-buildQuiesce Nothing _ = Nothing
-buildQuiesce (Just n) mp = Just (QuiesceConfig n (fromMaybe "pitboss" mp) 1000000)
-
 decoratePost :: TimedPost -> TimedPost
 decoratePost (ts, Post identity authors routes edges content) =
   (ts, Post identity authors routes edges decorated)
@@ -335,7 +326,6 @@ runHermesAuto threshold rebootFile budget cfg = do
       sessionFile = fromMaybe (defaultSessionFile root names) (hcSessionFile cfg)
       framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       backend = hermesBackend (hcModel cfg) (hcProvider cfg) (hcReasoning cfg) (hcYolo cfg) sessionFile
-      mQuiesce = buildQuiesce (hcQuiesce cfg) (hcPitboss cfg)
       automaticRefresh =
         case threshold of
           Nothing -> pure []
@@ -361,7 +351,7 @@ runHermesAuto threshold rebootFile budget cfg = do
         pure (framedPrompt <> note <> "\n\nUser messages:\n" <> renderMail storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  runSeat (Seat budget agentName names root mQuiesce backend promptFor automaticRefresh)
+  runSeat (Seat budget agentName names root backend promptFor automaticRefresh)
   requested <- doesFileExist (refreshRequestPath root agentName)
   if isJust threshold && requested then exitWith (ExitFailure refreshExitCode) else pure ()
 
@@ -380,8 +370,6 @@ runRefreshSupervisor budget threshold cfg = supervise Nothing []
         <> maybe [] (\model -> ["--model", T.unpack model]) (hcModel cfg)
         <> maybe [] (\provider -> ["--provider", T.unpack provider]) (hcProvider cfg)
         <> ["--no-yolo" | not (hcYolo cfg)]
-        <> maybe [] (\seconds -> ["--quiesce", show seconds]) (hcQuiesce cfg)
-        <> maybe [] (\pitboss -> ["--pitboss", T.unpack pitboss]) (hcPitboss cfg)
     supervise rebootFile recent = do
       executable <- getExecutablePath
       child <- spawnProcess executable (childArgs rebootFile)
@@ -405,11 +393,10 @@ runKimi budget cfg = do
       agentName = agentNameOf names
       sessionFile = fromMaybe (defaultSessionFile (kcRoot cfg) names) (kcSessionFile cfg)
       backend = kimiBackend (kcModel cfg) (kcProvider cfg) sessionFile
-      mQuiesce = buildQuiesce (kcQuiesce cfg) (kcPitboss cfg)
       promptFor = pure . ("\n\nUser messages:\n" <>) . renderMail
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  runSeat (Seat budget agentName names (kcRoot cfg) mQuiesce backend promptFor (pure []))
+  runSeat (Seat budget agentName names (kcRoot cfg) backend promptFor (pure []))
 
 runDsh :: Int -> DshConfig -> IO ()
 runDsh budget cfg = do
@@ -417,12 +404,11 @@ runDsh budget cfg = do
       agentName = agentNameOf names
       sessionPath = dcRoot cfg </> ".transcripts" </> T.unpack agentName <> ".sid"
       backend = dshBackend Nothing (dcDshPatch cfg) (dcDshModelPatch cfg) sessionPath
-      mQuiesce = buildQuiesce (dcQuiesce cfg) (dcPitboss cfg)
   createDirectoryIfMissing True (takeDirectory sessionPath)
   TIO.putStrLn $ "   patch: " <> T.pack (dcDshPatch cfg)
   forM_ (dcDshModelPatch cfg) $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeat (Seat budget agentName names (dcRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names (dcRoot cfg) backend (pure . renderMail) (pure []))
 
 runDshAcp :: Int -> DshAcpConfig -> IO ()
 runDshAcp budget cfg = do
@@ -443,7 +429,6 @@ runDshAcp budget cfg = do
           workspace
           dshHome
           sessionPath
-      mQuiesce = buildQuiesce (dacQuiesce cfg) (dacPitboss cfg)
   createDirectoryIfMissing True workspace
   createDirectoryIfMissing True dshHome
   createDirectoryIfMissing True (takeDirectory sessionPath)
@@ -453,7 +438,7 @@ runDshAcp budget cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack basePatch
   forM_ modelPatch $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeat (Seat budget agentName names root mQuiesce backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names root backend (pure . renderMail) (pure []))
 
 acpTurnMicros :: Int
 acpTurnMicros = 600_000_000
@@ -468,9 +453,8 @@ runAcp budget cfg = do
           defaultAcpConfig {acpCommand = acAcpCommand cfg, acpWorkDir = acRoot cfg}
           acpTurnMicros
           framedPrompt
-      mQuiesce = buildQuiesce (acQuiesce cfg) (acPitboss cfg)
   TIO.putStrLn $ "   protocol: acp (" <> T.pack (acAcpCommand cfg) <> ")"
-  runSeat (Seat budget agentName names (acRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names (acRoot cfg) backend (pure . renderMail) (pure []))
 
 runLlm :: Int -> LlmConfig -> IO ()
 runLlm budget cfg = do
@@ -490,10 +474,9 @@ runLlm budget cfg = do
                 key = T.pack k
               }
           backend = directHttpBackend bareCfg ""
-          mQuiesce = buildQuiesce (lcQuiesce cfg) (lcPitboss cfg)
       TIO.putStrLn $ "   base: " <> baseUrl bareCfg
       TIO.putStrLn $ "   model: " <> model bareCfg
-      runSeat (Seat budget agentName names (lcRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
+      runSeat (Seat budget agentName names (lcRoot cfg) backend (pure . renderMail) (pure []))
 
 runGateway :: Int -> GatewayCliConfig -> IO ()
 runGateway budget cfg = do
@@ -503,16 +486,14 @@ runGateway budget cfg = do
       framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       gwCfg = defaultGatewayConfig {gwBaseUrl = gcwBaseUrl cfg, gwKeyEnv = gcwKeyEnv cfg, gwCwd = home </> "pit"}
       backend = gatewayBackend gwCfg framedPrompt
-      mQuiesce = buildQuiesce (gcwQuiesce cfg) (gcwPitboss cfg)
   TIO.putStrLn $ "   gateway: " <> gwBaseUrl gwCfg
-  runSeat (Seat budget agentName names (gcwRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names (gcwRoot cfg) backend (pure . renderMail) (pure []))
 
 runCommand :: Int -> CommandConfig -> IO ()
 runCommand budget cfg = do
   let names = ccNames cfg
       agentName = agentNameOf names
       backend = commandBackend (ccCmd cfg) (ccArgs cfg)
-      mQuiesce = buildQuiesce (ccQuiesce cfg) (ccPitboss cfg)
   TIO.putStrLn $ "   command: " <> T.pack (ccCmd cfg) <> " " <> T.intercalate " " (map T.pack (ccArgs cfg))
   case swallowedSeatOption (ccArgs cfg) of
     [] -> pure ()
@@ -522,5 +503,5 @@ runCommand budget cfg = do
           <> T.intercalate ", " (map T.pack shadowed)
           <> " came after `--`, so it is the command's argv and the seat never saw "
           <> (if length shadowed == 1 then "it." else "them.")
-          <> " Put the seat's own flags before --cmd: `--quiesce 2 --cmd /bin/sh -- -c ...`"
-  runSeat (Seat budget agentName names (ccRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
+          <> " Put the seat's own flags before --cmd: `--delivery-budget 2 --cmd /bin/sh -- -c ...`"
+  runSeat (Seat budget agentName names (ccRoot cfg) backend (pure . renderMail) (pure []))

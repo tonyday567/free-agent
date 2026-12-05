@@ -12,7 +12,7 @@ where
 import Circuit.Parser.Framing (TimedPost)
 import Circuit.Post (PendingPost, Post (..), pendingPost)
 import Control.Exception (IOException, bracket, onException, throwIO, try)
-import Control.Monad (forM, forM_)
+import Control.Monad (forM)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (nub)
 import Data.Maybe (fromMaybe)
@@ -37,7 +37,6 @@ import FreeAgent.Protocol.BusFile
   )
 import FreeAgent.Protocol.Heartbeat (HbState (..), writeHeartbeat)
 import FreeAgent.Protocol.Mark (Mark (..), controlMark, isEscalate, isHalt, markGlyph)
-import FreeAgent.Protocol.Quiesce (Decision (..), QuiesceConfig (..))
 import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, removeFile)
 import System.Environment (setEnv)
@@ -59,7 +58,6 @@ data Seat = Seat
     seatName :: Name,
     seatNames :: [Name],
     seatRoot :: FilePath,
-    seatQuiesce :: Maybe QuiesceConfig,
     seatBackend :: Backend,
     seatPrompt :: [TimedPost] -> IO Text,
     seatAfterCompleted :: IO [PendingPost Natural [] Text Text]
@@ -107,28 +105,10 @@ runSeat seat = do
             (newState, stored) <- commitStamper root (state, pending)
             writeIORef stamper newState
             pure stored
-          onQuiesce decision = do
-            let qc = fromMaybe (error "quiesce action without config") (seatQuiesce seat)
-            _ <- appendPost (pendingPost [agentName] [qcPitboss qc] (decisionBody decision))
-            pure ()
           stopping stored = case controlMark (snd stored) of
             Just mark -> isHalt mark || isEscalate mark
             Nothing -> False
           controlFlow stored = do
-            case controlMark (snd stored) of
-              Just mark
-                | isEscalate mark ->
-                    forM_ (seatQuiesce seat) $ \qc -> do
-                      let relay newStamp =
-                            Post
-                              newStamp
-                              [agentName]
-                              [qcPitboss qc]
-                              [stamp (snd stored)]
-                              (markGlyph Escalate <> " escalation received; standing down")
-                      _ <- appendPost relay
-                      pure ()
-              _ -> pure ()
             current <- readCursor root agentName
             writeCursor root agentName (max current (stamp (snd stored) + 1))
             pure Halt
@@ -276,7 +256,7 @@ runSeat seat = do
       TIO.putStrLn $ "   cursor: " <> T.pack (cursorPath root agentName) <> " @ " <> T.pack (show cursor)
       writeHeartbeat root agentName Wake
       let follow =
-            tailLog path names cursor (fmap (\qc -> (qc, onQuiesce)) (seatQuiesce seat)) $ \storedBatch -> do
+            tailLog path names cursor $ \storedBatch -> do
               writeHeartbeat root agentName Working
               result <- runBatch storedBatch
               writeHeartbeat root agentName Idle

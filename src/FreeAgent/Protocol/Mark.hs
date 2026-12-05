@@ -37,10 +37,8 @@ data Mark
     Escalate
   | -- | 🟢 halt: landed.
     Landed
-  | -- | 🔵 halt: standing down / quiescent.
+  | -- | 🔵 halt: standing down.
     StandDown
-  | -- | ⌛ timeout stand-down: gave up waiting. Not a halt — loops keep spinning.
-    Timeout
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | The glyph that renders a mark.
@@ -52,7 +50,6 @@ markGlyph = \case
   Escalate -> "\x1F534" -- 🔴
   Landed -> "\x1F7E2" -- 🟢
   StandDown -> "\x1F535" -- 🔵
-  Timeout -> "\x231B" -- ⌛
 
 -- | Parse a mark from the start of a payload. Tolerates the emoji variation
 -- selector (U+FE0F) between glyph and rest. Exact glyphs only — no fuzzy
@@ -93,7 +90,6 @@ controlMark p =
     line = T.strip (T.takeWhile (/= '\n') (post p))
 
 -- | Halt marks: the exchange is over. 'Landed' and 'StandDown'.
--- 'Timeout' is deliberately not one — a timeout decides nothing.
 isHalt :: Mark -> Bool
 isHalt = \case
   Landed -> True

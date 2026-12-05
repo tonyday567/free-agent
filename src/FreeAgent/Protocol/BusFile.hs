@@ -30,20 +30,14 @@ module FreeAgent.Protocol.BusFile
   )
 where
 
-import Circuit.Channel (Channel (..), Moore)
 import Circuit.Parser.Framing (TimedPost)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Circuit.Post (stamp)
 import Control.Concurrent.MVar (newMVar, withMVar)
 import Control.Concurrent.STM
-  ( TVar,
-    atomically,
-    check,
-    modifyTVar',
+  ( atomically,
     newEmptyTMVarIO,
     newTVarIO,
-    orElse,
-    readTVar,
     readTVarIO,
     takeTMVar,
     tryPutTMVar,
@@ -61,9 +55,8 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
-import FreeAgent.Post.Name (Name)
+import FreeAgent.Protocol (Name)
 import FreeAgent.Protocol.Bus (decodeLogStrict, readFileStrict, readLogStrict, readSince, touchLog, withLogRead)
-import FreeAgent.Protocol.Quiesce
 import Numeric.Natural (Natural)
 import System.Directory (doesFileExist, listDirectory, removeFile)
 import System.FSNotify (Event (..), watchDir, withManager)
@@ -81,14 +74,6 @@ import Text.Read (readMaybe)
 -- timeout.
 data Flow = Continue | Halt
   deriving (Eq, Show)
-
--- | One machine tick: the next state.
-stepQ :: Moore (,) Int (->) QEvent (Maybe Decision) -> Int -> QEvent -> Int
-stepQ (Channel k _) s i = k (s, i)
-
--- | The observation at a state.
-observeQ :: Moore (,) Int (->) QEvent (Maybe Decision) -> Int -> Maybe Decision
-observeQ (Channel _ o) s = snd (o s)
 
 -- | Path to the cursor file for an agent.
 --
@@ -293,15 +278,6 @@ attachHuman root name = do
 -- per process — a held read handle makes the append fail with
 -- "resource busy (file is locked)".
 --
--- When a quiescence config is supplied, a pump interprets 'quiesceAgent'
--- at the wait boundary: each wake re-drains (a missed FSEvent must not
--- strand an addressed post), a wake that delivered nothing addressed feeds
--- one 'Tick', unaddressed appends feed 'Activity' (which never resets the
--- count), and deliveries feed 'Delivered'. After the configured number of
--- consecutive empty cycles the pump emits the machine's 'Decision' to the
--- action and the loop exits — so a silent bus stands down while a chatty
--- one does not star.
---
 -- The loop also exits when a callback returns 'Halt'.
 tailLog ::
   -- | Path to @log.jsonl@.
@@ -310,17 +286,15 @@ tailLog ::
   [Name] ->
   -- | Starting cursor.
   Natural ->
-  -- | Optional quiescence config and verdict action.
-  Maybe (QuiesceConfig, Decision -> IO ()) ->
   -- | Callback for one drained batch; return 'Halt' to stop.
   ([TimedPost] -> IO Flow) ->
   IO ()
-tailLog path names startCursor mQuiesce cb = do
+tailLog path names startCursor cb = do
   exists <- doesFileExist path
   unless exists $ do
     -- Touch an empty log so the scribe has a file to append to.
     touchLog path
-  (off0, halted0, _, _) <- drainFrom 0 startCursor (\_ -> pure ())
+  (off0, halted0) <- drainFrom 0 startCursor (\_ -> pure ())
   offRef <- newIORef off0
   halted <- newTVarIO halted0
   lock <- newMVar ()
@@ -328,24 +302,18 @@ tailLog path names startCursor mQuiesce cb = do
       dir = takeDirectory path
   withManager $ \mgr -> do
     signal <- newEmptyTMVarIO
-    -- Addressed posts the watcher drained since the pump last classified
-    -- a wake; only deliveries reset the quiescence count.
-    delivered <- newTVarIO 0 :: IO (TVar Int)
     _ <- watchDir mgr dir (\ev -> takeFileName (eventPath ev) == logName) $ \_ev -> do
-      (_, _, nDeliv) <- drainLocked lock offRef halted 0
+      _ <- drainLocked lock offRef halted
       atomically $ do
-        modifyTVar' delivered (+ nDeliv)
         _ <- tryPutTMVar signal ()
         pure ()
     -- Registration gap: a post appended before the watch was registered
     -- fired no event; read it by offset.
-    _ <- drainLocked lock offRef halted 0
-    case mQuiesce of
-      Nothing -> pollLoop lock offRef signal halted
-      Just (qc, onQuiesce) -> quiescePump qc signal delivered halted lock offRef onQuiesce
+    _ <- drainLocked lock offRef halted
+    pollLoop lock offRef signal halted
   where
-    -- \| No-quiesce poll loop: wait on fsnotify with a 1 s timeout, then
-    -- manually re-drain.  FSEvents on macOS does not reliably fire on
+    -- Wait on fsnotify with a 1 s timeout, then manually re-drain.
+    -- FSEvents on macOS does not reliably fire on
     -- append, so the timeout fallback ensures delivery within ~1 s.
     pollLoop lock offRef signal halted = do
       h <- readTVarIO halted
@@ -355,14 +323,12 @@ tailLog path names startCursor mQuiesce cb = do
           -- An event or the poll fallback: both are one drain. A decided
           -- halt is written by the drain that decided it, under the lock.
           _ <- timeout 1_000_000 (atomically (takeTMVar signal))
-          _ <- drainLocked lock offRef halted 0
+          _ <- drainLocked lock offRef halted
           pollLoop lock offRef signal halted
     -- Deliveries are serialized: the offset is read, the log drained,
     -- and the offset advanced under one lock, so the fsnotify watcher
     -- and the poll fallback cannot both deliver a post when a callback
-    -- runs longer than the poll interval. The drain also reports how many
-    -- complete lines it saw and how many addressed posts it delivered, so
-    -- the quiescence pump can tell delivery from chatter.
+    -- runs longer than the poll interval.
     --
     -- The halt decision is read and written under that same lock. A callback
     -- that returns 'Halt' closes the exchange before the lock is released, so
@@ -376,15 +342,15 @@ tailLog path names startCursor mQuiesce cb = do
     -- notice may wake the watcher, but cannot make it present the same input
     -- again; the separate settlement cursor stays unmoved for explicit retry.
     -- A decode failure happens before either commit and keeps its suffix.
-    drainLocked lock offRef halted filt = withMVar lock $ \_ -> do
+    drainLocked lock offRef halted = withMVar lock $ \_ -> do
       haltedNow <- readTVarIO halted
       if haltedNow
-        then pure (True, 0, 0)
+        then pure True
         else do
           off <- readIORef offRef
-          (_, h, nAll, nDeliv) <- drainFrom off filt (writeIORef offRef)
+          (_, h) <- drainFrom off 0 (writeIORef offRef)
           when h (atomically (writeTVar halted True))
-          pure (h, nAll, nDeliv)
+          pure h
     drainFrom off since commitOffset = do
       (ls, off') <- readCompleteLines off
       posts <-
@@ -392,10 +358,9 @@ tailLog path names startCursor mQuiesce cb = do
           (ioError . userError . malformedSuffix off)
           pure
           (decodeLogStrict (T.unlines ls))
-      let batch = readSince posts names since
-      (nDeliv, halted) <- deliver batch `onException` commitOffset off'
+      halted <- deliver (readSince posts names since) `onException` commitOffset off'
       commitOffset off'
-      pure (off', halted, length ls, nDeliv)
+      pure (off', halted)
 
     malformedSuffix off errors =
       "FreeAgent.Protocol.BusFile: "
@@ -407,10 +372,8 @@ tailLog path names startCursor mQuiesce cb = do
 
     -- Present each complete drained batch oldest first. An empty drain does
     -- not invoke the callback.
-    deliver [] = pure (0, False)
-    deliver ps = do
-      flow <- cb ps
-      pure (length ps, flow == Halt)
+    deliver [] = pure False
+    deliver ps = (== Halt) <$> cb ps
 
     readCompleteLines off = withLogRead path $ \h -> do
       hSeek h AbsoluteSeek off
@@ -427,42 +390,3 @@ tailLog path names startCursor mQuiesce cb = do
           ( T.lines (TE.decodeUtf8 (BS.take (i + 1) bs)),
             off + fromIntegral i + 1
           )
-
-    -- Wait for a halt or a new-posts signal, whichever lands first.
-    awaitEvent signal halted =
-      (readTVar halted >>= check >> pure True)
-        `orElse` (takeTMVar signal >> pure False)
-
-    -- The quiescence pump: the IO interpretation of 'quiesceAgent' at the
-    -- wait boundary. Every wake re-drains, then classifies the wake for
-    -- the machine: deliveries feed 'Delivered', unaddressed appends feed
-    -- 'Activity' before the tick, and a wake that delivered nothing
-    -- addressed feeds one 'Tick'. The verdict runs the action once and
-    -- the pump exits.
-    quiescePump qc signal delivered halted lock offRef onQuiesce = go 0
-      where
-        sys = quiesceAgent (qcCycles qc)
-        go count = do
-          h <- readTVarIO halted
-          if h
-            then pure ()
-            else do
-              m <- timeout (qcCycleMicros qc) (atomically (awaitEvent signal halted))
-              case m of
-                Just True -> pure ()
-                _ -> do
-                  (h', nAll, nDelivLocal) <- drainLocked lock offRef halted 0
-                  if h'
-                    then pure ()
-                    else do
-                      nDeliv <- atomically $ do
-                        n <- readTVar delivered
-                        writeTVar delivered 0
-                        pure (n + nDelivLocal)
-                      let count'
-                            | nDeliv > 0 = stepQ sys count Delivered
-                            | nAll > 0 = stepQ sys (stepQ sys count Activity) Tick
-                            | otherwise = stepQ sys count Tick
-                      case observeQ sys count' of
-                        Just d -> onQuiesce d
-                        Nothing -> go count'

@@ -11,9 +11,8 @@ homepage: https://github.com/tonyday567/free-agent#readme
 bug-reports: https://github.com/tonyday567/free-agent/issues
 synopsis: Free agent runtime above circuits
 description:
-  FreeAgent category and Layer folds, one-shot Host algebra (process / CLI /
-  API hosts) folded into Body clients, process ports, Backend sessions, and
-  the file-log bus runtime.
+  FreeAgent agents, process ports, Backend sessions, and the file-log bus
+  runtime.
 
 build-type: Simple
 tested-with:
@@ -57,14 +56,11 @@ library
     FreeAgent.Backend.Usage
     FreeAgent.Cli.Bus
     FreeAgent.Cli.Config
-    FreeAgent.Host
-    FreeAgent.Post.Name
     FreeAgent.Protocol
     FreeAgent.Protocol.Bus
     FreeAgent.Protocol.BusFile
     FreeAgent.Protocol.Heartbeat
     FreeAgent.Protocol.Mark
-    FreeAgent.Protocol.Quiesce
     FreeAgent.Protocol.Refresh
     FreeAgent.Protocol.Runtime
 
@@ -99,7 +95,6 @@ executable free-agent-axioma
   ghc-options: -threaded
   other-modules:
     Axioma.Agent
-    Axioma.Agent.Host
     Axioma.Backend.Acp
     Axioma.Backend.Activity
     Axioma.Backend.Cli
@@ -111,7 +106,6 @@ executable free-agent-axioma
     Axioma.Protocol.BusFile
     Axioma.Protocol.Heartbeat
     Axioma.Protocol.Mark
-    Axioma.Protocol.Quiesce
     Axioma.Protocol.Refresh
     Axioma.Test
 

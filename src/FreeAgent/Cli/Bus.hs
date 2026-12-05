@@ -438,7 +438,7 @@ runWatch root names = do
   let start = case posts of
         [] -> 0
         _ -> highestId posts + 1
-  tailLog path names start Nothing $ \batch -> do
+  tailLog path names start $ \batch -> do
     traverse_ (TIO.putStrLn . encodeRow) batch
     hFlush stdout
     pure Continue

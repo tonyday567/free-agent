@@ -11,18 +11,15 @@ import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
 import Circuit.Parser.Json (Json (..), decodeJson)
-import Circuit.Post (Post (..), pendingPost)
 import Control.Monad (when)
 import Data.IORef (newIORef)
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
-import FreeAgent.Agent (runPosts)
-import FreeAgent.Backend.Acp (AcpClient (..), AcpConfig (..), AcpEmission (..), AcpPhase (..), DshAct (..), DshChannel (..), PromptResult (..), Update (..), acpHost, acpInitialize, acpNewSession, closeAcp, defaultAcpConfig, dshBody, frameUpdate, jsonToInt, promptResult)
+import FreeAgent.Backend.Acp (AcpClient (..), AcpConfig (..), AcpEmission (..), AcpPhase (..), DshAct (..), DshChannel (..), PromptResult (..), Update (..), acpInitialize, acpNewSession, acpPrompt, closeAcp, defaultAcpConfig, dshBody, frameUpdate, jsonToInt, promptResult)
 import FreeAgent.Backend.Activity
 import FreeAgent.Backend.StdPorts (DoubleStep (..), scriptedDouble)
-import FreeAgent.Host (hostBody)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 
@@ -52,13 +49,10 @@ acpTopic verbosity = do
       checkV verbosity "R2a initialize and session/new yield the peer's session id" $
         msid == Just "fake-session"
     let sid = fromMaybe "fake-session" msid
-        sh = hostBody (acpHost "acp-seat" 1_000_000 "You are terse." client sid)
-        ask = pendingPost ["human"] ["acp-seat"] "hello" 0
-    outs <- runPosts [] sh [ask]
-    replyCheck <- checkV verbosity "R2a the ACP seat answers from the streamed chunk" $
-      case outs of
-        [o] -> from o == ["acp-seat"] && post o == "acp says hi"
-        _ -> False
+    result <- acpPrompt client 1_000_000 sid "You are terse.\n\nUser messages:\nhello\n"
+    replyCheck <-
+      checkV verbosity "R2a the ACP prompt returns the streamed chunk" $
+        prReply result == "acp says hi"
     pure [sessionCheck, replyCheck]
 
   bodyChecks <- acpBodyWitness verbosity

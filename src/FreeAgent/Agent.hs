@@ -18,7 +18,7 @@ import Circuit.Category (K (..))
 import Circuit.Channel (Body, Channel (Channel), Step (..), bodyAsStep)
 import Circuit.Post
 import Data.Text (Text)
-import FreeAgent.Post.Name (Name)
+import FreeAgent.Protocol (Name)
 import Numeric.Natural (Natural)
 
 -- | A body with explicit state and interface.

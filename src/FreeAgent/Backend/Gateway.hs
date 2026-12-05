@@ -1,8 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | Hermes gateway api_server client: one persistent server-side session as
--- a 'Host' seat.
+-- | Hermes gateway api_server client: one persistent server-side session.
 --
 -- The api_server (part of @hermes gateway run@) offers @POST \/api\/sessions@
 -- and @POST \/api\/sessions\/{id}\/chat\/stream@ — SSE event streams with
@@ -27,9 +26,6 @@ module FreeAgent.Backend.Gateway
     -- * Turns
     gatewayChat,
 
-    -- * Host seat
-    gatewayHost,
-
     -- * SSE framing (exposed for pure tests)
     parseSseFrame,
   )
@@ -46,7 +42,6 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8)
 import FreeAgent.Backend.StdPorts (frameAgent, sseMarks)
-import FreeAgent.Host (BodyMode (..), Host (..))
 import Network.HTTP.Client
 import Network.HTTP.Types (RequestHeaders, statusCode)
 import System.Environment (lookupEnv)
@@ -125,9 +120,8 @@ openGateway cfg = do
 -- mark, return the completed reply text.
 --
 -- The reply is the @assistant.completed@ content when it arrives, else the
--- accumulated @assistant.delta@ stream.  HTTP and stream failures come back
--- as 🔴-prefixed text (the 'FreeAgent.Host.chatCompletion' convention), so
--- a failing gateway surfaces as a bus post, not a crash.
+-- accumulated @assistant.delta@ stream. HTTP and stream failures come back
+-- as 🔴-prefixed text, so a failing gateway surfaces as a bus post, not a crash.
 gatewayChat :: GatewayClient -> Text -> IO Text
 gatewayChat c msg = do
   req0 <- parseRequest (T.unpack (gwBaseUrl (gcConfig c)) <> "/api/sessions/" <> T.unpack (gcSessionId c) <> "/chat/stream")
@@ -166,27 +160,6 @@ gatewayChat c msg = do
     finish (deltas, completed) =
       let r = fromMaybe deltas completed
        in if T.null (T.strip r) then "🔴 empty reply stream" else r
-
--- ---------------------------------------------------------------------------
--- Host seat
--- ---------------------------------------------------------------------------
-
--- | A 'Host' backed by the gateway session. Each delivered post becomes one
--- user message and produces one response text.
-gatewayHost ::
-  -- | Host name (used as the 'from' field of reply posts).
-  Text ->
-  -- | System prompt text prepended to every message.
-  Text ->
-  GatewayClient ->
-  Host
-gatewayHost name systemPrompt c =
-  Host
-    { hostName = name,
-      hostBodyMode = BodyWhole,
-      hostRun = \bodies ->
-        (: []) <$> gatewayChat c (systemPrompt <> "\n\nUser messages:\n" <> T.unlines bodies)
-    }
 
 -- ---------------------------------------------------------------------------
 -- SSE framing

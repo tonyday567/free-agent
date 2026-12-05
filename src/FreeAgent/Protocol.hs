@@ -7,7 +7,8 @@
 -- wire exactly: kind words remain uppercase and case-sensitive, and no
 -- compatibility reader is introduced.
 module FreeAgent.Protocol
-  ( Protocol (..),
+  ( Name,
+    Protocol (..),
     defaultProtocol,
     PostKind (..),
     kindWord,
@@ -30,6 +31,9 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Numeric.Natural (Natural)
 import Text.Read (readMaybe)
+
+-- | A seat or addressee name on the bus.
+type Name = Text
 
 -- | Every hardcoded text token used to classify bus posts, address a reply,
 -- suppress an empty reply, or render an executable check result.

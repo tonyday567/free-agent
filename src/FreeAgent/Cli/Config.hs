@@ -25,8 +25,6 @@ module FreeAgent.Cli.Config
     modelOpt,
     providerOpt,
     reasoningOpt,
-    quiesceOpt,
-    pitbossOpt,
   )
 where
 
@@ -61,9 +59,7 @@ data HermesConfig = HermesConfig
     hcModel :: Maybe Text,
     hcProvider :: Maybe Text,
     hcReasoning :: Maybe Text,
-    hcYolo :: Bool,
-    hcQuiesce :: Maybe Int,
-    hcPitboss :: Maybe Name
+    hcYolo :: Bool
   }
   deriving (Show)
 
@@ -72,9 +68,7 @@ data KimiConfig = KimiConfig
     kcNames :: [Name],
     kcSessionFile :: Maybe FilePath,
     kcModel :: Maybe Text,
-    kcProvider :: Maybe Text,
-    kcQuiesce :: Maybe Int,
-    kcPitboss :: Maybe Name
+    kcProvider :: Maybe Text
   }
   deriving (Show)
 
@@ -82,9 +76,7 @@ data DshConfig = DshConfig
   { dcRoot :: FilePath,
     dcNames :: [Name],
     dcDshPatch :: FilePath,
-    dcDshModelPatch :: Maybe FilePath,
-    dcQuiesce :: Maybe Int,
-    dcPitboss :: Maybe Name
+    dcDshModelPatch :: Maybe FilePath
   }
   deriving (Show)
 
@@ -96,9 +88,7 @@ data DshAcpConfig = DshAcpConfig
     dacDshPatch :: FilePath,
     dacDshModelPatch :: Maybe FilePath,
     dacDshHome :: FilePath,
-    dacWorkspace :: FilePath,
-    dacQuiesce :: Maybe Int,
-    dacPitboss :: Maybe Name
+    dacWorkspace :: FilePath
   }
   deriving (Show)
 
@@ -107,9 +97,7 @@ data LlmConfig = LlmConfig
     lcNames :: [Name],
     lcModel :: Maybe Text,
     lcBaseUrl :: Text,
-    lcKeyEnv :: String,
-    lcQuiesce :: Maybe Int,
-    lcPitboss :: Maybe Name
+    lcKeyEnv :: String
   }
   deriving (Show)
 
@@ -117,9 +105,7 @@ data CommandConfig = CommandConfig
   { ccRoot :: FilePath,
     ccNames :: [Name],
     ccCmd :: FilePath,
-    ccArgs :: [String],
-    ccQuiesce :: Maybe Int,
-    ccPitboss :: Maybe Name
+    ccArgs :: [String]
   }
   deriving (Show)
 
@@ -127,9 +113,7 @@ data GatewayCliConfig = GatewayCliConfig
   { gcwRoot :: FilePath,
     gcwNames :: [Name],
     gcwBaseUrl :: Text,
-    gcwKeyEnv :: String,
-    gcwQuiesce :: Maybe Int,
-    gcwPitboss :: Maybe Name
+    gcwKeyEnv :: String
   }
   deriving (Show)
 
@@ -139,9 +123,7 @@ data AcpCliConfig = AcpCliConfig
   { acRoot :: FilePath,
     acNames :: [Name],
     -- | The ACP executable (default @kimi@; invoked as @kimi acp@).
-    acAcpCommand :: FilePath,
-    acQuiesce :: Maybe Int,
-    acPitboss :: Maybe Name
+    acAcpCommand :: FilePath
   }
   deriving (Show)
 
@@ -156,9 +138,7 @@ defaultLlmConfig =
       lcNames = [],
       lcModel = Nothing,
       lcBaseUrl = "https://api.deepseek.com/v1",
-      lcKeyEnv = "DEEPSEEK_API_KEY",
-      lcQuiesce = Nothing,
-      lcPitboss = Nothing
+      lcKeyEnv = "DEEPSEEK_API_KEY"
     }
 
 -- ---------------------------------------------------------------------------
@@ -232,26 +212,6 @@ reasoningOpt =
           <> help "Hermes reasoning level (low|high|xhigh|max|ultra)"
       )
 
-quiesceOpt :: Parser (Maybe Int)
-quiesceOpt =
-  optional $
-    option
-      auto
-      ( long "quiesce"
-          <> metavar "N"
-          <> help "Exit after N empty one-second cycles"
-      )
-
-pitbossOpt :: Parser (Maybe Name)
-pitbossOpt =
-  optional $
-    option
-      (T.pack <$> str)
-      ( long "pitboss"
-          <> metavar "NAME"
-          <> help "Recipient for the quiescence marker (default: pitboss)"
-      )
-
 -- ---------------------------------------------------------------------------
 -- Backend-specific parsers
 -- ---------------------------------------------------------------------------
@@ -266,8 +226,6 @@ parseHermesConfig =
     <*> providerOpt
     <*> reasoningOpt
     <*> yoloOpt
-    <*> quiesceOpt
-    <*> pitbossOpt
   where
     yoloOpt = not <$> switch (long "no-yolo" <> help "Do not pass --yolo to hermes")
 
@@ -278,8 +236,6 @@ parseDshConfig =
     <*> namesOpt
     <*> dshPatchOpt
     <*> optional dshModelPatchOpt
-    <*> quiesceOpt
-    <*> pitbossOpt
   where
     dshPatchOpt =
       strOption
@@ -303,8 +259,6 @@ parseDshAcpConfig =
     <*> optional dshModelPatchOpt
     <*> dshHomeOpt
     <*> workspaceOpt
-    <*> quiesceOpt
-    <*> pitbossOpt
   where
     dshPatchOpt =
       strOption
@@ -339,8 +293,6 @@ parseLlmConfig =
     <*> modelOpt
     <*> baseUrlOpt
     <*> keyEnvOpt
-    <*> quiesceOpt
-    <*> pitbossOpt
   where
     baseUrlOpt =
       option
@@ -367,8 +319,6 @@ parseCommandConfig =
     <*> namesOpt
     <*> cmdOpt
     <*> argsOpt
-    <*> quiesceOpt
-    <*> pitbossOpt
   where
     cmdOpt =
       strOption
@@ -390,8 +340,8 @@ parseCommandConfig =
 -- that runs without the flag it appears to carry, and the only trace is the
 -- banner printing the resolved argv.
 --
--- >>> swallowedSeatOption ["ack", "--quiesce", "2"]
--- ["--quiesce"]
+-- >>> swallowedSeatOption ["ack", "--delivery-budget", "2"]
+-- ["--delivery-budget"]
 -- >>> swallowedSeatOption ["-c", "echo hi"]
 -- []
 -- >>> swallowedSeatOption ("--root" : [])
@@ -405,9 +355,7 @@ swallowedSeatOption = filter (`elem` seatFlags)
         "-n",
         "--name",
         "--cmd",
-        "--delivery-budget",
-        "--quiesce",
-        "--pitboss"
+        "--delivery-budget"
       ]
 
 parseAcpConfig :: Parser AcpCliConfig
@@ -416,8 +364,6 @@ parseAcpConfig =
     <$> rootOpt
     <*> namesOpt
     <*> acpCmdOpt
-    <*> quiesceOpt
-    <*> pitbossOpt
   where
     acpCmdOpt =
       strOption
