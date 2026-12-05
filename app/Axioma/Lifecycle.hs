@@ -7,11 +7,13 @@ module Axioma.Lifecycle
   )
 where
 
-import Axioma.Common (assert, pendingPost, tempRoot)
+import Axioma.Test (tempRoot)
+import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Parser.Framing (TimedPost)
-import Circuit.Post (stamp)
+import Circuit.Post (pendingPost, stamp)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, displayException, try)
+import Control.Monad (when)
 import Data.List (sort)
 import Data.Text qualified as T
 import Free.Agent.Bus (postLocal, readLogStrict, withBusFiles)
@@ -20,15 +22,13 @@ import System.FilePath ((</>))
 import System.IO (IOMode (AppendMode), withFile)
 import System.Timeout (timeout)
 
-lifecycleTopic :: IO ()
-lifecycleTopic = do
-  -------------------------------------------------------------------------
+lifecycleTopic :: Verbosity -> IO [Bool]
+lifecycleTopic verbosity = do
   -- A bus-path handle held in this process excludes another bus-path writer.
   -- The contender must wait for handle release rather than interleaving an
   -- open/write window with the holder.
-  -------------------------------------------------------------------------
-  putStrLn "same-process bus-handle exclusion"
-  do
+  when (verbosity == Axioms) $ putStrLn "same-process bus-handle exclusion"
+  handleChecks <- do
     root <- tempRoot "free-agent-handle-exclusion"
     _ <- postLocal root (pendingPost ["seed"] ["seat"] "seed")
     started <- newEmptyMVar
@@ -41,29 +41,32 @@ lifecycleTopic = do
       takeMVar started
       threadDelay 50_000
       timeout 1_000_000 (takeMVar result)
-    assert "a same-process bus writer waits for an open log handle" $
+    earlyCheck <- checkV verbosity "a same-process bus writer waits for an open log handle" $
       case early of
         Nothing -> True
         Just _ -> False
     settled <- timeout 5_000_000 (takeMVar result)
-    case settled of
-      Just (Left err) -> assert "contending writer failed" False >> putStrLn (displayException err)
-      _ -> pure ()
-    assert "the contender completes after handle release" $
+    errorChecks <- case settled of
+      Just (Left err) -> do
+        failed <- checkV verbosity "contending writer failed" False
+        putStrLn (displayException err)
+        pure [failed]
+      _ -> pure []
+    settledCheck <- checkV verbosity "the contender completes after handle release" $
       case settled of
         Just (Right _) -> True
         _ -> False
     (posts :: [TimedPost]) <- readLogStrict (root </> "log.jsonl")
-    assert "both posts survive the excluded handle windows" $
-      length posts == 2
+    postsCheck <-
+      checkV verbosity "both posts survive the excluded handle windows" $
+        length posts == 2
     removePathForcibly root
+    pure ([earlyCheck] <> errorChecks <> [settledCheck, postsCheck])
 
-  -------------------------------------------------------------------------
   -- Concurrent locked appends assign unique file-positional ids and lose no
   -- posts. This tests the file kernel itself, without a persister or image.
-  -------------------------------------------------------------------------
-  putStrLn "locked concurrent file appends"
-  do
+  when (verbosity == Axioms) $ putStrLn "locked concurrent file appends"
+  lockChecks <- do
     root <- tempRoot "free-agent-lock-stress"
     let writers = 4
         iterations = 25
@@ -84,12 +87,17 @@ lifecycleTopic = do
         )
         (zip [1 :: Int ..] dones)
       mapM takeMVar dones
-    case result of
-      Nothing -> assert "lock stress completes within 60s" False
+    checks <- case result of
+      Nothing -> (: []) <$> checkV verbosity "lock stress completes within 60s" False
       Just collected -> do
-        assert "locked appends return every unique file id exactly once" $
-          sort (concat collected) == [0 .. total - 1]
+        idsCheck <-
+          checkV verbosity "locked appends return every unique file id exactly once" $
+            sort (concat collected) == [0 .. total - 1]
         (posts :: [TimedPost]) <- readLogStrict (root </> "log.jsonl")
-        assert "the file contains every locked append exactly once" $
-          sort (map (stamp . snd) posts) == [0 .. total - 1]
+        postsCheck <-
+          checkV verbosity "the file contains every locked append exactly once" $
+            sort (map (stamp . snd) posts) == [0 .. total - 1]
+        pure [idsCheck, postsCheck]
     removePathForcibly root
+    pure checks
+  pure (handleChecks <> lockChecks)

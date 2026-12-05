@@ -1,9 +1,5 @@
 -- | free-agent oracle tests — thin dispatcher over the 'Axioma' topics.
---
--- The accretion monolith is split into topic modules on the circuits canon
--- model: one command per topic plus @all@.  The topic modules are the
--- curation; oracle IDs (B1-B8, Q1-Q5, M1a, Q7, R2a/R2b, R3c) are kept
--- where wave journals reference them.
+-- Oracle IDs are kept where wave journals reference them.
 module Main (main) where
 
 import Axioma.Acp (acpTopic)
@@ -18,112 +14,23 @@ import Axioma.Quiesce (quiesceTopic)
 import Axioma.Refresh (refreshTopic)
 import Axioma.Seat (seatTopic)
 import Axioma.Usage (usageTopic)
-import Control.Exception (SomeException, displayException, try)
-import Control.Monad (unless)
-import Data.Text qualified as T
-import Free.Agent.Protocol (ResultKind (Fail), defaultProtocol, resultWord)
-import Options.Applicative
-import System.Exit (exitFailure)
+import Circuit.Axioma.Test (Topics, runAxioma)
 
-data Topic
-  = All
-  | Seat
-  | Meeting
-  | Ports
-  | Bus
-  | Flow
-  | Halt
-  | Interrupt
-  | Quiesce
-  | Refresh
-  | Acp
-  | Lifecycle
-  | Usage
-  deriving (Show, Eq, Bounded, Enum)
-
-topicName :: Topic -> String
-topicName All = "all"
-topicName Seat = "seat"
-topicName Meeting = "meeting"
-topicName Ports = "ports"
-topicName Bus = "bus"
-topicName Flow = "flow"
-topicName Halt = "halt"
-topicName Interrupt = "interrupt"
-topicName Quiesce = "quiesce"
-topicName Refresh = "refresh"
-topicName Acp = "acp"
-topicName Lifecycle = "lifecycle"
-topicName Usage = "usage"
-
-topicDesc :: Topic -> String
-topicDesc All = "run all topics"
-topicDesc Seat = "pure host and BodyLines behaviour"
-topicDesc Meeting = "circuit agents and streaming meetings"
-topicDesc Ports = "process framing, death-as-content, merged stdio, and honest doubles (S1-S6)"
-topicDesc Bus = "file-log kernel and CLI projections"
-topicDesc Flow = "pure post-log classification, ancestry, slicing, statistics, and rendering"
-topicDesc Halt = "the halt form (Y1): a status label is content, a bare first line is control"
-topicDesc Interrupt = "backend interruption and tool-iteration ceiling classifiers"
-topicDesc Quiesce = "tailLog draining + the quiescence Moore (Q1-Q5)"
-topicDesc Refresh = "automatic same-name session refresh and durable handoff"
-topicDesc Acp = "ACP scripted protocol, body, activity, and transcript witnesses"
-topicDesc Lifecycle = "file-log lock stress and same-process handle exclusion"
-topicDesc Usage = "Hermes latest-prompt usage anchor"
-
-topicParser :: Parser Topic
-topicParser =
-  subparser $
-    foldr
-      (<>)
-      (commandGroup "Topics:")
-      [ command
-          (topicName t)
-          (info (pure t <**> helper) (progDesc (topicDesc t)))
-      | t <- [minBound .. maxBound],
-        t /= All
-      ]
-      <> command
-        "all"
-        (info (pure All <**> helper) (progDesc (topicDesc All)))
-
-opts :: ParserInfo Topic
-opts =
-  info
-    (topicParser <**> helper)
-    ( fullDesc
-        <> progDesc "Run free-agent oracles by topic"
-        <> header "free-agent-axioma — topic-selectable axiom oracles"
-    )
-
-runTopic :: Topic -> IO ()
-runTopic All = do
-  results <- mapM runOne (filter (/= All) [minBound .. maxBound])
-  unless (and results) exitFailure
-  where
-    runOne topic = do
-      result <- try (runTopic topic) :: IO (Either SomeException ())
-      case result of
-        Right () -> pure True
-        Left err -> do
-          putStrLn ("  " <> T.unpack (resultWord defaultProtocol Fail) <> " " <> topicName topic <> ": " <> displayException err)
-          pure False
-runTopic Seat = seatTopic
-runTopic Meeting = meetingTopic
-runTopic Ports = portsTopic
-runTopic Bus = busTopic
-runTopic Flow = flowTopic
-runTopic Halt = haltTopic
-runTopic Interrupt = interruptTopic
-runTopic Quiesce = quiesceTopic
-runTopic Refresh = refreshTopic
-runTopic Acp = acpTopic
-runTopic Lifecycle = lifecycleTopic
-runTopic Usage = usageTopic
+topics :: Topics
+topics =
+  [ ("seat", "pure host and BodyLines behaviour", seatTopic),
+    ("meeting", "circuit agents and streaming meetings", meetingTopic),
+    ("ports", "process framing, death-as-content, merged stdio, and honest doubles (S1-S6)", portsTopic),
+    ("bus", "file-log kernel and CLI projections", busTopic),
+    ("flow", "pure post-log classification, ancestry, slicing, statistics, and rendering", flowTopic),
+    ("halt", "the halt form (Y1): a status label is content, a bare first line is control", haltTopic),
+    ("interrupt", "backend interruption and tool-iteration ceiling classifiers", interruptTopic),
+    ("quiesce", "tailLog draining + the quiescence Moore (Q1-Q5)", quiesceTopic),
+    ("refresh", "automatic same-name session refresh and durable handoff", refreshTopic),
+    ("acp", "ACP scripted protocol, body, activity, and transcript witnesses", acpTopic),
+    ("lifecycle", "file-log lock stress and same-process handle exclusion", lifecycleTopic),
+    ("usage", "Hermes latest-prompt usage anchor", usageTopic)
+  ]
 
 main :: IO ()
-main = do
-  putStrLn "free-agent oracle tests"
-  topic <- execParser opts
-  runTopic topic
-  putStrLn "All tests passed"
+main = runAxioma "free-agent" topics

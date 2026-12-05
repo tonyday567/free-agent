@@ -8,12 +8,12 @@ module Axioma.Ports
   )
 where
 
-import Axioma.Common (assert)
+import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel), Moore, commit, emit)
 import Circuit.Syntax (eval)
 import Circuit.Tensor (Const (..))
-import Control.Monad (void)
+import Control.Monad (void, when)
 import Data.ByteString qualified as BS
 import Data.Maybe (isJust)
 import Data.Text (Text)
@@ -26,12 +26,12 @@ import System.Timeout (timeout)
 
 default (Text)
 
-portsTopic :: IO ()
-portsTopic = do
-  putStrLn "death honesty"
+portsTopic :: Verbosity -> IO [Bool]
+portsTopic verbosity = do
+  when (verbosity == Axioms) $ putStrLn "death honesty"
 
   -- S1: frame extraction is invariant under byte-chunk boundaries.
-  do
+  framingChecks <- do
     let runFrames :: ProcMarks -> [Maybe BS.ByteString] -> [BS.ByteString]
         runFrames marks inputs = concat (go (BS.empty, []) inputs)
           where
@@ -57,70 +57,79 @@ portsTopic = do
         properPrefixes (ProcMarks ms) =
           [(m1, m2) | m1 <- ms, m2 <- ms, m1 /= m2, m1 `T.isPrefixOf` m2]
         colliding = ProcMarks ["\n\n", "\n"]
-    assert "S1 shipped grammars have no proper-prefix mark pairs" $
-      all ((null . properPrefixes) . fst) samples
-    assert "S1 frames are invariant under every 2- and 3-cut" $
-      all
-        (\(marks, s) -> all (\cs -> runFrames marks (map Just cs ++ [Nothing]) == whole marks s) (cuts2 s ++ cuts3 s))
-        samples
-    assert "S1 the prefix collision breaks the cut (the guard is load-bearing)" $
-      runFrames colliding [Just "a\n", Just "\nb", Nothing]
-        /= runFrames colliding [Just "a\n\nb", Nothing]
+    sequence
+      [ checkV verbosity "S1 shipped grammars have no proper-prefix mark pairs" $
+          all ((null . properPrefixes) . fst) samples,
+        checkV verbosity "S1 frames are invariant under every 2- and 3-cut" $
+          all
+            (\(marks, s) -> all (\cs -> runFrames marks (map Just cs ++ [Nothing]) == whole marks s) (cuts2 s ++ cuts3 s))
+            samples,
+        checkV verbosity "S1 the prefix collision breaks the cut (the guard is load-bearing)" $
+          runFrames colliding [Just "a\n", Just "\nb", Nothing]
+            /= runFrames colliding [Just "a\n\nb", Nothing]
+      ]
 
   -- S2: death is content — a dead child delivers its exit code.
-  do
+  deathCheck <- do
     pp <- runK (eval (openStdPorts id id (shellConfig "exit 3"))) ()
     m <- timeout 5_000_000 (payload <$> runK (emit (stdOut pp)) ())
-    assert "S2 a dead child delivers the terminal frame with exit 3" $
-      m == Just (Exited (ExitFailure 3))
+    result <-
+      checkV verbosity "S2 a dead child delivers the terminal frame with exit 3" $
+        m == Just (Exited (ExitFailure 3))
     stdClose pp
+    pure result
 
   -- S3: close reaps — terminate, wait, no zombie.
-  do
+  closeChecks <- do
     pp <- runK (eval (openStdPorts id id (shellConfig "sleep 30"))) ()
     mClose <- timeout 5_000_000 (void (stdClose pp))
-    assert "S3 stdClose terminates and reaps within the bound" $ isJust mClose
-    case stdProcess pp of
+    closed <- checkV verbosity "S3 stdClose terminates and reaps within the bound" $ isJust mClose
+    reaped <- case stdProcess pp of
       Just ph -> do
         mc <- getProcessExitCode ph
-        assert "S3 the child is reaped: getProcessExitCode returns Just" $ isJust mc
-      Nothing -> assert "S3 openStdPorts carries the process handle" False
+        checkV verbosity "S3 the child is reaped: getProcessExitCode returns Just" $ isJust mc
+      Nothing -> checkV verbosity "S3 openStdPorts carries the process handle" False
+    pure [closed, reaped]
 
   -- S5: a dribbled frame arrives whole, exactly once.
-  do
+  dribbleCheck <- do
     pp <- runK (eval (openStdPorts id id (shellConfig "printf 'par'; sleep 0.2; printf 'tial\\n'; exec sleep 5"))) ()
     f1 <- timeout 5_000_000 (payload <$> runK (emit (stdOut pp)) ())
-    assert "S5 a dribbled frame arrives whole, exactly once" $
-      f1 == Just (Payload "partial")
+    result <-
+      checkV verbosity "S5 a dribbled frame arrives whole, exactly once" $
+        f1 == Just (Payload "partial")
     stdClose pp
+    pure result
 
   -- S6: honest doubles — block, die, zero frames, two frames.
-  do
+  doubleChecks <- do
     pp <- Ports.echo pure :: IO (StdPorts String String ())
     mBlocked <- timeout 200_000 (payload <$> runK (emit (stdOut pp)) ())
-    assert "S6 a read before any write blocks" $ mBlocked == Nothing
+    blocked <- checkV verbosity "S6 a read before any write blocks" $ mBlocked == Nothing
     runK (commit (stdIn pp)) (Const "hi")
     f <- payload <$> runK (emit (stdOut pp)) ()
-    assert "S6 the echo replies after the write" $ f == Payload "hi"
+    echoed <- checkV verbosity "S6 the echo replies after the write" $ f == Payload "hi"
 
     sp <- scriptedDouble [Quiet, Reply2 (++ "1") (++ "2"), Die (ExitFailure 7)]
     runK (commit (stdIn sp)) (Const "a")
     mq <- timeout 200_000 (payload <$> runK (emit (stdOut sp)) ())
-    assert "S6 Quiet answers nothing (the read blocks)" $ mq == Nothing
+    quiet <- checkV verbosity "S6 Quiet answers nothing (the read blocks)" $ mq == Nothing
     runK (commit (stdIn sp)) (Const "b")
     g1 <- payload <$> runK (emit (stdOut sp)) ()
     g2 <- payload <$> runK (emit (stdOut sp)) ()
-    assert "S6 Reply2 emits two frames for one token" $
-      [g1, g2] == [Payload "b1", Payload "b2"]
+    replied <-
+      checkV verbosity "S6 Reply2 emits two frames for one token" $
+        [g1, g2] == [Payload "b1", Payload "b2"]
     runK (commit (stdIn sp)) (Const "c")
     g3 <- payload <$> runK (emit (stdOut sp)) ()
-    assert "S6 Die delivers the terminal frame once" $ g3 == Exited (ExitFailure 7)
+    died <- checkV verbosity "S6 Die delivers the terminal frame once" $ g3 == Exited (ExitFailure 7)
     runK (commit (stdIn sp)) (Const "d")
     mAfter <- timeout 200_000 (payload <$> runK (emit (stdOut sp)) ())
-    assert "S6 reads block after death" $ mAfter == Nothing
+    afterDeath <- checkV verbosity "S6 reads block after death" $ mAfter == Nothing
+    pure [blocked, echoed, quiet, replied, died, afterDeath]
 
-  putStrLn "merged stdio (S4)"
-  do
+  when (verbosity == Axioms) $ putStrLn "merged stdio (S4)"
+  mergedChecks <- do
     pp <-
       runK
         ( eval
@@ -132,14 +141,18 @@ portsTopic = do
         )
         ()
     f1 <- timeout 5_000_000 (payload <$> runK (emit (stdOut pp)) ())
-    assert "S4 merged: stderr rides the same pipe, ordered before stdout" $
-      f1 == Just (Payload "b")
+    stderrFirst <-
+      checkV verbosity "S4 merged: stderr rides the same pipe, ordered before stdout" $
+        f1 == Just (Payload "b")
     f2 <- timeout 5_000_000 (payload <$> runK (emit (stdOut pp)) ())
-    assert "S4 merged: the stdout follow-up arrives second" $
-      f2 == Just (Payload "a")
+    stdoutSecond <-
+      checkV verbosity "S4 merged: the stdout follow-up arrives second" $
+        f2 == Just (Payload "a")
     mErr <- timeout 200_000 (payload <$> runK (emit (stdErr pp)) ())
-    assert "S4 merged: the stderr pole has nothing of its own" $ mErr == Nothing
+    separateErr <- checkV verbosity "S4 merged: the stderr pole has nothing of its own" $ mErr == Nothing
     stdClose pp
+    pure [stderrFirst, stdoutSecond, separateErr]
+  pure (concat [framingChecks, [deathCheck], closeChecks, [dribbleCheck], doubleChecks, mergedChecks])
 
 shellConfig :: String -> ProcConfig
 shellConfig script =

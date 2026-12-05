@@ -103,7 +103,6 @@ executable free-agent-axioma
   other-modules:
     Axioma.Acp
     Axioma.Bus
-    Axioma.Common
     Axioma.Flow
     Axioma.Halt
     Axioma.Interrupt
@@ -113,6 +112,7 @@ executable free-agent-axioma
     Axioma.Quiesce
     Axioma.Refresh
     Axioma.Seat
+    Axioma.Test
     Axioma.Usage
 
   build-depends:
