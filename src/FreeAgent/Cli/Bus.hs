@@ -10,8 +10,6 @@
 --   watch [ROOT] NAME [NAME...]
 --   read [ROOT] [NAME...] [--since ID | --cursor NAME] [--edge ID] [--depth 0|1|2]
 --   inbox [ROOT] NAME [--mark-read] [--depth 0|1|2]
---   quarantined [ROOT] NAME
---   admit [ROOT] NAME ID...
 --   attach [ROOT] NAME
 --   detach [ROOT] NAME
 --   ready [ROOT] [--depth 0|1|2]
@@ -85,7 +83,6 @@ import FreeAgent.Protocol (BlockLink (..), PostKind (..), Protocol, hasPostKind,
 import FreeAgent.Protocol.Bus (postLocal, readLogStrict, readSince)
 import FreeAgent.Protocol.BusFile (Flow (Continue), Human (..), attachHuman, humanNames, readCursor, readCursorAll, readHuman, removeHuman, tailLog, writeCursor)
 import FreeAgent.Protocol.Heartbeat (HbState (..), Heartbeat, hbPath, hbText, readHeartbeat)
-import FreeAgent.Protocol.Wake (admitPosts, quarantinedPosts)
 import Numeric.Natural (Natural)
 import Options.Applicative
 import System.Directory (doesFileExist, listDirectory)
@@ -112,8 +109,6 @@ data BusCommand
   | WatchCommand FilePath [Text]
   | ReadCommand FilePath [Text] (Maybe Since) (Maybe Natural) Depth
   | InboxCommand FilePath Text Bool Depth
-  | QuarantinedCommand FilePath Text
-  | AdmitCommand FilePath Text [Natural]
   | AttachCommand FilePath Text
   | DetachCommand FilePath Text
   | RetireCommand FilePath Text
@@ -242,14 +237,6 @@ inboxCmd = do
   depth <- depthOpt (Depth 2)
   pure (InboxCommand root name markRead depth)
 
-quarantinedCmd :: Parser BusCommand
-quarantinedCmd = QuarantinedCommand <$> rootOpt <*> nameArg
-
-admitCmd :: Parser BusCommand
-admitCmd = AdmitCommand <$> rootOpt <*> nameArg <*> some idArg
-  where
-    idArg = argument auto (metavar "ID..." <> help "Currently quarantined post id to admit")
-
 attachCmd :: Parser BusCommand
 attachCmd = AttachCommand <$> rootOpt <*> nameArg
 
@@ -328,8 +315,6 @@ busParser protocol =
         <> command "watch" (info (watchCmd <**> helper) (progDesc "Watch the log for posts addressed to NAMEs"))
         <> command "read" (info (readCmd <**> helper) (progDesc "Read posts addressed to NAMEs, or a thread by id"))
         <> command "inbox" (info (inboxCmd <**> helper) (progDesc "Print unread posts addressed to NAME; --mark-read advances .cursor-NAME to the last printed id"))
-        <> command "quarantined" (info (quarantinedCmd <**> helper) (progDesc "Print stored posts currently refused a wake for NAME"))
-        <> command "admit" (info (admitCmd <**> helper) (progDesc "Admit currently quarantined post IDs for one delivery to NAME"))
         <> command "attach" (info (attachCmd <**> helper) (progDesc "Record NAME as the human attached to this root (evidence only; changes no delivery or READY path)"))
         <> command "detach" (info (detachCmd <**> helper) (progDesc "Remove NAME's attached-human marker (the cursor and unread mail are untouched)"))
         <> command "retire" (info (retireCmd <**> helper) (progDesc "Write the dead marker to NAME's heartbeat: the seat joins the retired circle, its cursor, log and transcripts stay as evidence; no process is signalled"))
@@ -348,8 +333,6 @@ runBusCommand _ (PostCommand root mfrom mto mpost edgeIds) =
 runBusCommand _ (WatchCommand root names) = runWatch root names
 runBusCommand _ (ReadCommand root names since thr depth) = runRead root names since thr depth
 runBusCommand _ (InboxCommand root name markRead depth) = runInbox root name markRead depth
-runBusCommand _ (QuarantinedCommand root name) = runQuarantined root name
-runBusCommand _ (AdmitCommand root name ids) = runAdmit root name ids
 runBusCommand _ (AttachCommand root name) = runAttach root name
 runBusCommand _ (DetachCommand root name) = runDetach root name
 runBusCommand _ (RetireCommand root name) = runRetire root name
@@ -504,27 +487,6 @@ runInbox root name markRead depth = do
   traverse_ (TIO.putStrLn . renderWirePost depth) shown
   when (markRead && not (null shown)) $
     writeCursor root' name (highestId shown + 1)
-
--- | Inspect only the receiver's currently quarantined mail. These posts are
--- stored, but are neither current backend work nor delivery-cursor evidence.
-runQuarantined :: FilePath -> Text -> IO ()
-runQuarantined root name = do
-  root' <- resolveRoot root
-  requireBus root'
-  posts <- quarantinedPosts root' name
-  traverse_ (TIO.putStrLn . renderWirePost (Depth 2)) posts
-
--- | Move currently quarantined ids into the receiver's admitted set. This
--- writes no bus post and changes no cursor; the live watcher reviews the set.
-runAdmit :: FilePath -> Text -> [Natural] -> IO ()
-runAdmit root name ids = do
-  root' <- resolveRoot root
-  requireBus root'
-  result <- admitPosts root' name ids
-  case result of
-    Left why -> TIO.hPutStrLn stderr ("🔴 admit: " <> why) >> exitFailure
-    Right admitted ->
-      TIO.putStrLn ("✓ admitted for " <> name <> ": " <> T.intercalate "," (map (T.pack . show) admitted))
 
 -- | The highest id in a non-empty set of stored posts.
 highestId :: [TimedPost] -> Natural

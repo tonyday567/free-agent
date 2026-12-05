@@ -48,7 +48,6 @@ import FreeAgent.Cli.Config
     parseHermesConfig,
     parseLlmConfig,
     swallowedSeatOption,
-    wakeFromOpt,
   )
 import FreeAgent.Protocol (defaultProtocol, protocolSummary)
 import FreeAgent.Protocol.Mark (Mark (StandDown), markGlyph)
@@ -69,12 +68,12 @@ import System.Process (spawnProcess, waitForProcess)
 -- ---------------------------------------------------------------------------
 
 data Command
-  = AgentCmd Int (Maybe [Name]) BackendConfig
+  = AgentCmd Int BackendConfig
   | BusCmd BusCommand
   | StatusCmd FilePath (Maybe NominalDiffTime) Depth
   | UsageCmd HermesUsageSource
-  | RefreshCmd Int Int (Maybe [Name]) HermesConfig
-  | RefreshChildCmd Int Int (Maybe FilePath) (Maybe [Name]) HermesConfig
+  | RefreshCmd Int Int HermesConfig
+  | RefreshChildCmd Int Int (Maybe FilePath) HermesConfig
   deriving (Show)
 
 data HermesUsageSource
@@ -166,7 +165,6 @@ defaultAgentParser :: Parser Command
 defaultAgentParser =
   AgentCmd
     <$> deliveryBudgetOpt
-    <*> wakeFromOpt
     <*> ((\tag cfg -> mkBackend tag cfg) <$> backendFlag <*> parseHermesConfig)
   where
     mkBackend HermesTag cfg = BackendHermes cfg
@@ -181,11 +179,11 @@ commandParser :: Parser Command
 commandParser =
   subparser
     ( command "bus" (info (BusCmd <$> busParser defaultProtocol <**> helper) (progDesc "Bus subcommands"))
-        <> command "llm" (info (AgentCmd <$> deliveryBudgetOpt <*> wakeFromOpt <*> (BackendLlm <$> parseLlmConfig) <**> helper) (progDesc "Direct API seat"))
-        <> command "cmd" (info (AgentCmd <$> deliveryBudgetOpt <*> wakeFromOpt <*> (BackendCommand <$> parseCommandConfig) <**> helper) (progDesc "External-command seat"))
-        <> command "dsh" (info (AgentCmd <$> deliveryBudgetOpt <*> wakeFromOpt <*> (BackendDsh <$> parseDshConfig) <**> helper) (progDesc "DSH seat"))
-        <> command "dsh-acp" (info (AgentCmd <$> deliveryBudgetOpt <*> wakeFromOpt <*> (BackendDshAcp <$> parseDshAcpConfig) <**> helper) (progDesc "Persistent DSH ACP seat"))
-        <> command "acp" (info (AgentCmd <$> deliveryBudgetOpt <*> wakeFromOpt <*> (BackendAcp <$> parseAcpConfig) <**> helper) (progDesc "ACP seat (persistent repl)"))
+        <> command "llm" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendLlm <$> parseLlmConfig) <**> helper) (progDesc "Direct API seat"))
+        <> command "cmd" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendCommand <$> parseCommandConfig) <**> helper) (progDesc "External-command seat"))
+        <> command "dsh" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendDsh <$> parseDshConfig) <**> helper) (progDesc "DSH seat"))
+        <> command "dsh-acp" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendDshAcp <$> parseDshAcpConfig) <**> helper) (progDesc "Persistent DSH ACP seat"))
+        <> command "acp" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendAcp <$> parseAcpConfig) <**> helper) (progDesc "ACP seat (persistent repl)"))
         <> command "status" (info (StatusCmd <$> rootOpt <*> optional thresholdOpt <*> depthOpt (Depth 1) <**> helper) (progDesc "Unified bus seat census"))
         <> command
           "usage"
@@ -202,13 +200,13 @@ commandParser =
         <> command
           "refresh"
           ( info
-              (RefreshCmd <$> deliveryBudgetOpt <*> refreshTokensOpt <*> wakeFromOpt <*> parseHermesConfig <**> helper)
+              (RefreshCmd <$> deliveryBudgetOpt <*> refreshTokensOpt <*> parseHermesConfig <**> helper)
               (progDesc "Supervise a Hermes seat with automatic same-name session refresh")
           )
         <> command
           "refresh-child"
           ( info
-              (RefreshChildCmd <$> deliveryBudgetOpt <*> refreshTokensOpt <*> rebootNoteOpt <*> wakeFromOpt <*> parseHermesConfig <**> helper)
+              (RefreshChildCmd <$> deliveryBudgetOpt <*> refreshTokensOpt <*> rebootNoteOpt <*> parseHermesConfig <**> helper)
               (progDesc "Internal refresh-supervised Hermes child")
           )
     )
@@ -275,7 +273,7 @@ main :: IO ()
 main = do
   cmd <- execParser opts
   case cmd of
-    AgentCmd budget wakeFrom backend -> runBackend budget wakeFrom backend
+    AgentCmd budget backend -> runBackend budget backend
     BusCmd busCmd -> runBusCommand defaultProtocol busCmd
     StatusCmd root mthreshold depth -> runStatus root (fromMaybe 900 mthreshold) depth
     UsageCmd source -> case source of
@@ -287,18 +285,18 @@ main = do
         readUsageIdentity usageFile >>= \case
           Left err -> TIO.putStrLn ("🔴 " <> err) >> exitFailure
           Right identity -> TIO.putStr (renderUsageIdentity identity)
-    RefreshCmd budget threshold wakeFrom cfg -> runRefreshSupervisor budget threshold wakeFrom cfg
-    RefreshChildCmd budget threshold note wakeFrom cfg -> runHermesAuto (Just threshold) note budget wakeFrom cfg
+    RefreshCmd budget threshold cfg -> runRefreshSupervisor budget threshold cfg
+    RefreshChildCmd budget threshold note cfg -> runHermesAuto (Just threshold) note budget cfg
 
-runBackend :: Int -> Maybe [Name] -> BackendConfig -> IO ()
-runBackend budget wakeFrom (BackendHermes cfg) = runHermes budget wakeFrom cfg
-runBackend budget wakeFrom (BackendKimi cfg) = runKimi budget wakeFrom cfg
-runBackend budget wakeFrom (BackendDsh cfg) = runDsh budget wakeFrom cfg
-runBackend budget wakeFrom (BackendDshAcp cfg) = runDshAcp budget wakeFrom cfg
-runBackend budget wakeFrom (BackendAcp cfg) = runAcp budget wakeFrom cfg
-runBackend budget wakeFrom (BackendLlm cfg) = runLlm budget wakeFrom cfg
-runBackend budget wakeFrom (BackendCommand cfg) = runCommand budget wakeFrom cfg
-runBackend budget wakeFrom (BackendGateway cfg) = runGateway budget wakeFrom cfg
+runBackend :: Int -> BackendConfig -> IO ()
+runBackend budget (BackendHermes cfg) = runHermes budget cfg
+runBackend budget (BackendKimi cfg) = runKimi budget cfg
+runBackend budget (BackendDsh cfg) = runDsh budget cfg
+runBackend budget (BackendDshAcp cfg) = runDshAcp budget cfg
+runBackend budget (BackendAcp cfg) = runAcp budget cfg
+runBackend budget (BackendLlm cfg) = runLlm budget cfg
+runBackend budget (BackendCommand cfg) = runCommand budget cfg
+runBackend budget (BackendGateway cfg) = runGateway budget cfg
 
 -- ---------------------------------------------------------------------------
 -- Shared seat configuration
@@ -324,11 +322,11 @@ decoratePost (ts, Post identity authors routes edges content) =
 renderMail :: [TimedPost] -> Text
 renderMail = T.intercalate "\n\n" . map (post . snd . decoratePost)
 
-runHermes :: Int -> Maybe [Name] -> HermesConfig -> IO ()
+runHermes :: Int -> HermesConfig -> IO ()
 runHermes = runHermesAuto Nothing Nothing
 
-runHermesAuto :: Maybe Int -> Maybe FilePath -> Int -> Maybe [Name] -> HermesConfig -> IO ()
-runHermesAuto threshold rebootFile budget wakeFrom cfg = do
+runHermesAuto :: Maybe Int -> Maybe FilePath -> Int -> HermesConfig -> IO ()
+runHermesAuto threshold rebootFile budget cfg = do
   rebootNote <- maybe (pure "") TIO.readFile rebootFile
   firstDelivery <- newIORef True
   let names = hcNames cfg
@@ -363,12 +361,12 @@ runHermesAuto threshold rebootFile budget wakeFrom cfg = do
         pure (framedPrompt <> note <> "\n\nUser messages:\n" <> renderMail storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  runSeat (Seat budget agentName names wakeFrom root mQuiesce backend promptFor automaticRefresh)
+  runSeat (Seat budget agentName names root mQuiesce backend promptFor automaticRefresh)
   requested <- doesFileExist (refreshRequestPath root agentName)
   if isJust threshold && requested then exitWith (ExitFailure refreshExitCode) else pure ()
 
-runRefreshSupervisor :: Int -> Int -> Maybe [Name] -> HermesConfig -> IO ()
-runRefreshSupervisor budget threshold wakeFrom cfg = supervise Nothing []
+runRefreshSupervisor :: Int -> Int -> HermesConfig -> IO ()
+runRefreshSupervisor budget threshold cfg = supervise Nothing []
   where
     names = hcNames cfg
     agentName = agentNameOf names
@@ -378,7 +376,6 @@ runRefreshSupervisor budget threshold wakeFrom cfg = supervise Nothing []
         <> maybe [] (\path -> ["--reboot-note", path]) rebootFile
         <> ["--root", hcRoot cfg]
         <> concatMap (\name -> ["--name", T.unpack name]) names
-        <> maybe [] (concatMap (\sender -> ["--wake-from", T.unpack sender])) wakeFrom
         <> maybe [] (\path -> ["--session", path]) (hcSessionFile cfg)
         <> maybe [] (\model -> ["--model", T.unpack model]) (hcModel cfg)
         <> maybe [] (\provider -> ["--provider", T.unpack provider]) (hcProvider cfg)
@@ -402,8 +399,8 @@ runRefreshSupervisor budget threshold wakeFrom cfg = supervise Nothing []
         ExitSuccess -> pure ()
         ExitFailure _ -> exitWith code
 
-runKimi :: Int -> Maybe [Name] -> KimiConfig -> IO ()
-runKimi budget wakeFrom cfg = do
+runKimi :: Int -> KimiConfig -> IO ()
+runKimi budget cfg = do
   let names = kcNames cfg
       agentName = agentNameOf names
       sessionFile = fromMaybe (defaultSessionFile (kcRoot cfg) names) (kcSessionFile cfg)
@@ -412,10 +409,10 @@ runKimi budget wakeFrom cfg = do
       promptFor = pure . ("\n\nUser messages:\n" <>) . renderMail
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  runSeat (Seat budget agentName names wakeFrom (kcRoot cfg) mQuiesce backend promptFor (pure []))
+  runSeat (Seat budget agentName names (kcRoot cfg) mQuiesce backend promptFor (pure []))
 
-runDsh :: Int -> Maybe [Name] -> DshConfig -> IO ()
-runDsh budget wakeFrom cfg = do
+runDsh :: Int -> DshConfig -> IO ()
+runDsh budget cfg = do
   let names = dcNames cfg
       agentName = agentNameOf names
       sessionPath = dcRoot cfg </> ".transcripts" </> T.unpack agentName <> ".sid"
@@ -425,10 +422,10 @@ runDsh budget wakeFrom cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack (dcDshPatch cfg)
   forM_ (dcDshModelPatch cfg) $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeat (Seat budget agentName names wakeFrom (dcRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names (dcRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
 
-runDshAcp :: Int -> Maybe [Name] -> DshAcpConfig -> IO ()
-runDshAcp budget wakeFrom cfg = do
+runDshAcp :: Int -> DshAcpConfig -> IO ()
+runDshAcp budget cfg = do
   root <- makeAbsolute (dacRoot cfg)
   workspace <- makeAbsolute (dacWorkspace cfg)
   dshHome <- makeAbsolute (dacDshHome cfg)
@@ -456,13 +453,13 @@ runDshAcp budget wakeFrom cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack basePatch
   forM_ modelPatch $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeat (Seat budget agentName names wakeFrom root mQuiesce backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names root mQuiesce backend (pure . renderMail) (pure []))
 
 acpTurnMicros :: Int
 acpTurnMicros = 600_000_000
 
-runAcp :: Int -> Maybe [Name] -> AcpCliConfig -> IO ()
-runAcp budget wakeFrom cfg = do
+runAcp :: Int -> AcpCliConfig -> IO ()
+runAcp budget cfg = do
   let names = acNames cfg
       agentName = agentNameOf names
       framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
@@ -473,10 +470,10 @@ runAcp budget wakeFrom cfg = do
           framedPrompt
       mQuiesce = buildQuiesce (acQuiesce cfg) (acPitboss cfg)
   TIO.putStrLn $ "   protocol: acp (" <> T.pack (acAcpCommand cfg) <> ")"
-  runSeat (Seat budget agentName names wakeFrom (acRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names (acRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
 
-runLlm :: Int -> Maybe [Name] -> LlmConfig -> IO ()
-runLlm budget wakeFrom cfg = do
+runLlm :: Int -> LlmConfig -> IO ()
+runLlm budget cfg = do
   key <- lookupEnv (lcKeyEnv cfg)
   case key of
     Nothing -> do
@@ -496,10 +493,10 @@ runLlm budget wakeFrom cfg = do
           mQuiesce = buildQuiesce (lcQuiesce cfg) (lcPitboss cfg)
       TIO.putStrLn $ "   base: " <> baseUrl bareCfg
       TIO.putStrLn $ "   model: " <> model bareCfg
-      runSeat (Seat budget agentName names wakeFrom (lcRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
+      runSeat (Seat budget agentName names (lcRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
 
-runGateway :: Int -> Maybe [Name] -> GatewayCliConfig -> IO ()
-runGateway budget wakeFrom cfg = do
+runGateway :: Int -> GatewayCliConfig -> IO ()
+runGateway budget cfg = do
   home <- getHomeDirectory
   let names = gcwNames cfg
       agentName = agentNameOf names
@@ -508,10 +505,10 @@ runGateway budget wakeFrom cfg = do
       backend = gatewayBackend gwCfg framedPrompt
       mQuiesce = buildQuiesce (gcwQuiesce cfg) (gcwPitboss cfg)
   TIO.putStrLn $ "   gateway: " <> gwBaseUrl gwCfg
-  runSeat (Seat budget agentName names wakeFrom (gcwRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names (gcwRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
 
-runCommand :: Int -> Maybe [Name] -> CommandConfig -> IO ()
-runCommand budget wakeFrom cfg = do
+runCommand :: Int -> CommandConfig -> IO ()
+runCommand budget cfg = do
   let names = ccNames cfg
       agentName = agentNameOf names
       backend = commandBackend (ccCmd cfg) (ccArgs cfg)
@@ -526,4 +523,4 @@ runCommand budget wakeFrom cfg = do
           <> " came after `--`, so it is the command's argv and the seat never saw "
           <> (if length shadowed == 1 then "it." else "them.")
           <> " Put the seat's own flags before --cmd: `--quiesce 2 --cmd /bin/sh -- -c ...`"
-  runSeat (Seat budget agentName names wakeFrom (ccRoot cfg) mQuiesce backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names (ccRoot cfg) mQuiesce backend (pure . renderMail) (pure []))

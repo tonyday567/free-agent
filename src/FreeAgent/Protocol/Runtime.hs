@@ -14,7 +14,7 @@ import Circuit.Post (PendingPost, Post (..), pendingPost)
 import Control.Exception (IOException, bracket, onException, throwIO, try)
 import Control.Monad (forM, forM_)
 import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.List (nub, partition)
+import Data.List (nub)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -31,14 +31,13 @@ import FreeAgent.Protocol.BusFile
     readCursor,
     readTransaction,
     recoverTransaction,
-    tailLogWithReview,
+    tailLog,
     writeCursor,
     writeTransaction,
   )
 import FreeAgent.Protocol.Heartbeat (HbState (..), writeHeartbeat)
 import FreeAgent.Protocol.Mark (Mark (..), controlMark, isEscalate, isHalt, markGlyph)
 import FreeAgent.Protocol.Quiesce (Decision (..), QuiesceConfig (..))
-import FreeAgent.Protocol.Wake (clearAdmitted, quarantinePosts, readAdmitted, reviewAdmitted)
 import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, removeFile)
 import System.Environment (setEnv)
@@ -59,8 +58,6 @@ data Seat = Seat
   { seatBudget :: Int,
     seatName :: Name,
     seatNames :: [Name],
-    -- | Sender allowlist; 'Nothing' preserves the default allow behaviour.
-    seatWakeFrom :: Maybe [Name],
     seatRoot :: FilePath,
     seatQuiesce :: Maybe QuiesceConfig,
     seatBackend :: Backend,
@@ -133,7 +130,6 @@ runSeat seat = do
                       pure ()
               _ -> pure ()
             current <- readCursor root agentName
-            clearAdmitted root agentName [stamp (snd stored)]
             writeCursor root agentName (max current (stamp (snd stored) + 1))
             pure Halt
 
@@ -148,7 +144,6 @@ runSeat seat = do
                 let nextCursor = max current batchCursor
                 if null deliverable
                   then do
-                    clearAdmitted root agentName (map (stamp . snd) ordinary)
                     writeCursor root agentName nextCursor
                     runBatch remaining
                   else
@@ -221,7 +216,6 @@ runSeat seat = do
                       Completed _ -> do
                         extra <- seatAfterCompleted seat
                         published <- publish extra
-                        clearAdmitted root agentName batchIds
                         writeTransaction root agentName nextCursor
                         writeCursor root agentName nextCursor
                         writeIORef skips 0
@@ -269,7 +263,6 @@ runSeat seat = do
                 commitSkip
 
               commitSkip = do
-                clearAdmitted root agentName batchIds
                 writeTransaction root agentName nextCursor
                 writeCursor root agentName nextCursor
                 clearActive
@@ -283,20 +276,11 @@ runSeat seat = do
       TIO.putStrLn $ "   cursor: " <> T.pack (cursorPath root agentName) <> " @ " <> T.pack (show cursor)
       writeHeartbeat root agentName Wake
       let follow =
-            tailLogWithReview path names cursor (fmap (\qc -> (qc, onQuiesce)) (seatQuiesce seat)) (reviewAdmitted root agentName) $ \storedBatch -> do
-              admitted <- readAdmitted root agentName
-              let permitted stored =
-                    stamp (snd stored) `elem` admitted
-                      || maybe True (\permittedSenders -> any (`elem` permittedSenders) (from (snd stored))) (seatWakeFrom seat)
-                  (allowed, denied) = partition permitted storedBatch
-              quarantinePosts root agentName (map (stamp . snd) denied)
-              if null allowed
-                then pure Continue
-                else do
-                  writeHeartbeat root agentName Working
-                  result <- runBatch allowed
-                  writeHeartbeat root agentName Idle
-                  pure result
+            tailLog path names cursor (fmap (\qc -> (qc, onQuiesce)) (seatQuiesce seat)) $ \storedBatch -> do
+              writeHeartbeat root agentName Working
+              result <- runBatch storedBatch
+              writeHeartbeat root agentName Idle
+              pure result
       follow `onException` writeHeartbeat root agentName Dead
       writeHeartbeat root agentName Dead
 

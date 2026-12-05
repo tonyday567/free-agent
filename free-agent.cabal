@@ -67,7 +67,6 @@ library
     FreeAgent.Protocol.Quiesce
     FreeAgent.Protocol.Refresh
     FreeAgent.Protocol.Runtime
-    FreeAgent.Protocol.Wake
 
   build-depends:
     base >=4.20 && <5,
