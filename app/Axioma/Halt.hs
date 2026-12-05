@@ -14,18 +14,19 @@ module Axioma.Halt
   )
 where
 
-import Axioma.Common (assert, mkPost, tempRoot)
-import Circuit.Post (Post, PostF (..), Stamp, Stamped (..), post)
+import Axioma.Common (assert, pendingPost, tempRoot)
+import Circuit.Post (PendingPost, Post (..))
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (unless)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust)
 import Data.Text (Text)
-import Free.Agent.Agent.Runner (runAgentLoop)
+import Free.Agent.Agent (actionAgent, runAgentLoop)
 import Free.Agent.Bus (postLocal)
 import Free.Agent.Bus.File (readCursor, writeCursor)
 import Free.Agent.Delivery (Turn (..), TurnMetrics (..), TurnResult (..), newDeliveryGrant)
 import Free.Agent.Mark (Mark (..), controlMark, markGlyph, markOf)
+import Numeric.Natural (Natural)
 import System.Directory (doesDirectoryExist, removePathForcibly)
 import System.Timeout (timeout)
 
@@ -39,52 +40,52 @@ yin215 = "🟢 tranche 1 done. rev 580087c619b10ecfd9fbf1fccd4e87a7a6a3d311 (cof
 yin223 :: Text
 yin223 = "🟢 tranche 4 done. loom/bus-postmortem.md at a7189b9418ede2a640b322dafde796c993461019 (coffee, main). 247 lines, every claim citing post ids."
 
-markOf' :: (Stamp -> Post [] Text Text) -> Maybe Mark
+markOf' :: PendingPost Natural [] Text Text -> Maybe Mark
 markOf' = markOf . ($ 0)
 
-controlMark' :: (Stamp -> Post [] Text Text) -> Maybe Mark
+controlMark' :: PendingPost Natural [] Text Text -> Maybe Mark
 controlMark' = controlMark . ($ 0)
 
 haltTopic :: IO ()
 haltTopic = do
   putStrLn "the halt form (Y1)"
   assert "Y1a both death cases carry the grammar but not the control form" $
-    (markOf' (mkPost "yang" ["yin"] yin215) == Just Landed)
-      && (controlMark' (mkPost "yang" ["yin"] yin215) == Nothing)
-      && (markOf' (mkPost "yang" ["yin"] yin223) == Just Landed)
-      && (controlMark' (mkPost "yang" ["yin"] yin223) == Nothing)
+    (markOf' (pendingPost ["yang"] ["yin"] yin215) == Just Landed)
+      && (controlMark' (pendingPost ["yang"] ["yin"] yin215) == Nothing)
+      && (markOf' (pendingPost ["yang"] ["yin"] yin223) == Just Landed)
+      && (controlMark' (pendingPost ["yang"] ["yin"] yin223) == Nothing)
   assert "Y1b a bare glyph stops the seat, whatever the author" $
-    controlMark' (mkPost "runner" ["yin"] (markGlyph Landed)) == Just Landed
-      && controlMark' (mkPost "yang" ["yin"] (markGlyph StandDown)) == Just StandDown
+    controlMark' (pendingPost ["runner"] ["yin"] (markGlyph Landed)) == Just Landed
+      && controlMark' (pendingPost ["yang"] ["yin"] (markGlyph StandDown)) == Just StandDown
   assert "Y1c a bare first line is control, and its reason rides below it" $
-    controlMark' (mkPost "runner" ["yin"] (markGlyph StandDown <> "\nautomatic refresh at 123 prompt tokens"))
+    controlMark' (pendingPost ["runner"] ["yin"] (markGlyph StandDown <> "\nautomatic refresh at 123 prompt tokens"))
       == Just StandDown
   assert "Y1d the loop's own failure relay is not a stop order" $
-    controlMark' (mkPost "board-grok" ["yung"] (markGlyph Escalate <> " handler failed: user error"))
+    controlMark' (pendingPost ["board-grok"] ["yung"] (markGlyph Escalate <> " handler failed: user error"))
       == Nothing
   assert "Y1e a mark inside the body is not an envelope" $
-    controlMark' (mkPost "yang" ["yin"] ("status: " <> markGlyph Landed <> " landed")) == Nothing
+    controlMark' (pendingPost ["yang"] ["yin"] ("status: " <> markGlyph Landed <> " landed")) == Nothing
   -- The loop: two death-case bodies in one drained backlog, then the control
   -- form. Under the prefix rule the seat halts on the first post and answers
   -- nothing, which is the measured death; here both reports reach one turn
   -- and the seat then stops.
   root <- tempRoot "free-agent-halt-form"
   writeCursor root "yin" 0
-  _ <- postLocal root (mkPost "yang" ["yin"] yin215)
-  _ <- postLocal root (mkPost "yang" ["yin"] yin223)
-  _ <- postLocal root (mkPost "runner" ["yin"] (markGlyph Landed))
+  _ <- postLocal root (pendingPost ["yang"] ["yin"] yin215)
+  _ <- postLocal root (pendingPost ["yang"] ["yin"] yin223)
+  _ <- postLocal root (pendingPost ["runner"] ["yin"] (markGlyph Landed))
   seen <- newIORef ([] :: [[Text]])
   done <- newEmptyMVar
   grant <- newDeliveryGrant 100
   let handler storedBatch = do
-        modifyIORef' seen (map (post . stamped . stamped) storedBatch :)
+        modifyIORef' seen (map (post . snd) storedBatch :)
         pure
           Turn
             { awaitTurn = pure (TurnResponse []),
               cancelTurn = pure (),
               turnMetrics = pure (TurnMetrics False False 0)
             }
-  _ <- forkIO (runAgentLoop "yin" ["yin"] root Nothing grant handler >> putMVar done ())
+  _ <- forkIO (runAgentLoop "yin" ["yin"] root Nothing grant (actionAgent handler) >> putMVar done ())
   exited <- timeout 30000000 (takeMVar done)
   answered <- readIORef seen
   cursor <- readCursor root "yin"

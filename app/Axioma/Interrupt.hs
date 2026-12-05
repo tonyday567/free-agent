@@ -26,8 +26,8 @@ module Axioma.Interrupt
   )
 where
 
-import Axioma.Common (assert, mkPost, tempRoot)
-import Circuit.Post (PostF (..), Stamped (..), post)
+import Axioma.Common (assert, pendingPost, tempRoot)
+import Circuit.Post (PendingPost, Post (..))
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (throwIO)
 import Control.Monad (void)
@@ -36,8 +36,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Free.Agent.Agent (Pending)
-import Free.Agent.Agent.Runner (runAgentLoop)
+import Free.Agent.Agent (actionAgent, runAgentLoop)
 import Free.Agent.Bus (postLocal)
 import Free.Agent.Bus.File (readCursor, writeCursor)
 import Free.Agent.Cli (cliCeiling, cliInterrupted)
@@ -50,6 +49,7 @@ import Free.Agent.Delivery
     newDeliveryGrant,
   )
 import Free.Agent.Mark (Mark (..), markGlyph)
+import Numeric.Natural (Natural)
 import System.Directory (doesFileExist)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
@@ -65,7 +65,7 @@ linesOf path = do
   if exists then filter (not . T.null) . T.lines <$> TIO.readFile path else pure []
 
 -- | A handler whose turn was stopped at the host budget.
-ceilingTurn :: String -> Turn [Pending Text Text]
+ceilingTurn :: String -> Turn [PendingPost Natural [] Text Text]
 ceilingTurn why =
   Turn
     { awaitTurn = throwIO (TurnCeiling (T.pack why)),
@@ -77,7 +77,7 @@ ceilingTurn why =
 -- Z2 helpers
 -- ---------------------------------------------------------------------------
 
-settledTurn :: [Pending Text Text] -> Turn [Pending Text Text]
+settledTurn :: [PendingPost Natural [] Text Text] -> Turn [PendingPost Natural [] Text Text]
 settledTurn ps =
   Turn
     { awaitTurn = pure (TurnResponse ps),
@@ -85,7 +85,7 @@ settledTurn ps =
       turnMetrics = pure (TurnMetrics False False 0)
     }
 
-failingTurn :: String -> Turn [Pending Text Text]
+failingTurn :: String -> Turn [PendingPost Natural [] Text Text]
 failingTurn why =
   Turn
     { awaitTurn = ioError (userError why),
@@ -93,7 +93,7 @@ failingTurn why =
       turnMetrics = pure (TurnMetrics False False 0)
     }
 
-cancelledTurn :: Turn [Pending Text Text]
+cancelledTurn :: Turn [PendingPost Natural [] Text Text]
 cancelledTurn =
   Turn
     { awaitTurn = pure TurnCancelled,
@@ -138,19 +138,19 @@ interruptTopic = do
   -- A batch that fails twice is relayed and skipped; new mail is still served.
   rootD <- tempRoot "free-agent-skip-batch"
   writeCursor rootD "seat" 0
-  _ <- postLocal rootD (mkPost "human" ["seat"] "first")
+  _ <- postLocal rootD (pendingPost ["human"] ["seat"] "first")
   seenD <- newIORef ([] :: [Text])
   attemptsD <- newIORef (0 :: Int)
   doneD <- newEmptyMVar
   grantD <- newDeliveryGrant 100
   let handlerD storedBatch = do
-        modifyIORef' seenD (++ map (post . stamped . stamped) storedBatch)
+        modifyIORef' seenD (++ map (post . snd) storedBatch)
         n <- readIORef attemptsD
         writeIORef attemptsD (n + 1)
         if n < 2 then pure (failingTurn "backend down") else pure (settledTurn [])
-  _ <- forkIO (runAgentLoop "seat" ["seat"] rootD Nothing grantD handlerD >> putMVar doneD ())
+  _ <- forkIO (runAgentLoop "seat" ["seat"] rootD Nothing grantD (actionAgent handlerD) >> putMVar doneD ())
   skippedD <- awaitRelays rootD 1
-  _ <- postLocal rootD (mkPost "human" ["seat"] "second")
+  _ <- postLocal rootD (pendingPost ["human"] ["seat"] "second")
   answeredD <- awaitCursor rootD "seat" 3
   aliveD <- fmap (isNothing) (timeout 2000000 (takeMVar doneD))
   attempts <- readIORef attemptsD
@@ -164,7 +164,7 @@ interruptTopic = do
   -- and settles on the retry publishes one reply for the batch, once.
   rootK <- tempRoot "free-agent-retry-single-publish"
   writeCursor rootK "seat" 0
-  _ <- postLocal rootK (mkPost "human" ["seat"] "work")
+  _ <- postLocal rootK (pendingPost ["human"] ["seat"] "work")
   attemptsK <- newIORef (0 :: Int)
   doneK <- newEmptyMVar
   grantK <- newDeliveryGrant 100
@@ -173,8 +173,8 @@ interruptTopic = do
         writeIORef attemptsK (n + 1)
         if n == 0
           then pure (failingTurn "backend down")
-          else pure (settledTurn [mkPost "seat" ["human"] "one reply"])
-  _ <- forkIO (runAgentLoop "seat" ["seat"] rootK Nothing grantK handlerK >> putMVar doneK ())
+          else pure (settledTurn [pendingPost ["seat"] ["human"] "one reply"])
+  _ <- forkIO (runAgentLoop "seat" ["seat"] rootK Nothing grantK (actionAgent handlerK) >> putMVar doneK ())
   committed <- awaitCursor rootK "seat" 1
   logK <- linesOf (rootK </> "log.jsonl")
   assert "Z2m a batch that fails once and settles publishes exactly one reply" $
@@ -182,12 +182,12 @@ interruptTopic = do
   -- Explicit cancellation still halts, with the mail left behind the cursor.
   rootE <- tempRoot "free-agent-cancel-halts"
   writeCursor rootE "seat" 0
-  _ <- postLocal rootE (mkPost "human" ["seat"] "go")
+  _ <- postLocal rootE (pendingPost ["human"] ["seat"] "go")
   doneE <- newEmptyMVar
   grantE <- newDeliveryGrant 100
   callsE <- newIORef (0 :: Int)
   let handlerE _ = modifyIORef' callsE (+ 1) >> pure cancelledTurn
-  _ <- forkIO (runAgentLoop "seat" ["seat"] rootE Nothing grantE handlerE >> putMVar doneE ())
+  _ <- forkIO (runAgentLoop "seat" ["seat"] rootE Nothing grantE (actionAgent handlerE) >> putMVar doneE ())
   exitedE <- fmap (isJust) (timeout 5000000 (takeMVar doneE))
   cursorE <- readCursor rootE "seat"
   assert "Z2e explicit cancellation still halts the loop" exitedE
@@ -195,11 +195,11 @@ interruptTopic = do
   -- A decided quiet still halts, and commits the batch it decided on.
   rootF <- tempRoot "free-agent-standdown-halts"
   writeCursor rootF "seat" 0
-  _ <- postLocal rootF (mkPost "human" ["seat"] "go")
+  _ <- postLocal rootF (pendingPost ["human"] ["seat"] "go")
   doneF <- newEmptyMVar
   grantF <- newDeliveryGrant 100
-  let handlerF _ = pure (settledTurn [mkPost "seat" [] (markGlyph StandDown)])
-  _ <- forkIO (runAgentLoop "seat" ["seat"] rootF Nothing grantF handlerF >> putMVar doneF ())
+  let handlerF _ = pure (settledTurn [pendingPost ["seat"] [] (markGlyph StandDown)])
+  _ <- forkIO (runAgentLoop "seat" ["seat"] rootF Nothing grantF (actionAgent handlerF) >> putMVar doneF ())
   exitedF <- fmap (isJust) (timeout 5000000 (takeMVar doneF))
   cursorF <- readCursor rootF "seat"
   assert "Z2g a StandDown reply still halts the loop" exitedF
@@ -210,7 +210,7 @@ interruptTopic = do
   doneG <- newEmptyMVar
   grantG <- newDeliveryGrant 100
   let handlerG _ = pure (failingTurn "backend down")
-  _ <- forkIO (runAgentLoop "seat" ["seat"] rootG Nothing grantG handlerG >> putMVar doneG ())
+  _ <- forkIO (runAgentLoop "seat" ["seat"] rootG Nothing grantG (actionAgent handlerG) >> putMVar doneG ())
   okA <- postThenSkip rootG "one" 1
   okB <- postThenSkip rootG "two" 2
   okC <- postThenSkip rootG "three" 3
@@ -221,17 +221,17 @@ interruptTopic = do
   -- a batch drained behind it (the ~/net race: 103s and 768s of post-halt work).
   rootH <- tempRoot "free-agent-halt-fence"
   writeCursor rootH "seat" 0
-  _ <- postLocal rootH (mkPost "human" ["seat"] "first")
+  _ <- postLocal rootH (pendingPost ["human"] ["seat"] "first")
   seenH <- newIORef ([] :: [Text])
   doneH <- newEmptyMVar
   grantH <- newDeliveryGrant 100
   let handlerH storedBatch = do
-        modifyIORef' seenH (++ map (post . stamped . stamped) storedBatch)
+        modifyIORef' seenH (++ map (post . snd) storedBatch)
         -- Append the next batch while this one still holds the drain lock.
-        void (postLocal rootH (mkPost "human" ["seat"] "late"))
+        void (postLocal rootH (pendingPost ["human"] ["seat"] "late"))
         threadDelay 400000
-        pure (settledTurn [mkPost "seat" [] (markGlyph StandDown)])
-  _ <- forkIO (runAgentLoop "seat" ["seat"] rootH Nothing grantH handlerH >> putMVar doneH ())
+        pure (settledTurn [pendingPost ["seat"] [] (markGlyph StandDown)])
+  _ <- forkIO (runAgentLoop "seat" ["seat"] rootH Nothing grantH (actionAgent handlerH) >> putMVar doneH ())
   exitedH <- fmap (isJust) (timeout 6000000 (takeMVar doneH))
   threadDelay 500000
   seenH' <- readIORef seenH
@@ -256,7 +256,7 @@ interruptTopic = do
   -- The batch: committed once, never replayed, and the seat lives.
   rootN <- tempRoot "free-agent-ceiling-commit"
   writeCursor rootN "seat" 0
-  _ <- postLocal rootN (mkPost "human" ["seat"] "first")
+  _ <- postLocal rootN (pendingPost ["human"] ["seat"] "first")
   callsN <- newIORef (0 :: Int)
   doneN <- newEmptyMVar
   grantN <- newDeliveryGrant 100
@@ -264,9 +264,9 @@ interruptTopic = do
         n <- readIORef callsN
         writeIORef callsN (n + 1)
         if n == 0 then pure (ceilingTurn "max_iterations_reached(500)") else pure (settledTurn [])
-  _ <- forkIO (runAgentLoop "seat" ["seat"] rootN Nothing grantN handlerN >> putMVar doneN ())
+  _ <- forkIO (runAgentLoop "seat" ["seat"] rootN Nothing grantN (actionAgent handlerN) >> putMVar doneN ())
   committedN <- awaitCursor rootN "seat" 1
-  _ <- postLocal rootN (mkPost "human" ["seat"] "second")
+  _ <- postLocal rootN (pendingPost ["human"] ["seat"] "second")
   answeredN <- awaitCursor rootN "seat" 3
   aliveN <- fmap isNothing (timeout 2000000 (takeMVar doneN))
   calls <- readIORef callsN
@@ -277,15 +277,15 @@ interruptTopic = do
   -- Publication that happened outside the runner is not duplicated by a replay.
   rootO <- tempRoot "free-agent-ceiling-single-publish"
   writeCursor rootO "seat" 0
-  _ <- postLocal rootO (mkPost "human" ["seat"] "work")
+  _ <- postLocal rootO (pendingPost ["human"] ["seat"] "work")
   callsO <- newIORef (0 :: Int)
   doneO <- newEmptyMVar
   grantO <- newDeliveryGrant 100
   let handlerO _ = do
         modifyIORef' callsO (+ 1)
-        void (postLocal rootO (mkPost "seat" ["human"] "published outside the runner"))
+        void (postLocal rootO (pendingPost ["seat"] ["human"] "published outside the runner"))
         pure (ceilingTurn "max_iterations_reached(500)")
-  _ <- forkIO (runAgentLoop "seat" ["seat"] rootO Nothing grantO handlerO >> putMVar doneO ())
+  _ <- forkIO (runAgentLoop "seat" ["seat"] rootO Nothing grantO (actionAgent handlerO) >> putMVar doneO ())
   committedO <- awaitCursor rootO "seat" 1
   callsO' <- readIORef callsO
   logO <- linesOf (rootO </> "log.jsonl")
@@ -295,5 +295,5 @@ interruptTopic = do
 -- | Post one more batch and wait until the seat has relayed n skips in total.
 postThenSkip :: FilePath -> Text -> Int -> IO Bool
 postThenSkip root label n = do
-  _ <- postLocal root (mkPost "human" ["seat"] label)
+  _ <- postLocal root (pendingPost ["human"] ["seat"] label)
   awaitRelays root n

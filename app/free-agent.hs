@@ -16,7 +16,7 @@
 module Main (main) where
 
 import Circuit.Parser.Framing (TimedPost)
-import Circuit.Post (Addressed (..), PostF (..), Stamped (..), mkPost)
+import Circuit.Post (Post (..), pendingPost)
 import Control.Monad (forM_)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust)
@@ -317,13 +317,13 @@ buildQuiesce Nothing _ = Nothing
 buildQuiesce (Just n) mp = Just (QuiesceConfig n (fromMaybe "pitboss" mp) 1000000)
 
 decoratePost :: TimedPost -> TimedPost
-decoratePost (Stamped ts (Stamped identity (PostF addressing edges payload))) =
-  Stamped ts (Stamped identity (PostF addressing edges decorated))
+decoratePost (ts, Post identity authors routes edges content) =
+  (ts, Post identity authors routes edges decorated)
   where
-    decorated = "[post " <> T.pack (show identity) <> "] " <> T.intercalate "," (from addressing) <> ": " <> payload
+    decorated = "[post " <> T.pack (show identity) <> "] " <> T.intercalate "," authors <> ": " <> content
 
 renderMail :: [TimedPost] -> Text
-renderMail = T.intercalate "\n\n" . map (post . stamped . stamped . decoratePost)
+renderMail = T.intercalate "\n\n" . map (post . snd . decoratePost)
 
 runHermes :: Int -> Maybe [Name] -> HermesConfig -> IO ()
 runHermes = runHermesAuto Nothing Nothing
@@ -352,12 +352,10 @@ runHermesAuto threshold rebootFile budget wakeFrom cfg = do
                 | otherwise -> do
                     writeRefreshRequest root agentName tokens
                     pure
-                      [ \newStamp ->
-                          mkPost
-                            newStamp
-                            [agentName]
-                            []
-                            (markGlyph StandDown <> "\nautomatic refresh at " <> T.pack (show tokens) <> " prompt tokens")
+                      [ pendingPost
+                          [agentName]
+                          []
+                          (markGlyph StandDown <> "\nautomatic refresh at " <> T.pack (show tokens) <> " prompt tokens")
                       ]
       promptFor storedBatch = do
         isFirst <- readIORef firstDelivery

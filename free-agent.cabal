@@ -50,7 +50,6 @@ library
     Free.Agent.Acp
     Free.Agent.Activity
     Free.Agent.Agent
-    Free.Agent.Agent.Runner
     Free.Agent.Backend
     Free.Agent.Bus
     Free.Agent.Bus.Claim
@@ -67,8 +66,8 @@ library
     Free.Agent.Lineage
     Free.Agent.Mark
     Free.Agent.Meeting
+    Free.Agent.Name
     Free.Agent.Protocol
-    Free.Agent.Query
     Free.Agent.Refresh
     Free.Agent.Seat.Backend
     Free.Agent.Seat.Runtime

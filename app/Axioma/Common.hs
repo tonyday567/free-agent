@@ -4,8 +4,7 @@
 module Axioma.Common
   ( assert,
     iterateAgent,
-    mkPost,
-    testPost,
+    pendingPost,
     tempRoot,
     boxLabels,
     countSpiders,
@@ -14,11 +13,9 @@ where
 
 import Circuit.Channel (Moore, scanM)
 import Circuit.Diagram (SDiagram (..))
-import Circuit.Post (Addressed (..), Post, PostF (..), Stamp, Stamped (..))
+import Circuit.Post (pendingPost)
 import Control.Monad (unless)
-import Data.Text (Text)
 import Data.Text qualified as T
-import Free.Agent.Agent (Pending)
 import Free.Agent.Diagram (skeletonLabels)
 import Free.Agent.Protocol (ResultKind (..), defaultProtocol, resultWord)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removeFile)
@@ -35,19 +32,8 @@ assert msg ok = do
 iterateAgent :: Moore (,) s (->) i o -> s -> [i] -> [o]
 iterateAgent machine s0 = drop 1 . scanM s0 machine
 
-mkPost :: Text -> [Text] -> Text -> Pending Text Text
-mkPost f t b newStamp = testPost newStamp [f] t [] b
-
-testPost :: Stamp -> [name] -> [name] -> [Stamp] -> p -> Post [] name p
-testPost identity authors routes parents payload =
-  Stamped identity (PostF (Addressed authors routes) (Addressed [] parents) payload)
-
--- | Per-run unique directory under the temp root: @TMPDIR/name-XXXXXX@,
--- created fresh through 'openTempFile''s exclusive naming. Sibling suite
--- instances used to share fixed names and orphan each other's daemons on
--- unlinked fifos (wave H); a unique root per run kills that class. The
--- directory exists on return; callers should 'removePathForcibly' when
--- done.
+-- | Create a unique temporary directory for filesystem-backed witnesses.
+-- The caller is responsible for recursive cleanup.
 tempRoot :: String -> IO FilePath
 tempRoot name = do
   tmp <- getTemporaryDirectory

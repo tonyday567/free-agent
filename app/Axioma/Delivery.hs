@@ -7,8 +7,8 @@ module Axioma.Delivery
   )
 where
 
-import Axioma.Common (assert, mkPost, tempRoot)
-import Circuit.Post (Addressed (..), Post, PostF (..), Stamped (..))
+import Axioma.Common (assert, pendingPost, tempRoot)
+import Circuit.Post (Post (..))
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -32,9 +32,10 @@ import Free.Agent.Delivery
     takeStrandNotes,
   )
 import Free.Agent.Protocol (Protocol (..), defaultProtocol, isSuppressedReply, protocolSummary)
+import Numeric.Natural (Natural)
 import System.Directory (doesFileExist, removePathForcibly)
 
-replyAct0 :: Protocol -> Text -> Text -> [Post [] Text Text]
+replyAct0 :: Protocol -> Text -> Text -> [Post Natural [] Text Text]
 replyAct0 protocol agent = map ($ 0) . replyAct protocol agent
 
 deliveryTopic :: IO ()
@@ -81,26 +82,26 @@ deliveryTopic = do
                 Invocation
                   { runInvocation = do
                       modifyIORef' invocations (+ 1)
-                      pure (TurnResponse (post (stamped (stamped cause)) <> ":" <> input)),
+                      pure (TurnResponse (post (snd cause) <> ":" <> input)),
                     cancelInvocation = pure False
                   }
           )
           stored
-          (post (stamped (stamped stored)))
+          (post (snd stored))
   grant <- newDeliveryGrant 1
-  (grantedPost, granted) <- directPostTo grant deliver grantRoot (mkPost "human" ["seat"] "first")
+  (grantedPost, granted) <- directPostTo grant deliver grantRoot (pendingPost ["human"] ["seat"] "first")
   case granted of
     Left _ -> assert "a one-unit grant admits the first direct post" False
     Right grantedTurn -> do
       grantedResult <- awaitTurn grantedTurn
       assert "a granted direct post causes exactly one delivery" $
-        grantedResult == TurnResponse "first:first" && stamp (stamped grantedPost) == 0
-  (refusedPost, refused) <- directPostTo grant deliver grantRoot (mkPost "human" ["seat"] "second")
+        grantedResult == TurnResponse "first:first" && stamp (snd grantedPost) == 0
+  (refusedPost, refused) <- directPostTo grant deliver grantRoot (pendingPost ["human"] ["seat"] "second")
   case refused of
     Right _ -> assert "an exhausted grant refuses the second delivery" False
     Left DeliveryBudgetExhausted ->
       assert "an exhausted grant returns an inspectable refusal with the post stamp" $
-        stamp (stamped refusedPost) == 1
+        stamp (snd refusedPost) == 1
   invocationCount <- readIORef invocations
   assert "the refused direct post does not reach the backend" $
     invocationCount == 1
@@ -125,65 +126,65 @@ deliveryTopic = do
   assert "a later line-leading address publishes its suffix and warns about the dropped prefix" $
     case replyAct0 defaultProtocol "kimi1" "progress\n@yang: DONE\nsecond line" of
       [r] ->
-        post (stamped r) == "DONE\nsecond line"
-          && to (addressed (stamped r)) == ["yang"]
-          && to (edged (stamped r)) == []
+        post r == "DONE\nsecond line"
+          && to r == ["yang"]
+          && edge r == []
           && replyWarning defaultProtocol "kimi1" "progress\n@yang: DONE\nsecond line"
             == Just "🟡 kimi1: @yang: begins at character offset 9, not 0; publishing addressed suffix"
       _ -> False
   assert "a bar-prefixed diff above the address publishes only the reply" $
     case replyAct0 defaultProtocol "kimi1" "│ +;; first\n│ +;; second\n@yang: DONE" of
-      [r] -> to (addressed (stamped r)) == ["yang"] && post (stamped r) == "DONE"
+      [r] -> to r == ["yang"] && post r == "DONE"
       _ -> False
   assert "an address in a raw diff body does not displace the final reply" $
     case replyAct0 defaultProtocol "kimi1" "@@ -0,0 +1 @@\n@alice: diff body\n@bob: reply" of
-      [r] -> to (addressed (stamped r)) == ["bob"] && post (stamped r) == "reply"
+      [r] -> to r == ["bob"] && post r == "reply"
       _ -> False
   assert "a later self-address is not a publication target" $
     case replyAct0 defaultProtocol "kimi1" "tool\n@bob: reply\n@kimi1: self" of
-      [r] -> to (addressed (stamped r)) == ["bob"] && post (stamped r) == "reply\n@kimi1: self"
+      [r] -> to r == ["bob"] && post r == "reply\n@kimi1: self"
       _ -> False
   assert "a Markdown blockquote address stays local with its prose" $
     null (replyAct0 defaultProtocol "kimi1" "> @alice: quoted\nordinary direct prose")
   assert "a fenced address is ignored in favour of the real reply" $
     case replyAct0 defaultProtocol "kimi1" "```text\n@alice: hi\n```\n@bob: reply" of
-      [r] -> to (addressed (stamped r)) == ["bob"] && post (stamped r) == "reply"
+      [r] -> to r == ["bob"] && post r == "reply"
       _ -> False
   assert "a real address is not displaced by a later fenced quote" $
     case replyAct0 defaultProtocol "kimi1" "@bob: reply\n```text\n@carol: quoted\n```" of
       [r] ->
-        to (addressed (stamped r)) == ["bob"]
-          && post (stamped r) == "reply\n```text\n@carol: quoted\n```"
+        to r == ["bob"]
+          && post r == "reply\n```text\n@carol: quoted\n```"
       _ -> False
   assert "replyAct leaves extra audience and ancestry to deliberate citation" $
     case replyAct0 defaultProtocol "kimi1" "@yang: explicit report" of
       [r] ->
-        post (stamped r) == "explicit report"
-          && to (addressed (stamped r)) == ["yang"]
-          && to (edged (stamped r)) == []
+        post r == "explicit report"
+          && to r == ["yang"]
+          && edge r == []
       _ -> False
   assert "an inline address does not manufacture a recipient" $
     null (replyAct0 defaultProtocol "kimi1" "• working\n\n• @yang: DONE not-earned")
   assert "an address behind leading whitespace is an explicit recipient" $
     case replyAct0 defaultProtocol "kimi1" "  @yang: front-line report" of
       [r] ->
-        to (addressed (stamped r)) == ["yang"]
-          && post (stamped r) == "front-line report"
-          && to (edged (stamped r)) == []
+        to r == ["yang"]
+          && post r == "front-line report"
+          && edge r == []
           && replyWarning defaultProtocol "kimi1" "  @yang: front-line report" == Nothing
       _ -> False
   assert "a blank leading line before the address is prefix-first, not a recovery" $
     case replyAct0 defaultProtocol "kimi1" "\n@yang: after a blank line" of
       [r] ->
-        to (addressed (stamped r)) == ["yang"]
-          && post (stamped r) == "after a blank line"
+        to r == ["yang"]
+          && post r == "after a blank line"
           && replyWarning defaultProtocol "kimi1" "\n@yang: after a blank line" == Nothing
       _ -> False
   assert "an indented address on a later line recovers its suffix with the offset" $
     case replyAct0 defaultProtocol "kimi1" "notes\n  @yang: recovered report" of
       [r] ->
-        to (addressed (stamped r)) == ["yang"]
-          && post (stamped r) == "recovered report"
+        to r == ["yang"]
+          && post r == "recovered report"
           && replyWarning defaultProtocol "kimi1" "notes\n  @yang: recovered report"
             == Just "🟡 kimi1: @yang: begins at character offset 8, not 0; publishing addressed suffix"
       _ -> False
@@ -199,8 +200,8 @@ deliveryTopic = do
   assert "a supplied address grammar drives publication and warnings" $
     case replyAct0 custom "kimi1" "notes\n  %yang= custom report" of
       [r] ->
-        to (addressed (stamped r)) == ["yang"]
-          && post (stamped r) == "custom report"
+        to r == ["yang"]
+          && post r == "custom report"
           && replyWarning custom "kimi1" "notes\n  %yang= custom report"
             == Just "🟡 kimi1: %yang= begins at character offset 8, not 0; publishing addressed suffix"
       _ -> False
@@ -221,11 +222,11 @@ deliveryTopic = do
   -------------------------------------------------------------------------
   putStrLn "stranded-reply notes"
   strandRoot <- tempRoot "free-agent-strand-note"
-  strandCause <- postTo strandRoot (mkPost "yang" ["kimi1"] "STRAND")
+  strandCause <- postTo strandRoot (pendingPost ["yang"] ["kimi1"] "STRAND")
   assert "a stranded reply renders one note naming delivery, recipient, and loss" $
     case strandedNote defaultProtocol "kimi1" strandCause "notes\n@yang: stranded report" of
       Just n ->
-        ("🟡 your reply for delivery " <> T.pack (show (stamp (stamped strandCause)))) `T.isPrefixOf` n
+        ("🟡 your reply for delivery " <> T.pack (show (stamp (snd strandCause)))) `T.isPrefixOf` n
           && "`@yang:`" `T.isInfixOf` n
           && "did not reach the bus" `T.isInfixOf` n
       Nothing -> False

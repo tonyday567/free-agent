@@ -29,7 +29,6 @@ module Free.Agent.Cli
 where
 
 import Circuit.Parser.Json (Json (..), decodeJson)
-import Circuit.Post (Stamp)
 import Control.Concurrent
   ( MVar,
     forkIO,
@@ -55,6 +54,7 @@ import Data.Text.IO qualified as TIO
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
 import Free.Agent.Delivery (DeliveryFailure (..), DeliveryFailureKind (..), Invocation (..), Turn, TurnCeiling (..), TurnResult (..), deliverTo)
 import Free.Agent.Protocol (Protocol, defaultProtocol, protocolEmptyReply, scrubPresentationBullet)
+import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (-<.>))
@@ -380,7 +380,7 @@ isCliCancelled (Just control) = readIORef (cliCancelled control)
 
 -- | Deliver one bus-caused prompt without publishing its response. The
 -- existing transcript record carries the supplied post id directly.
-cliDeliverTo :: Cli -> FilePath -> Stamp -> Text -> IO (Turn Text)
+cliDeliverTo :: Cli -> FilePath -> Natural -> Text -> IO (Turn Text)
 cliDeliverTo cli transcriptPath =
   deliverTo $ \postId prompt -> do
     control <- newCliControl
@@ -394,7 +394,7 @@ cliDeliverTo cli transcriptPath =
 -- stored session id. A stale session falls back to fresh and records the new
 -- id. Scraped ids are re-persisted on every settled call, so server-side
 -- session rotation is followed.
-cliQueryWithDelivery :: (Stamp, FilePath) -> Maybe CliControl -> Cli -> Text -> IO (TurnResult Text)
+cliQueryWithDelivery :: (Natural, FilePath) -> Maybe CliControl -> Cli -> Text -> IO (TurnResult Text)
 cliQueryWithDelivery delivery mControl cli prompt = do
   t0 <- getCurrentTime
   mSid <- readWirePostSession (cliSessionFile cli)

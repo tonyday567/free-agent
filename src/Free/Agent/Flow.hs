@@ -1,8 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Pure log analysis for a stamped post log.
+-- | Pure log analysis for a timed post log.
 --
--- Computes flow metrics from a stamped JSONL log: Re_bus, SNR,
+-- Computes flow metrics from a timed JSONL log: Re_bus, SNR,
 -- posts-per-deliverable, and time-to-quiescence.  Classifications are
 -- regex-driven and overridable so old transcripts can be re-analysed.
 module Free.Agent.Flow
@@ -41,7 +41,7 @@ where
 
 import Circuit.Parser.Framing (TimedPost)
 import Circuit.Parser.Json (Json (..), encodeJson)
-import Circuit.Post (Addressed (..), Post, PostF (..), Stamp, Stamped (..))
+import Circuit.Post (Post (..))
 import Data.Bifunctor (first)
 import Data.List (minimumBy, sort, sortOn)
 import Data.Map qualified as Map
@@ -53,6 +53,7 @@ import Data.Text.Encoding (decodeUtf8)
 import Data.Time (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Vector qualified as V
+import Numeric.Natural (Natural)
 import Text.Printf (printf)
 import Text.Regex.TDFA ((=~))
 import Prelude
@@ -92,20 +93,20 @@ data Classification = Signal | Noise | Neutral
 
 -- | Classify a post.  Signal takes precedence over noise: a post matching the
 -- noise regex but carrying a path or mark is counted as signal.
-classify :: Rules -> Post [] Text Text -> Classification
+classify :: Rules -> Post Natural [] Text Text -> Classification
 classify rules p
-  | matches (signalRE rules) (post (stamped p)) = Signal
-  | matches (noiseRE rules) (post (stamped p)) = Noise
+  | matches (signalRE rules) (post p) = Signal
+  | matches (noiseRE rules) (post p) = Noise
   | otherwise = Neutral
 
 -- | Whether a post is a conductor deliverable.
-isDeliverable :: Rules -> Post [] Text Text -> Bool
-isDeliverable rules p = matches (deliverableRE rules) (post (stamped p))
+isDeliverable :: Rules -> Post Natural [] Text Text -> Bool
+isDeliverable rules p = matches (deliverableRE rules) (post p)
 
 -- | Whether a post claims completion and cites a path.
-isDoneClaim :: Post [] Text Text -> Bool
+isDoneClaim :: Post Natural [] Text Text -> Bool
 isDoneClaim p =
-  T.isInfixOf "DONE" (T.toUpper (post (stamped p))) && matches pathRE (post (stamped p))
+  T.isInfixOf "DONE" (T.toUpper (post p)) && matches pathRE (post p)
 
 -- | Case-insensitive regex match against a body.
 matches :: Text -> Text -> Bool
@@ -153,12 +154,12 @@ data PostLookup
 -- | One citation in its original position in the post's @edge@ list.
 -- 'PostAbsent' is a phantom citation and 'PostCollision' is an ambiguous one.
 data Citation = Citation
-  { citationId :: Stamp,
+  { citationId :: Natural,
     citationLookup :: PostLookup
   }
   deriving (Eq, Show)
 
--- | A stamped row plus the complete resolution of its citations.
+-- | A timed row plus the complete resolution of its citations.
 data ThreadPost = ThreadPost
   { threadPost :: TimedPost,
     threadCitations :: [Citation]
@@ -168,8 +169,8 @@ data ThreadPost = ThreadPost
 -- | A resolved root, or the cited id grouping rows whose ancestry has no
 -- uniquely resolved parent. An unresolved key is evidence, not a parent guess.
 data ComponentKey
-  = ResolvedRoot Stamp
-  | UnresolvedParent Stamp
+  = ResolvedRoot Natural
+  | UnresolvedParent Natural
   deriving (Eq, Ord, Show)
 
 -- | One retained thread component. 'componentCollisions' names globally
@@ -178,13 +179,13 @@ data ComponentKey
 --
 -- 'componentPosts' is in reverse log order, preserving the established
 -- 'slicePosts' compatibility order. A renderer must sort explicitly, normally
--- with @sortOn (stamp . stamped . threadPost)@, rather than treating this as
+-- with @sortOn (stamp . snd . threadPost)@, rather than treating this as
 -- chronological order. A stable id sort retains reverse log order among rows
 -- that share an id.
 data ThreadComponent = ThreadComponent
   { componentKey :: ComponentKey,
     componentPosts :: [ThreadPost],
-    componentCollisions :: [Stamp]
+    componentCollisions :: [Natural]
   }
   deriving (Eq, Show)
 
@@ -204,7 +205,7 @@ data ComponentLookup
 -- | A pure index of post ids, thread components, and citation evidence. The
 -- constructor is hidden so lookups cannot bypass collision handling.
 data ThreadIndex = ThreadIndex
-  { postRows :: Map.Map Stamp [TimedPost],
+  { postRows :: Map.Map Natural [TimedPost],
     threadComponents :: [ThreadComponent]
   }
   deriving (Eq, Show)
@@ -220,14 +221,14 @@ indexThreads posts =
       threadComponents = map makeComponent (Map.toList groups)
     }
   where
-    frameId = stamp . stamped
+    frameId = stamp . snd
     rows = Map.fromListWith (flip (++)) [(frameId p, [p]) | p <- posts]
     duplicateIds = Map.keysSet (Map.filter ((> 1) . length) rows)
     lookupRows pid = case Map.lookup pid rows of
       Nothing -> PostAbsent
       Just [p] -> PostFound p
       Just ps -> PostCollision ps
-    citationsFor p = [Citation cited (lookupRows cited) | cited <- to (edged (stamped (stamped p)))]
+    citationsFor p = [Citation cited (lookupRows cited) | cited <- edge (snd p)]
     rootOf = go []
       where
         go seen p
@@ -250,8 +251,8 @@ indexThreads posts =
                 Set.fromList (map (frameId . threadPost) componentRows)
         }
 
--- | Collision-safe lookup of every stamped row carrying an id.
-lookupPost :: ThreadIndex -> Stamp -> PostLookup
+-- | Collision-safe lookup of every timed row carrying an id.
+lookupPost :: ThreadIndex -> Natural -> PostLookup
 lookupPost index pid = case Map.lookup pid (postRows index) of
   Nothing -> PostAbsent
   Just [p] -> PostFound p
@@ -259,15 +260,15 @@ lookupPost index pid = case Map.lookup pid (postRows index) of
 
 -- | Find every component containing an actual row with the requested id.
 -- Unresolved grouping keys alone do not manufacture a matching post.
-lookupComponent :: ThreadIndex -> Stamp -> ComponentLookup
+lookupComponent :: ThreadIndex -> Natural -> ComponentLookup
 lookupComponent index pid = case filter contains (threadComponents index) of
   [] -> ComponentAbsent
   [component] -> ComponentFound component
   components -> ComponentCollision components
   where
-    contains = any ((== pid) . stamp . stamped . threadPost) . componentPosts
+    contains = any ((== pid) . stamp . snd . threadPost) . componentPosts
 
--- | Partition stamped posts into slices. Posts without a parseable timestamp
+-- | Partition timed posts into slices. Posts without a parseable timestamp
 -- are dropped from time-based slicing, but kept for thread slicing (where the
 -- id is enough).
 --
@@ -281,7 +282,7 @@ slicePosts (WindowMinutes m) posts =
     [] -> []
     _ -> map (first bucketLabel) (Map.toList buckets)
   where
-    timed = [(stamp p, p) | p <- posts]
+    timed = [(fst p, p) | p <- posts]
     base = minimum (map fst timed)
     bucket t = floor (minutes base t) `div` m
     buckets = Map.fromListWith (flip (++)) (map (\(t, p) -> (bucket t, [p])) timed)
@@ -297,7 +298,7 @@ slicePosts ByThread posts =
 slicePosts ByAgent posts =
   sortOn fst [(k, v) | (k, v) <- Map.toList byAuthor]
   where
-    byAuthor = Map.fromListWith (++) [(author, [p]) | p <- posts, author <- from (addressed (stamped (stamped p)))]
+    byAuthor = Map.fromListWith (++) [(author, [p]) | p <- posts, author <- from (snd p)]
 
 addMinutes :: UTCTime -> Int -> UTCTime
 addMinutes t n = addUTCTime (fromIntegral (n * 60) :: NominalDiffTime) t
@@ -350,8 +351,8 @@ computeStats rules damping label posts =
     }
   where
     n = length posts
-    agents = sort $ Set.toList $ Set.fromList [author | p <- posts, author <- from (addressed (stamped (stamped p)))]
-    timestamps = map stamp posts
+    agents = sort $ Set.toList $ Set.fromList [author | p <- posts, author <- from (snd p)]
+    timestamps = map fst posts
     (startTime, endTime) = case timestamps of
       [] -> (Nothing, Nothing)
       ts -> (Just (minimum ts), Just (maximum ts))
@@ -361,7 +362,7 @@ computeStats rules damping label posts =
       if dur > 0 && damping > 0
         then fromIntegral (length agents) * ppm / fromIntegral damping
         else 0
-    classified = map (classify rules . stamped) posts
+    classified = map (classify rules . snd) posts
     signalCount = length (filter (== Signal) classified)
     noiseCount = length (filter (== Noise) classified)
     unclassifiedCount = n - signalCount - noiseCount
@@ -374,14 +375,14 @@ computeStats rules damping label posts =
           Just (fromIntegral signalCount / fromIntegral (unclassifiedCount + noiseCount))
       | signalCount > 0 = Nothing -- conceptually infinite
       | otherwise = Just 0
-    deliverables = length (filter (isDeliverable rules . stamped) posts)
-    doneClaims = length (filter (isDoneClaim . stamped) posts)
+    deliverables = length (filter (isDeliverable rules . snd) posts)
+    doneClaims = length (filter (isDoneClaim . snd) posts)
     ppd = if deliverables > 0 then Just (fromIntegral n / fromIntegral deliverables) else Nothing
     ttq = case startTime of
       Nothing -> 0
       Just start ->
-        let signalPosts = [p | p <- posts, classify rules (stamped p) == Signal]
-            signalTimes = map stamp signalPosts
+        let signalPosts = [p | p <- posts, classify rules (snd p) == Signal]
+            signalTimes = map fst signalPosts
          in case signalTimes of
               [] -> 0
               ts -> minutes start (maximum ts)

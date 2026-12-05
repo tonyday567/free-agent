@@ -35,8 +35,8 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Body, Channel (..))
 import Circuit.Parser.Framing (RowError (..), TimedPost, decodeLog, encodeRow)
-import Circuit.Post (Addressed (..), PostF (..), Stamp, Stamped (..), deliversTo)
-import Circuit.Post.Graph (PostGraph, fromStamped, insertStamped, nextStamp)
+import Circuit.Post (PendingPost, Post (..), deliversTo)
+import Circuit.Post.Graph (PostGraph, fromPosts, insertPost, nextStamp)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Monad (foldM, unless, when)
@@ -45,7 +45,8 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime (..), getCurrentTime)
-import Free.Agent.Agent (Name, Pending)
+import Free.Agent.Name (Name)
+import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
 import System.FilePath ((<.>), (</>))
@@ -54,13 +55,13 @@ import System.IO.Unsafe (unsafePerformIO)
 
 -- | Append one post through a one-shot incremental channel. Long-lived runners
 -- should initialise once and use 'commitStamper' or 'stamperBody' instead.
-postLocal :: FilePath -> Pending Text Text -> IO TimedPost
+postLocal :: FilePath -> PendingPost Natural [] Text Text -> IO TimedPost
 postLocal root make = do
   state <- initialiseStamper root
   snd <$> commitStamper root (state, make)
 
 -- | The JSONL wire graph: payload and timestamp indexed by post identity.
-type WireGraph = PostGraph Text (Stamped UTCTime Text)
+type WireGraph = PostGraph Text (UTCTime, Text)
 
 -- | Incremental file truth: the graph and byte offset.
 data Stamper = Stamper
@@ -74,11 +75,11 @@ initialiseStamper :: FilePath -> IO Stamper
 initialiseStamper root = withStamperLock root $ \path -> do
   bytes <- BS.readFile path
   stored <- decodeBytes path bytes
-  graph <- either (duplicateStamp path) pure (fromStamped stored)
+  graph <- either (duplicateStamp path) pure (fromPosts [fmap (ts,) p | (ts, p) <- stored])
   pure (Stamper graph (fromIntegral (BS.length bytes)))
 
 -- | Independent refresh and commit services over one incremental channel.
-stamperBody :: FilePath -> Body (,) (,) Stamper Stamper (K IO) (Pending Text Text) WireGraph
+stamperBody :: FilePath -> Body (,) (,) Stamper Stamper (K IO) (PendingPost Natural [] Text Text) WireGraph
 stamperBody root = Channel (K (fmap fst . commitStamper root)) (K (refreshStamper root))
 
 refreshStamper :: FilePath -> Stamper -> IO (Stamper, WireGraph)
@@ -86,17 +87,17 @@ refreshStamper root state = withStamperLock root $ \path -> do
   refreshed <- syncLocked path state
   pure (refreshed, stamperGraph refreshed)
 
-commitStamper :: FilePath -> (Stamper, Pending Text Text) -> IO (Stamper, TimedPost)
+commitStamper :: FilePath -> (Stamper, PendingPost Natural [] Text Text) -> IO (Stamper, TimedPost)
 commitStamper root (state, make) = withStamperLock root $ \path -> do
   synced <- syncLocked path state
   now <- getCurrentTime
   let ts = UTCTime (utctDay now) (fromIntegral (floor (utctDayTime now) :: Integer))
       identity = nextStamp (stamperGraph synced)
       p = make identity
-      stored = Stamped ts p
-  unless (stamp p == identity && all (< identity) (to (edged (stamped p)))) $
+      stored = (ts, p)
+  unless (stamp p == identity && all (< identity) (edge p)) $
     ioError (userError "Free.Agent.Bus: invalid commit stamp or forward provenance")
-  graph <- either (duplicateStamp path) pure (insertStamped stored (stamperGraph synced))
+  graph <- either (duplicateStamp path) pure (insertPost (fmap (ts,) p) (stamperGraph synced))
   let bytes = TE.encodeUtf8 (encodeRow stored <> "\n")
   withFile path AppendMode $ \h -> BS.hPut h bytes
   pure (Stamper graph (stamperOffset synced + fromIntegral (BS.length bytes)), stored)
@@ -114,7 +115,7 @@ syncLocked :: FilePath -> Stamper -> IO Stamper
 syncLocked path state = do
   bytes <- readTail path (stamperOffset state)
   stored <- decodeBytes path bytes
-  graph <- either (duplicateStamp path) pure (foldM (flip insertStamped) (stamperGraph state) stored)
+  graph <- either (duplicateStamp path) pure (foldM (\current (ts, p) -> insertPost (fmap (ts,) p) current) (stamperGraph state) stored)
   pure
     Stamper
       { stamperGraph = graph,
@@ -137,7 +138,7 @@ decodeBytes :: FilePath -> BS.ByteString -> IO [TimedPost]
 decodeBytes path =
   either (ioError . userError . formatDecodeErrors path) pure . decodeLogStrict . TE.decodeUtf8
 
-duplicateStamp :: FilePath -> Stamp -> IO a
+duplicateStamp :: FilePath -> Natural -> IO a
 duplicateStamp path identity = ioError (userError ("Free.Agent.Bus: duplicate post stamp " <> show identity <> " in " <> path))
 
 -- | Acquire the log's exclusive lock without blocking the runtime in flock.
@@ -210,10 +211,10 @@ formatDecodeErrors path (RowError row offset reason) =
 -- | Select addressed posts with ids at or after the cursor. The cursor is the
 -- next unprocessed id. This is pure; file waiting and incremental reads belong
 -- to the watcher.
-readSince :: [TimedPost] -> [Name] -> Stamp -> [TimedPost]
+readSince :: [TimedPost] -> [Name] -> Natural -> [TimedPost]
 readSince posts names since =
   [ stored
   | stored <- posts,
-    stamp (stamped stored) >= since,
-    deliversTo (stamped stored) names
+    stamp (snd stored) >= since,
+    deliversTo (snd stored) names
   ]

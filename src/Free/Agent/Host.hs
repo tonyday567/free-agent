@@ -19,19 +19,22 @@ module Free.Agent.Host
   )
 where
 
+import Circuit.Category (K (..))
+import Circuit.Channel (Channel (Channel))
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
-import Circuit.Post (Addressed (..), Post, PostF (..), Stamped (..), mkPost)
+import Circuit.Post (PendingPost, Post (..), pendingPost)
 import Data.ByteString.Char8 qualified as BC8
 import Data.ByteString.Lazy qualified as BL
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Vector qualified as V
-import Free.Agent.Agent (Agent, Pending, ioAgent)
+import Free.Agent.Agent (PostAgent)
 import Free.Agent.Cli (Cli (..), StderrPolicy (..), cleanCliOut, parseSessionId)
 import Network.HTTP.Client
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types.Status (statusCode)
+import Numeric.Natural (Natural)
 import System.FilePath ((-<.>))
 import System.Process (readProcess)
 
@@ -82,16 +85,18 @@ bodyArgs BodyWhole = (: [])
 
 -- | Run a host on one post and apply the default reply-to-sender mapping.
 -- The caller supplies the commit stamp for each response constructor.
-hostResponse :: Host -> Post [] Text Text -> IO [Pending Text Text]
+hostResponse :: Host -> Post Natural [] Text Text -> IO [PendingPost Natural [] Text Text]
 hostResponse h p = do
-  outs <- hostRun h (bodyArgs (hostBodyMode h) (post (stamped p)))
-  pure [\newStamp -> mkPost newStamp [hostName h] (from (addressed (stamped p))) o | o <- outs]
+  outs <- hostRun h (bodyArgs (hostBodyMode h) (post p))
+  pure [pendingPost [hostName h] (from p) o | o <- outs]
 
--- | Turn a host into an input-seeded agent. Commits collect posts
--- independently; the first emit runs every 'hostResponse' and returns the
--- concatenated replies beside 'Done'.
-hostBody :: Host -> Agent [Post [] Text Text]
-hostBody h = ioAgent (fmap concat . traverse (hostResponse h))
+-- | Turn a host into an agent. Commit retains the current post; emit runs its
+-- 'hostResponse'.
+hostBody :: Host -> PostAgent [Post Natural [] Text Text]
+hostBody h =
+  Channel
+    (K (\(_, input) -> pure [input]))
+    (K (\inputs -> (inputs,) <$> fmap concat (traverse (hostResponse h) inputs)))
 
 -- | A host backed by an external process.
 --

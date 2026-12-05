@@ -2,10 +2,9 @@
 
 module Axioma.Flow (flowTopic) where
 
-import Axioma.Common (testPost)
 import Circuit.Parser.Framing (TimedPost)
 import Circuit.Parser.Json (Json (..), decodeJson)
-import Circuit.Post (Post, Stamp, Stamped (..))
+import Circuit.Post (PendingPost, Post (..))
 import Control.Monad (forM_)
 import Data.List (sort)
 import Data.Maybe (fromMaybe)
@@ -15,6 +14,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Data.Time (UTCTime (..), addUTCTime, defaultTimeLocale, fromGregorian, parseTimeM)
 import Data.Vector qualified as V
 import Free.Agent.Flow
+import Numeric.Natural (Natural)
 import Prelude
 
 flowTopic :: IO ()
@@ -25,13 +25,13 @@ flowTopic = do
 assert :: String -> Bool -> IO ()
 assert label ok = if ok then pure () else error label
 
-mk :: Text -> Text -> Stamp -> Post [] Text Text
-mk b f i = testPost i [f] [] [] b
+mk :: Text -> Text -> PendingPost Natural [] Text Text
+mk b f i = Post i [f] [] [] b
 
 mkPosts :: [TimedPost]
 mkPosts =
   let now = UTCTime (fromGregorian 2026 1 1) 0
-      at ts i b f = Stamped (addUTCTime ts now) (mk b f i)
+      at ts i b f = (addUTCTime ts now, mk b f i)
    in [ at 0 0 "standing by" "alice",
         at 60 1 "fixed the bug" "bob",
         at 120 2 "ack" "alice",
@@ -41,8 +41,8 @@ mkPosts =
         at 360 6 "🟢 shipped" "bob"
       ]
 
-frameId :: TimedPost -> Stamp
-frameId = stamp . stamped
+frameId :: TimedPost -> Natural
+frameId = stamp . snd
 
 -- | Second-precision UTC, the shape the framing module reads and writes.
 parseTimeText :: Text -> Maybe UTCTime
@@ -51,7 +51,7 @@ parseTimeText = parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S" . T.unpack
 ancestryFlowWitnesses :: IO ()
 ancestryFlowWitnesses = do
   let stored i ancestors = case parseTimeText "2026-10-28T00:00:00" of
-        Just ts -> Stamped ts (testPost i ["moka"] [] ancestors "cycle fixture")
+        Just ts -> (ts, Post i ["moka"] [] ancestors "cycle fixture")
         Nothing -> error "bad thread-cycle fixture timestamp"
       cyclePosts =
         [ stored 1 [2],
@@ -255,20 +255,20 @@ emptyTextGolden =
 
 expectedHistorical :: [TimedPost]
 expectedHistorical =
-  [ Stamped (time "2026-11-12T04:03:38") (testPost 0 ["seat-a"] ["seat-b"] [] "ordinary historical note"),
-    Stamped (time "2026-11-12T04:05:20") (testPost 1 ["seat-b"] ["seat-a"] [0] "standing by"),
-    Stamped (time "2026-11-12T04:09:45") (testPost 2 ["seat-a"] ["seat-b"] [] "decided to keep the flow boundary"),
-    Stamped (time "2026-11-12T04:14:30") (testPost 3 ["seat-b"] ["seat-a"] [2] "ack"),
-    Stamped (time "2026-11-12T04:32:21") (testPost 4 ["seat-c"] ["seat-b"] [3] "DONE: src/Bus/Flow.hs"),
-    Stamped (time "2026-11-12T04:35:07") (testPost 5 ["seat-c"] ["seat-b"] [4] "ordinary reply"),
-    Stamped (time "2026-11-12T04:37:20") (testPost 6 ["seat-b"] ["seat-c"] [4] "🟢 extraction complete"),
-    Stamped (time "2026-11-12T04:40:18") (testPost 7 ["seat-b"] ["seat-c"] [5] "waiting on the next task"),
-    Stamped (time "2026-11-12T04:44:54") (testPost 8 ["seat-c"] ["seat-b"] [7] "fixed the historical decoder"),
-    Stamped (time "2026-11-12T06:53:39") (testPost 101 ["seat-d"] ["seat-b", "seat-e"] [91] "ordinary multi-recipient note"),
-    Stamped (time "2026-11-12T06:57:10") (testPost 113 ["seat-d"] ["seat-c", "seat-b", "seat-e"] [91] "🟢 multi-recipient delivery"),
-    Stamped (time "2026-11-14T01:35:21") (testPost 282 ["channel-a"] [] [] "ping"),
-    Stamped (time "2026-11-14T01:36:32") (testPost 284 ["channel-b"] [] [] "channel ordinary note"),
-    Stamped (time "2026-11-14T01:36:32") (testPost 285 ["channel-a"] [] [284] "DONE: src/Free/Agent/Flow.hs")
+  [ (,) (time "2026-11-12T04:03:38") (Post 0 ["seat-a"] ["seat-b"] [] "ordinary historical note"),
+    (,) (time "2026-11-12T04:05:20") (Post 1 ["seat-b"] ["seat-a"] [0] "standing by"),
+    (,) (time "2026-11-12T04:09:45") (Post 2 ["seat-a"] ["seat-b"] [] "decided to keep the flow boundary"),
+    (,) (time "2026-11-12T04:14:30") (Post 3 ["seat-b"] ["seat-a"] [2] "ack"),
+    (,) (time "2026-11-12T04:32:21") (Post 4 ["seat-c"] ["seat-b"] [3] "DONE: src/Bus/Flow.hs"),
+    (,) (time "2026-11-12T04:35:07") (Post 5 ["seat-c"] ["seat-b"] [4] "ordinary reply"),
+    (,) (time "2026-11-12T04:37:20") (Post 6 ["seat-b"] ["seat-c"] [4] "🟢 extraction complete"),
+    (,) (time "2026-11-12T04:40:18") (Post 7 ["seat-b"] ["seat-c"] [5] "waiting on the next task"),
+    (,) (time "2026-11-12T04:44:54") (Post 8 ["seat-c"] ["seat-b"] [7] "fixed the historical decoder"),
+    (,) (time "2026-11-12T06:53:39") (Post 101 ["seat-d"] ["seat-b", "seat-e"] [91] "ordinary multi-recipient note"),
+    (,) (time "2026-11-12T06:57:10") (Post 113 ["seat-d"] ["seat-c", "seat-b", "seat-e"] [91] "🟢 multi-recipient delivery"),
+    (,) (time "2026-11-14T01:35:21") (Post 282 ["channel-a"] [] [] "ping"),
+    (,) (time "2026-11-14T01:36:32") (Post 284 ["channel-b"] [] [] "channel ordinary note"),
+    (,) (time "2026-11-14T01:36:32") (Post 285 ["channel-a"] [] [284] "DONE: src/Free/Agent/Flow.hs")
   ]
   where
     time t = fromMaybe (error ("bad historical fixture time: " <> T.unpack t)) (parseTimeText t)

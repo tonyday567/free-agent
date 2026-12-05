@@ -6,11 +6,16 @@ module Axioma.Seat
   )
 where
 
-import Axioma.Common (assert, mkPost)
-import Circuit.Post (Addressed (..), Post, PostF (..), Stamped (..))
+import Axioma.Common (assert, pendingPost)
+import Circuit.Category (K (..))
+import Circuit.Channel (Channel (Channel))
+import Circuit.Post (Post (..))
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Text (Text)
-import Free.Agent.Agent (Agent, runAgent)
+import Data.Text qualified as T
+import Free.Agent.Agent (PostAgent, runPosts)
 import Free.Agent.Host (BodyMode (..), Host (..), hostBody, mkHost)
+import Numeric.Natural (Natural)
 
 seatTopic :: IO ()
 seatTopic = do
@@ -21,38 +26,54 @@ seatTopic = do
 
   do
     let h = mkHost "echo" (pure . map ("echo:" <>))
-        sh :: Agent [Post [] Text Text]
+        sh :: PostAgent [Post Natural [] Text Text]
         sh = hostBody h
-        p = mkPost "human" ["ops"] "hi there" 0
-    outs <- runAgent sh [p]
+        p = pendingPost ["human"] ["ops"] "hi there" 0
+    outs <- runPosts [] sh [p]
     assert "host replies only to the sender" $
-      map (post . stamped) outs == ["echo:hi", "echo:there"]
-        && all (\x -> to (addressed (stamped x)) == ["human"]) outs
-        && all (\x -> from (addressed (stamped x)) == ["echo"]) outs
-        && all (\x -> to (edged (stamped x)) == []) outs
+      map post outs == ["echo:hi", "echo:there"]
+        && all (\x -> to x == ["human"]) outs
+        && all (\x -> from x == ["echo"]) outs
+        && all (\x -> edge x == []) outs
 
   do
     let h = mkHost "echo" (pure . map ("echo:" <>))
-        sh :: Agent [Post [] Text Text]
+        sh :: PostAgent [Post Natural [] Text Text]
         sh = hostBody h
         posts =
-          [ mkPost "human" ["echo"] "one two" 0,
-            mkPost "human" ["echo"] "three" 1
+          [ pendingPost ["human"] ["echo"] "one two" 0,
+            pendingPost ["human"] ["echo"] "three" 1
           ]
-    outs <- runAgent sh posts
+    outs <- runPosts [] sh posts
     assert "host emits one reply batch per committed post" $
-      map (post . stamped) outs == ["echo:one", "echo:two", "echo:three"]
+      map post outs == ["echo:one", "echo:two", "echo:three"]
         && length outs == 3
-        && all (\x -> to (addressed (stamped x)) == ["human"]) outs
-        && all (\x -> from (addressed (stamped x)) == ["echo"]) outs
+        && all (\x -> to x == ["human"]) outs
+        && all (\x -> from x == ["echo"]) outs
 
   do
     let h = (mkHost "echo" (pure . map ("echo:" <>))) {hostBodyMode = BodyLines}
-        sh :: Agent [Post [] Text Text]
+        sh :: PostAgent [Post Natural [] Text Text]
         sh = hostBody h
-        p = mkPost "human" ["echo"] "hi\nthere" 0
-    outs <- runAgent sh [p]
+        p = pendingPost ["human"] ["echo"] "hi\nthere" 0
+    outs <- runPosts [] sh [p]
     assert "host BodyLines splits on newlines" $
-      map (post . stamped) outs == ["echo:hi", "echo:there"]
-        && all (\x -> to (addressed (stamped x)) == ["human"]) outs
-        && all (\x -> from (addressed (stamped x)) == ["echo"]) outs
+      map post outs == ["echo:hi", "echo:there"]
+        && all (\x -> to x == ["human"]) outs
+        && all (\x -> from x == ["echo"]) outs
+
+  do
+    emissions <- newIORef []
+    let agent :: PostAgent Natural
+        agent =
+          Channel
+            (K (\(count, _) -> pure (count + 1)))
+            ( K $ \count -> do
+                modifyIORef' emissions (<> [count])
+                pure (count, [pendingPost ["seat"] [] (T.pack (show count))])
+            )
+        inputs = [pendingPost ["human"] ["seat"] "one" 0, pendingPost ["human"] ["seat"] "two" 1]
+    outs <- runPosts 0 agent inputs
+    observed <- readIORef emissions
+    assert "runPosts emits after every committed post" $
+      observed == [1, 2] && map post outs == ["1", "2"] && map stamp outs == [2, 3]

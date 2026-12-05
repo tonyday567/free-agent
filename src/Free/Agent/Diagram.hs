@@ -6,10 +6,11 @@ module Free.Agent.Diagram
 where
 
 import Circuit.Poly.StringDiagram (SDiagram (..))
-import Circuit.Post (Addressed (..), Post, PostF (..), Stamped (..))
+import Circuit.Post (Post (..))
 import Data.List (delete, elemIndex, mapAccumL)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Numeric.Natural (Natural)
 
 -- | The drawing skeleton of a conversation: each post is a box labelled by
 -- its authors, wired by its claimed 'edge' provenance — "the log is the diagram of
@@ -25,12 +26,12 @@ import Data.Text qualified as T
 -- layer — permute the parent wires to the back (adjacent 'SSwap's), merge,
 -- box, fork. A forgotten parent (not in the log) becomes a free input wire,
 -- present from the left boundary.
-meetingSkeleton :: [Post [] Text a] -> SDiagram
+meetingSkeleton :: [Post Natural [] Text a] -> SDiagram
 meetingSkeleton [] = SWire
 meetingSkeleton ps = foldr1 SThenD (snd (mapAccumL step dangling [0 .. length ps - 1]))
   where
     -- Provenance resolves by stamp. 'Nothing' is a forgotten parent.
-    sources = [[elemIndex s stamps | s <- to (edged (stamped p))] | p <- ps]
+    sources = [[elemIndex s stamps | s <- edge p] | p <- ps]
     stamps = map stamp ps
     -- the citation edges of post j, in consumer (log) order
     cited j = [(i, pos) | (i, ss) <- zip [0 ..] sources, (pos, Just j') <- zip [0 ..] ss, j' == j]
@@ -40,8 +41,8 @@ meetingSkeleton ps = foldr1 SThenD (snd (mapAccumL step dangling [0 .. length ps
     step :: [Either Int (Int, Int)] -> Int -> ([Either Int (Int, Int)], SDiagram)
     step live i = (rest ++ outs, layer)
       where
-        label = T.unpack (T.intercalate (T.pack ",") (from (addressed (stamped (ps !! i)))))
-        m = length (to (edged (stamped (ps !! i))))
+        label = T.unpack (T.intercalate (T.pack ",") (from (ps !! i)))
+        m = length (edge (ps !! i))
         nW = length live
         -- bring the m parent wires to the back, in thread order, filling
         -- positions right to left so each bubble only crosses unfixed wires

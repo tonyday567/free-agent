@@ -6,11 +6,11 @@ module Axioma.Acp
   )
 where
 
-import Axioma.Common (assert, mkPost, tempRoot)
+import Axioma.Common (assert, pendingPost, tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
 import Circuit.Parser.Json (Json (..), decodeJson)
-import Circuit.Post (Addressed (..), PostF (..), Stamped (..))
+import Circuit.Post (Post (..))
 import Control.Concurrent (threadDelay)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe)
@@ -19,7 +19,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Free.Agent.Acp (AcpClient (..), AcpConfig (..), AcpEmission (..), AcpPhase (..), DshAct (..), DshChannel (..), PromptResult (..), Update (..), acpHost, acpInitialize, acpNewSession, closeAcp, defaultAcpConfig, dshBody, frameUpdate, jsonToInt, promptResult)
 import Free.Agent.Activity
-import Free.Agent.Agent (runAgent)
+import Free.Agent.Agent (runPosts)
 import Free.Agent.Host (hostBody)
 import Free.Agent.StdPorts (DoubleStep (..), scriptedDouble)
 import System.Directory (doesFileExist, removePathForcibly)
@@ -57,11 +57,11 @@ acpTopic = do
       msid == Just "fake-session"
     let sid = fromMaybe "fake-session" msid
         sh = hostBody (acpHost "acp-seat" 1_000_000 "You are terse." client sid)
-        ask = mkPost "human" ["acp-seat"] "hello" 0
-    outs <- runAgent sh [ask]
+        ask = pendingPost ["human"] ["acp-seat"] "hello" 0
+    outs <- runPosts [] sh [ask]
     assert "R2a the ACP seat answers from the streamed chunk" $
       case outs of
-        [o] -> from (addressed (stamped o)) == ["acp-seat"] && post (stamped o) == "acp says hi"
+        [o] -> from o == ["acp-seat"] && post o == "acp says hi"
         _ -> False
 
   acpBodyWitness

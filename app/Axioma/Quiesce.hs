@@ -6,9 +6,9 @@ module Axioma.Quiesce
   )
 where
 
-import Axioma.Common (assert, iterateAgent, mkPost, tempRoot, testPost)
+import Axioma.Common (assert, iterateAgent, pendingPost, tempRoot)
 import Circuit.Parser.Framing (encodeRow)
-import Circuit.Post (PostF (..), Stamped (..))
+import Circuit.Post (Post (..))
 import Control.Concurrent (forkIO, killThread, modifyMVar_, newMVar, readMVar, threadDelay)
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
@@ -36,7 +36,7 @@ quiesceTopic = do
     root <- tempRoot "free-agent-tail-axioma"
     let path = root </> "log.jsonl"
         mkWirePost i ts f t b = case parseTimeText ts of
-          Just ts' -> Stamped ts' (testPost i [f] t [] b)
+          Just ts' -> (ts', Post i [f] t [] b)
           Nothing -> error $ "bad timestamp: " <> show ts
         frame i ts f t b = encodeRow (mkWirePost i ts f t b)
     -- Write one complete line and one partial line (no trailing newline).
@@ -51,12 +51,12 @@ quiesceTopic = do
       forkIO $
         tailLog path ["test"] 0 Nothing $ \storedBatch -> do
           modifyMVar_ collected (pure . (storedBatch :))
-          pure (if any ((== "halt") . post . stamped . stamped) storedBatch then Halt else Continue)
+          pure (if any ((== "halt") . post . snd) storedBatch then Halt else Continue)
     -- Wait for the initial drain to finish before appending.
     threadDelay 200000
     initial <- readMVar collected
     assert "offset drain: the complete line is delivered, the partial line is not" $
-      map (post . stamped . stamped) (concat (reverse initial)) == ["one"]
+      map (post . snd) (concat (reverse initial)) == ["one"]
     -- Complete the partial line and append a halt plus one more post.
     TIO.appendFile
       path
@@ -70,7 +70,7 @@ quiesceTopic = do
     threadDelay 1000000
     killThread tid
     final <- readMVar collected
-    let bodies = map (post . stamped . stamped) (concat (reverse final))
+    let bodies = map (post . snd) (concat (reverse final))
     assert "partial trailing line is delivered once it is completed" $
       bodies == ["one", "two", "halt", "four"]
     assert "a batch halt presents the complete drained batch before stopping" $
@@ -126,8 +126,8 @@ quiesceTopic = do
     case outsN !! (n - 1) of
       Just d -> do
         assert "Q5 the verdict carries Timeout, not StandDown" $
-          markOf (mkPost "seat" ["boss"] (decisionBody d) 0) == Just Timeout
-            && markOf (mkPost "seat" ["boss"] (decisionBody d) 0) /= Just StandDown
+          markOf (pendingPost ["seat"] ["boss"] (decisionBody d) 0) == Just Timeout
+            && markOf (pendingPost ["seat"] ["boss"] (decisionBody d) 0) /= Just StandDown
         assert "Q5 the verdict names the cycle count" $
           decisionBody d == markGlyph Timeout <> " standing down after 3 empty cycles"
       Nothing -> assert "Q5 a verdict was reached" False

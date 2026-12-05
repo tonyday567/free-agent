@@ -40,7 +40,7 @@ where
 import Circuit.Channel (Channel (..), Moore)
 import Circuit.Parser.Framing (TimedPost)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
-import Circuit.Post (Stamp, stamp, stamped)
+import Circuit.Post (stamp)
 import Control.Concurrent.MVar (newMVar, withMVar)
 import Control.Concurrent.STM
   ( TVar,
@@ -68,9 +68,10 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
-import Free.Agent.Agent (Name)
 import Free.Agent.Bus (decodeLogStrict, readFileStrict, readLogStrict, readSince, touchLog, withLogRead)
 import Free.Agent.Mark (Mark (Timeout), markGlyph)
+import Free.Agent.Name (Name)
+import Numeric.Natural (Natural)
 import System.Directory (doesFileExist, listDirectory, removeFile)
 import System.FSNotify (Event (..), watchDir, withManager)
 import System.FilePath (takeDirectory, takeFileName, (</>))
@@ -156,7 +157,7 @@ cursorPath root name = root </> (".cursor-" <> T.unpack name)
 -- | Read the cursor for an agent. If no cursor file exists, defaults to the
 -- latest post id + 1 in the bus log so the agent skips history on cold boot.
 -- Returns 0 only when the log itself is absent or empty.
-readCursor :: FilePath -> Name -> IO Stamp
+readCursor :: FilePath -> Name -> IO Natural
 readCursor root name = do
   let path = cursorPath root name
   exists <- doesFileExist path
@@ -167,7 +168,7 @@ readCursor root name = do
 -- | The mail view of 'readCursor': a missing cursor means the name has seen
 -- nothing, so everything addressed to it is unread. Inbox and read use this;
 -- seats use 'readCursor', whose cold-boot default skips history.
-readCursorAll :: FilePath -> Name -> IO Stamp
+readCursorAll :: FilePath -> Name -> IO Natural
 readCursorAll root name = do
   let path = cursorPath root name
   exists <- doesFileExist path
@@ -180,7 +181,7 @@ readCursorAll root name = do
 -- | Return the id that would follow the last post in the log (i.e. the
 -- post count), or 0 if the log doesn't exist or is empty. Used as the
 -- default cursor on cold boot so the agent only processes new posts.
-latestStamp :: FilePath -> IO Stamp
+latestStamp :: FilePath -> IO Natural
 latestStamp root = do
   let logPath = root </> "log.jsonl"
   logExists <- doesFileExist logPath
@@ -190,11 +191,11 @@ latestStamp root = do
       posts <- readLogStrict logPath
       pure $ case posts of
         [] -> 0
-        _ -> stamp (stamped (last posts)) + 1
+        _ -> stamp (snd (last posts)) + 1
 
 -- | Persist the cursor for an agent. Writes @stamp + 1@ so the next wake
 -- starts after the post just processed.
-writeCursor :: FilePath -> Name -> Stamp -> IO ()
+writeCursor :: FilePath -> Name -> Natural -> IO ()
 writeCursor root name pid =
   TIO.writeFile (cursorPath root name) (T.pack (show pid))
 
@@ -204,7 +205,7 @@ transactionPath :: FilePath -> Name -> FilePath
 transactionPath root name = root </> (".transaction-" <> T.unpack name)
 
 -- | Read the cursor authorised by the last completed agent turn.
-readTransaction :: FilePath -> Name -> IO (Maybe Stamp)
+readTransaction :: FilePath -> Name -> IO (Maybe Natural)
 readTransaction root name = do
   let path = transactionPath root name
   exists <- doesFileExist path
@@ -216,7 +217,7 @@ readTransaction root name = do
 
 -- | Mark a batch complete before advancing its cursor. The marker remains as
 -- the last completed-turn boundary; a later batch overwrites it on completion.
-writeTransaction :: FilePath -> Name -> Stamp -> IO ()
+writeTransaction :: FilePath -> Name -> Natural -> IO ()
 writeTransaction root name pid =
   TIO.writeFile (transactionPath root name) (T.pack (show pid))
 
@@ -250,7 +251,7 @@ data Human = Human
   { humanRoot :: FilePath,
     humanName :: Name,
     humanAttachedAt :: UTCTime,
-    humanCursor :: Stamp
+    humanCursor :: Natural
   }
   deriving (Eq, Show)
 
@@ -359,7 +360,7 @@ tailLog ::
   -- | Subscribed names.
   [Name] ->
   -- | Starting cursor.
-  Stamp ->
+  Natural ->
   -- | Optional quiescence config and verdict action.
   Maybe (QuiesceConfig, Decision -> IO ()) ->
   -- | Callback for one drained batch; return 'Halt' to stop.
@@ -375,7 +376,7 @@ tailLog path names startCursor mQuiesce = tailLogWithReview path names startCurs
 tailLogWithReview ::
   FilePath ->
   [Name] ->
-  Stamp ->
+  Natural ->
   Maybe (QuiesceConfig, Decision -> IO ()) ->
   IO [TimedPost] ->
   ([TimedPost] -> IO Flow) ->
@@ -460,11 +461,11 @@ tailLogWithReview path names startCursor mQuiesce review cb = do
           (decodeLogStrict (T.unlines ls))
       reviewed <- review
       attempted <- readIORef attemptedRef
-      let freshReview = filter ((`notElem` attempted) . stamp . stamped) reviewed
+      let freshReview = filter ((`notElem` attempted) . stamp . snd) reviewed
           fresh = readSince posts names since
-          batch = sortOn (stamp . stamped) (nubBy sameId (freshReview <> fresh))
-          sameId a b = stamp (stamped a) == stamp (stamped b)
-      writeIORef attemptedRef (attempted <> map (stamp . stamped) freshReview)
+          batch = sortOn (stamp . snd) (nubBy sameId (freshReview <> fresh))
+          sameId a b = stamp (snd a) == stamp (snd b)
+      writeIORef attemptedRef (attempted <> map (stamp . snd) freshReview)
       (nDeliv, halted) <- deliver batch `onException` commitOffset off'
       commitOffset off'
       pure (off', halted, length ls, nDeliv)

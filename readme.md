@@ -142,7 +142,7 @@ Main modules:
 - `Free.Agent.Host` — generic host execution and response mapping.
 - `Free.Agent.Seat.Runtime` — the live Backend seat loop: active-batch recovery, publication, transactions, cursors, heartbeats, and stand-down.
 - `Free.Agent.Seat.Backend` — backend event draining and backend-neutral transcript evidence.
-- `Free.Agent.Agent.Runner` — the older Turn-based adapter loop and its compatibility oracle regime.
+- `Free.Agent.Agent` — circuit bodies, pure meetings, and the older Turn-based file-log adapter loop.
 
 ## Development
 

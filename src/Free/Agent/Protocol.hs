@@ -25,10 +25,10 @@ module Free.Agent.Protocol
   )
 where
 
-import Circuit.Post (Stamp)
 import Data.Char (isSpace)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Numeric.Natural (Natural)
 import Text.Read (readMaybe)
 
 -- | Every hardcoded text token used to classify bus posts, address a reply,
@@ -98,8 +98,8 @@ hasPostKind protocol kind text = parsePostKind protocol text == Just kind
 
 -- | A typed dependency edge decoded from the configured LINK grammar.
 data BlockLink = BlockLink
-  { linkBlocker :: Stamp,
-    linkTarget :: Stamp
+  { linkBlocker :: Natural,
+    linkTarget :: Natural
   }
   deriving (Eq, Show)
 
