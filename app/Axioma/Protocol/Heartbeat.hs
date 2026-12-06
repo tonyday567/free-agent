@@ -9,11 +9,9 @@ where
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Control.Monad (when)
-import Data.Text qualified as T
-import Data.Text.IO qualified as TIO
-import FreeAgent.Protocol.Heartbeat (Heartbeat (..), clearRetirement, pidPath, readHeartbeat, readRetirement, writePid, writeRetirement)
-import System.Directory (doesFileExist, removePathForcibly)
-import System.FilePath ((</>))
+import FreeAgent.Protocol.BusState (defaultBusState)
+import FreeAgent.Protocol.Heartbeat (Heartbeat (..), clearRetirement, readHeartbeat, readRetirement, recordPid, writeRetirement)
+import System.Directory (removePathForcibly)
 import System.Posix.Process (getProcessID)
 import System.Process (createProcess, getPid, proc, waitForProcess)
 
@@ -22,13 +20,12 @@ heartbeatTopic verbosity = do
   when (verbosity == Axioms) $ putStrLn "pid-backed heartbeats"
   root <- tempRoot "free-agent-heartbeat"
   pid <- getProcessID
-  writePid root "live"
-  current <- readHeartbeat root "live"
-  oldHeartbeatExists <- doesFileExist (root </> ".hb-live")
+  let liveState = recordPid "live" pid defaultBusState
+  current <- readHeartbeat liveState "live"
   writerCheck <-
-    checkV verbosity "a pid record yields a live heartbeat without saving heartbeat state" $
-      current == Just (Heartbeat pid (Just True)) && not oldHeartbeatExists
-  missing <- readHeartbeat root "missing"
+    checkV verbosity "a pid in pure bus state yields a live heartbeat" $
+      current == Just (Heartbeat pid (Just True))
+  missing <- readHeartbeat defaultBusState "missing"
   missingCheck <- checkV verbosity "a missing pid has no heartbeat" (missing == Nothing)
 
   (_, _, _, ph) <- createProcess (proc "sleep" ["0.01"])
@@ -37,17 +34,15 @@ heartbeatTopic verbosity = do
   deadCheck <- case mpid of
     Nothing -> checkV verbosity "dead-pid oracle acquired a child pid" False
     Just deadPid -> do
-      TIO.writeFile (pidPath root "gone") (T.pack (show deadPid))
-      gone <- readHeartbeat root "gone"
+      gone <- readHeartbeat (recordPid "gone" deadPid liveState) "gone"
       checkV verbosity "a dead pid yields a crashed observation" (gone == Just (Heartbeat deadPid (Just False)))
 
-  writeRetirement root "live"
-  retired <- readRetirement root "live"
-  stillLive <- readHeartbeat root "live"
-  clearRetirement root "live"
-  cleared <- readRetirement root "live"
+  let retiredState = writeRetirement "live" liveState
+      retired = readRetirement retiredState "live"
+      cleared = readRetirement (clearRetirement "live" retiredState) "live"
+  stillLive <- readHeartbeat retiredState "live"
   retirementCheck <-
-    checkV verbosity "retirement is separate evidence and does not change process liveness" $
+    checkV verbosity "retirement is separate pure state and does not change process liveness" $
       retired && not cleared && stillLive == Just (Heartbeat pid (Just True))
 
   removePathForcibly root

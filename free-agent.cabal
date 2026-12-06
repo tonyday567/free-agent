@@ -58,6 +58,7 @@ library
     FreeAgent.Cli.Config
     FreeAgent.Protocol.Bus
     FreeAgent.Protocol.BusFile
+    FreeAgent.Protocol.BusState
     FreeAgent.Protocol.Heartbeat
     FreeAgent.Protocol.Refresh
     FreeAgent.Protocol.Runtime
@@ -104,6 +105,7 @@ executable free-agent-axioma
     Axioma.Protocol.BusFile
     Axioma.Protocol.Heartbeat
     Axioma.Protocol.Refresh
+    Axioma.Protocol.Runtime
     Axioma.Test
 
   build-depends:

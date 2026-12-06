@@ -14,20 +14,22 @@ import Control.Exception (SomeException, bracket, try)
 import Control.Monad (when)
 import Data.Either (isLeft)
 import Data.Maybe (listToMaybe, mapMaybe)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
 import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyEdgeFlag, busParser, checkEdgeId, runBusCommand, runStatus, seatCircle, threadComponents)
 import FreeAgent.Protocol.Bus (postLocal, readFileStrict, readLogStrict)
-import FreeAgent.Protocol.BusFile (readCursor, writeCursor)
-import FreeAgent.Protocol.Heartbeat (Heartbeat (..), pidPath, readHeartbeat, readRetirement, writePid, writeRetirement)
+import FreeAgent.Protocol.BusState (BusState (..), defaultBusState, loadBusState, readCursorAll, saveBusState, writeCursor)
+import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, recordPid, writeRetirement)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Numeric.Natural (Natural)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info, renderFailure)
 import System.Directory (removePathForcibly)
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, hFlush, stdout, withFile)
+import System.Posix.Process (getProcessID)
 import System.Process (createProcess, getPid, proc, waitForProcess)
 
 parseTimeText :: Text -> Maybe UTCTime
@@ -83,26 +85,30 @@ cliBusTopic verbosity = do
     _ <- postLocal root (pendingPost ["participant"] [] "participant historical evidence")
     _ <- postLocal root (pendingPost ["alice"] ["busy"] "old mail")
     _ <- postLocal root (pendingPost ["alice"] ["busy"] "new mail")
-    writePid root "idle"
-    writePid root "busy"
-    writeRetirement root "retired"
-    writeCursor root "unknown" 0
-    writeCursor root "busy" 3
+    pid <- getProcessID
+    let baseState =
+          writeCursor "busy" 3
+            . writeCursor "unknown" 0
+            . writeRetirement "retired"
+            . recordPid "busy" pid
+            . recordPid "idle" pid
+            $ defaultBusState
     (_, _, _, ph) <- createProcess (proc "sleep" ["0.01"])
     mpid <- getPid ph
     _ <- waitForProcess ph
     pidChecks <- case mpid of
       Nothing -> (: []) <$> checkV verbosity "status oracle acquired a child pid" False
-      Just deadPid -> do
-        TIO.writeFile (pidPath root "crashed") (T.pack (show deadPid))
-        pure []
+      Just _ -> pure []
+    let state = maybe baseState (\deadPid -> recordPid "crashed" deadPid baseState) mpid
+    saved <- saveBusState root state
     before <- readFileStrict (root </> "log.jsonl")
-    cursorBefore <- readCursor root "busy"
+    let cursorBefore = readCursorAll state "busy"
     plain <- captureStatus root (Depth 1)
     census <- captureStatus root (Depth 0)
     detailed <- captureStatus root (Depth 2)
     after <- readFileStrict (root </> "log.jsonl")
-    cursorAfter <- readCursor root "busy"
+    loadedAfter <- loadBusState root
+    let cursorAfter = readCursorAll state "busy"
     let header = "🟣 2 🔴 1 ⚫ 1 ⚪ 3 | last [#3]"
     snapshotChecks <-
       sequence
@@ -132,10 +138,11 @@ cliBusTopic verbosity = do
               && any ("    log: " `T.isPrefixOf`) (T.lines detailed)
               && not (any ("    hb: " `T.isPrefixOf`) (T.lines detailed)),
           checkV verbosity "status reads leave the log untouched" $ before == after,
-          checkV verbosity "status reads leave cursors untouched" $ cursorBefore == cursorAfter
+          checkV verbosity "status reloads state without changing it" $
+            saved == Right () && loadedAfter == Right state && cursorBefore == cursorAfter
         ]
-    retired <- readRetirement root "retired"
-    retiredHeartbeat <- readHeartbeat root "retired"
+    let retired = readRetirement state "retired"
+    retiredHeartbeat <- readHeartbeat state "retired"
     retiredCheck <-
       checkV verbosity "status leaves independent retirement evidence untouched and invents no pid" $
         retired && retiredHeartbeat == Nothing
@@ -203,6 +210,10 @@ cliBusTopic verbosity = do
             case parseFlags ["say", "--root", root, "--from", "seat", "--to", "human", "hello"] of
               Failure _ -> True
               _ -> False,
+          checkV verbosity "attach and detach are gone from the interface" $
+            case (parseFlags ["attach", "--root", root, "person"], parseFlags ["detach", "--root", root, "person"]) of
+              (Failure _, Failure _) -> True
+              _ -> False,
           checkV verbosity "post accepts --from with no --post, which is the piped-content form" $
             case parseFlags ["post", "--root", root, "--from", "seat", "--to", "human"] of
               Success (PostCommand _ (Just "seat") ["human"] Nothing []) -> True
@@ -229,6 +240,12 @@ cliBusTopic verbosity = do
     deliveryCheck <-
       checkV verbosity "post delivers to its audience and not to its sender" $
         deliversTo replyPost ["ops"] && not (deliversTo replyPost ["seat"])
+    state <- loadBusState root
+    namesCheck <-
+      checkV verbosity "post registers addresses without inventing agents" $
+        case state of
+          Left _ -> False
+          Right current -> busNames current == Set.fromList ["ops", "seat"] && busAgents current == mempty
     present <- checkEdgeId root 0
     missing <- checkEdgeId root 99
     validationCheck <-
@@ -243,7 +260,7 @@ cliBusTopic verbosity = do
         edge (applyEdgeFlag [4, 5] jsonPost) == [4, 5]
           && to (applyEdgeFlag [4, 5] jsonPost) == ["old"]
     removePathForcibly root
-    pure (parseChecks <> [edgeCheck, deliveryCheck, validationCheck, untouchedCheck, audienceCheck])
+    pure (parseChecks <> [edgeCheck, deliveryCheck, namesCheck, validationCheck, untouchedCheck, audienceCheck])
   when (verbosity == Axioms) $ putStrLn "glyph payload is text"
   glyphChecks <- do
     root <- tempRoot "free-agent-glyph-text"

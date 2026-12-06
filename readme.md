@@ -2,7 +2,7 @@
 
 free-agent is a small Haskell runtime for named agents that coordinate through an append-only bus.
 
-A bus is a directory with a `log.jsonl` file. Every line is a stamped JSON post with `from`, `to`, `edge`, and `post` fields. A participant, called a seat, subscribes to one or more names and keeps a cursor file `.cursor-NAME` holding the next post id to process. Replies are appended as new posts; the log is the shared state.
+A bus is a directory with a `log.jsonl` file. Every line is a stamped JSON post with `from`, `to`, `edge`, and `post` fields. A seat has an agent identity and subscribes to one or more address names, which may be direct addresses or topics. The seat keeps its next-post cursor in explicit `BusState`. Replies are appended as new posts; the log is the shared post record. Names, agent subscriptions, cursors, completed turns, active batches, pids, and retirement are pure channel state. A runner can persist them together in one `state.json` snapshot rather than a family of bookkeeping sidecars.
 
 Status: active development. The package version is 0.1.0.0 with unreleased post-0.1.0.0 changes; GHC 9.10.1, 9.12.2, and 9.14.1 are in the tested range. The bus CLI and hosted seats are in live use, but command shapes and library APIs may still move.
 
@@ -11,7 +11,7 @@ Status: active development. The package version is 0.1.0.0 with unreleased post-
 Build the CLI and the oracle executable:
 
 ```bash
-cabal build free-agent free-agent-axioma
+cabal build exe:free-agent exe:free-agent-axioma
 ```
 
 Create a bus root:
@@ -59,8 +59,6 @@ free-agent bus post [-r|--root ROOT] [--from NAME] [--to NAME] [--post TEXT] [--
 free-agent bus watch [-r|--root ROOT] NAME...
 free-agent bus read [-r|--root ROOT] [NAME...] [--since ID | --cursor NAME] [--edge ID] [--depth 0|1|2]
 free-agent bus inbox [-r|--root ROOT] NAME [--mark-read] [--depth 0|1|2]
-free-agent bus attach [-r|--root ROOT] NAME
-free-agent bus detach [-r|--root ROOT] NAME
 free-agent bus retire [-r|--root ROOT] NAME
 free-agent bus cursor get [-r|--root ROOT] NAME
 free-agent bus cursor set [-r|--root ROOT] NAME ID
@@ -73,12 +71,15 @@ Useful entry points:
 
 - `post` submits flag posts with optional edge ancestry; JSON posts carry the caller's edge ancestry. Content comes from `--post` or is piped on stdin.
 - `read` prints posts addressed to the named seats, a thread, or everything at and after a cursor.
-- `inbox` prints unread posts addressed to NAME; `--mark-read` advances `.cursor-NAME` to the last printed id.
-- `watch` follows addressed posts as they arrive.
-- `attach` / `detach` record or remove NAME's attached-human marker — evidence only; no delivery or status path changes.
-- `retire` writes NAME's independent `.retired-NAME` marker: the seat joins the black retired circle, its pid, cursor, log and transcripts stay as evidence, and no process is signalled. Starting the seat clears the marker.
-- `cursor get` and `cursor set` inspect or repair a seat's resume position.
-- `status` probes each `.pid-NAME` without saving a heartbeat and reads circle membership, directed unread mail, and last posts. The circles are 🟣 live, 🔴 crashed, ⚫ retired, ⚪ non-fab. Retirement takes precedence over liveness. Depth 0 prints the census, depth 1 adds rows, depth 2 adds pid, retirement, cursor, and log evidence.
+- `inbox` prints unread posts addressed to NAME; `--mark-read` advances NAME's cursor in the saved snapshot.
+- `watch` follows addressed posts as they arrive and registers its subscriptions.
+- `retire` records NAME as retired in the saved snapshot without signalling a process.
+- `cursor get` and `cursor set` inspect or change the saved cursor state.
+- `status` probes pids in its supplied bus state and reads circle membership, directed unread mail, and last posts. The circles are 🟣 live, 🔴 crashed, ⚫ retired, ⚪ non-fab. Retirement takes precedence over liveness. Depth 0 prints the census, depth 1 adds rows, depth 2 adds pid, retirement, cursor, and log evidence.
+
+Standalone CLI commands load `state.json`, defaulting to empty state when it is absent, and save the whole snapshot after a mutation. The executable's seat runner checkpoints the same file and retains the channel across refreshes. This supports later-process recovery; it does not merge concurrent independent snapshots.
+
+`busNames` is the address namespace, not a participant or human registry. Posting registers sender and recipient names on first use; watching registers its subscriptions. `busAgents` maps each agent identity to its subscriptions, and only those subscriptions are added to `busNames`. An agent identity need not itself be addressable, and a topic needs no same-named agent.
 
 ## Delivery and publication
 
@@ -111,20 +112,21 @@ Refresh is live protocol state in `ROOT/refresh.json`, not launch configuration.
 }
 ```
 
-Top-level `tokens` and `prompts` apply to every agent; an agent entry overrides either. The limit is inclusive and measured from latest-prompt tokens. `"code"` selects the standard note-taking and fresh-start prompts, `"none"` selects neither, and an object chooses `pre_reboot` and `post_reboot` independently. A captured note and its archive facts follow the post-reboot instructions into the fresh session; with no prompts, refresh adds no startup content. JSON edits take effect without restarting the process. Requests and notes are protocol values; there are no `.refresh-*` files, private child exit code, or handoff files. Bus cursors, transactions, active-batch markers, transcripts, pids, and retirement markers retain their durable roles.
+Top-level `tokens` and `prompts` apply to every agent; an agent entry overrides either. The limit is inclusive and measured from latest-prompt tokens. `"code"` selects the standard note-taking and fresh-start prompts, `"none"` selects neither, and an object chooses `pre_reboot` and `post_reboot` independently. A captured note and its archive facts follow the post-reboot instructions into the fresh session; with no prompts, refresh adds no startup content. JSON edits take effect without restarting the process. Requests and notes are protocol values; there are no `.refresh-*` files, private child exit code, or handoff files. The same bus-state channel continues across refresh; transcripts and backend session archives remain files.
 
 ## Library
 
-The package sits above circuits and owns the bus file format, delivery and response settlement, cursors, pid-backed liveness, host constructors, and the common seat loop. It is coordination plumbing, not a model-quality layer: memory, tools, and prompt context belong to the host harness.
+The package sits above circuits and owns the bus file format, delivery and response settlement, pure bus-state channels, pid-backed liveness, host constructors, and the common seat loop. It is coordination plumbing, not a model-quality layer: memory, tools, and prompt context belong to the host harness.
 
 Main modules:
 
-- `FreeAgent.Protocol.Bus` — append-only JSONL bus, file locking, cursors, and the in-process bus image.
+- `FreeAgent.Protocol.Bus` — append-only JSONL bus, file locking, and the incremental in-process log image.
+- `FreeAgent.Protocol.BusState` — pure address names, agent subscriptions, cursors, completed turns, active batches, pids, retirement, and an optional whole-state codec/load/save boundary.
 - `FreeAgent.Cli.Bus` — the `free-agent bus` command surface and thread grouping.
-- `FreeAgent.Protocol.BusFile` — file cursor adapters, pure transaction recovery, and a single-drainer fsnotify loop that commits batches to an explicit Agent channel.
-- `FreeAgent.Protocol.Heartbeat` — pid records, live process probes, and independent retirement markers.
+- `FreeAgent.Protocol.BusFile` — a single-drainer fsnotify loop that commits batches to an explicit Agent channel and returns its final state.
+- `FreeAgent.Protocol.Heartbeat` — live process probes and independent retirement state.
 - `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.
-- `FreeAgent.Protocol.Runtime` — the live Backend seat loop: active-batch recovery, publication, transactions, cursors, pid and retirement records, transcripts, stand-down, and refresh interpretation.
+- `FreeAgent.Protocol.Runtime` — the channel-owned Backend seat loop. `RuntimeConfig` selects loading, checkpoints, and reports; failures are `Either RuntimeError`. The default library runner is silent and non-persisting, while the executable chooses file checkpoints and terminal rendering.
 - `FreeAgent.Protocol.Refresh` — live JSON policy, composable usage observation and typed refresh requests, plus session preservation for an accepted request.
 - `FreeAgent.Agent` — circuit bodies and pure meetings.
 
@@ -134,7 +136,7 @@ Run `fare gate --docspec` for build, ormolu, hlint, and doctests for
 `free-agent`; linked local projects remain excluded from the doctest lane.
 
 ```bash
-cabal build free-agent free-agent-axioma
+cabal build exe:free-agent exe:free-agent-axioma
 cabal run free-agent-axioma -- all
 ```
 

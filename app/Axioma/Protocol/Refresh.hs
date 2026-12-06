@@ -15,7 +15,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
 import FreeAgent.Agent (Agent, runAgent)
-import FreeAgent.Protocol.BusFile (readCursor, writeCursor)
+import FreeAgent.Protocol.BusState (defaultBusState, readCursorAll, writeCursor)
 import FreeAgent.Protocol.Refresh
   ( RefreshConfig (..),
     RefreshObservation (..),
@@ -151,8 +151,8 @@ refreshTopic verbosity = do
   let sessionFile = root </> ".sessions" </> "seat.sid"
   createDirectoryIfMissing True (root </> ".sessions")
   TIO.writeFile sessionFile "old-session\n"
-  writeCursor root "seat" 41
-  note <- preserveForRefresh root "seat" sessionFile request
+  let bus = writeCursor "seat" 41 defaultBusState
+  note <- preserveForRefresh bus "seat" sessionFile request
   sessionGone <- not <$> doesFileExist sessionFile
   requestAbsent <- not <$> doesFileExist (root </> ".refresh-seat")
   handoffsAbsent <- not <$> doesDirectoryExist (root </> "handoffs")
@@ -161,7 +161,7 @@ refreshTopic verbosity = do
     [name] -> pure name
     _ -> fail "refresh did not leave exactly one sid archive"
   archive <- TIO.readFile (root </> ".sessions" </> archiveName)
-  cursor <- readCursor root "seat"
+  let cursor = readCursorAll bus "seat"
   preservationChecks <-
     sequence
       [ checkV verbosity "accepted refresh archives the old sid without a request file" $

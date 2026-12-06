@@ -13,12 +13,35 @@ import Circuit.Channel (Channel (..))
 import Circuit.Parser.Framing (encodeRow)
 import Circuit.Post (Post (..))
 import Control.Concurrent (forkIO, killThread, modifyMVar_, newMVar, readMVar, threadDelay)
-import Control.Monad (when)
+import Control.Monad (void, when)
+import Data.List (sort)
+import Data.Map qualified as Map
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
-import FreeAgent.Protocol.BusFile (Flow (..), recoverTransaction, tailLog)
+import FreeAgent.Protocol.BusFile (Flow (..), tailLog)
+import FreeAgent.Protocol.BusState
+  ( BusState (..),
+    claimActiveBatch,
+    decodeBusState,
+    defaultBusState,
+    encodeBusState,
+    loadBusState,
+    readActiveBatch,
+    readCursor,
+    readCursorAll,
+    recoverCommittedActive,
+    recoverTransaction,
+    registerAgent,
+    registerNames,
+    saveBusState,
+    writeCursor,
+    writeTransaction,
+  )
+import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
+import System.Directory (listDirectory, removePathForcibly)
 import System.FilePath ((</>))
 
 parseTimeText :: Text -> Maybe UTCTime
@@ -49,7 +72,7 @@ busFileTopic verbosity = do
         pure (n + 1, storedBatch)
       emitBatch (n, storedBatch) =
         pure ((n, storedBatch), if any ((== "halt") . post . snd) storedBatch then Halt else Continue)
-  tid <- forkIO $ tailLog path ["test"] 0 batchAgent (0 :: Int, [])
+  tid <- forkIO $ void $ tailLog path ["test"] 0 batchAgent (0 :: Int, [])
   threadDelay 200000
   initial <- readMVar collected
   initialCheck <-
@@ -90,4 +113,37 @@ busFileTopic verbosity = do
         checkV verbosity "an older transaction cannot rewind a newer cursor" $
           recoverTransaction (Just 3) (Just 4) == Nothing
       ]
-  pure ((initialCheck : finalChecks) <> recoveryChecks)
+  when (verbosity == Axioms) $ putStrLn "pure bus state and whole snapshots"
+  let missingMail = readCursorAll defaultBusState "seat"
+      coldCursor = readCursor 4 defaultBusState "seat"
+      state1 = writeCursor "seat" 2 defaultBusState
+      state2 = writeTransaction "seat" 4 state1
+      (claimed, state3) = claimActiveBatch "seat" [2] state2
+      (competing, state4) = claimActiveBatch "seat" [3] state3
+      active = readActiveBatch state4 "seat"
+      state5 = recoverCommittedActive "seat" state4
+      state6 = registerAgent "agent-1" (Set.fromList ["a-topic", "b-topic"]) state5
+      state7 = registerNames ["direct"] state6
+      snapshot = writeRetirement "retired" (recordPid "seat" 123 state7)
+  saved <- saveBusState root snapshot
+  loaded <- loadBusState root
+  entries <- sort <$> listDirectory root
+  stateChecks <-
+    sequence
+      [ checkV verbosity "missing mail and cold-seat cursors retain their distinct pure defaults" $
+          missingMail == 0 && coldCursor == 4,
+        checkV verbosity "cursor writes are pure channel transitions" $ readCursorAll state1 "seat" == 2,
+        checkV verbosity "active claims are pure and committed recovery clears them" $
+          claimed && not competing && active == Just [2] && readActiveBatch state5 "seat" == Nothing,
+        checkV verbosity "topics need no agent and agent identity need not be addressable" $
+          busNames state7 == Set.fromList ["a-topic", "b-topic", "direct"]
+            && Map.lookup "agent-1" (busAgents state7) == Just (Set.fromList ["a-topic", "b-topic"])
+            && Map.notMember "a-topic" (busAgents state7)
+            && Set.notMember "agent-1" (busNames state6),
+        checkV verbosity "the complete state codec round-trips every field" $
+          decodeBusState (encodeBusState snapshot) == Right snapshot,
+        checkV verbosity "one whole snapshot loads on a later runner" $
+          saved == Right () && loaded == Right snapshot && entries == ["log.jsonl", "state.json"]
+      ]
+  removePathForcibly root
+  pure ((initialCheck : finalChecks) <> recoveryChecks <> stateChecks)

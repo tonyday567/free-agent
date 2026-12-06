@@ -9,8 +9,6 @@
 --   watch [ROOT] NAME [NAME...]
 --   read [ROOT] [NAME...] [--since ID | --cursor NAME] [--edge ID] [--depth 0|1|2]
 --   inbox [ROOT] NAME [--mark-read] [--depth 0|1|2]
---   attach [ROOT] NAME
---   detach [ROOT] NAME
 --   cursor [ROOT] get NAME
 --   cursor [ROOT] set NAME ID
 --   status [ROOT] [--depth 0|1|2]
@@ -19,14 +17,9 @@
 -- stdin with @--from@, and a whole post line on stdin is the JSON mode where
 -- the caller states its own ancestry. Recipients are named by repeatable @--to@.
 --
--- @inbox@ is the attached human's unread view: posts addressed to NAME at
--- or after @.cursor-NAME@, printed, and — only with @--mark-read@ — the
--- cursor advances to the id after the highest post printed, never to the
--- log tip. A missing cursor means the name has seen nothing: everything
--- addressed to it is unread, and the first @--mark-read@ bootstraps the
--- cursor file. @attach@ writes the per-root @.human-NAME@ marker and @detach@
--- removes it; the marker is evidence that a name is a person rather than a
--- seat, so no delivery or status path reads it.
+-- @inbox@ is an address's unread view over the cursor in 'BusState'. A missing
+-- cursor starts at zero. Standalone commands load @state.json@ and save the
+-- whole snapshot after a mutation.
 --
 -- @--since@ and @--cursor@ are alternatives, not a composition: both are
 -- accepted alone (@--since ID@, @--cursor NAME@) and naming both fails, so
@@ -37,8 +30,8 @@
 -- pid, cursor, and last-post evidence. The depth is always an explicit
 -- flag; the api never guesses the consumer.
 --
--- @status@ probes the pids in bus state and reads cursors and the log:
--- circle membership, directed unread counts, and last-post anchors.
+-- @status@ probes pids in the supplied bus state and reads cursors and the
+-- log: circle membership, directed unread counts, and last-post anchors.
 module FreeAgent.Cli.Bus
   ( BusCommand (..),
     Since (..),
@@ -60,7 +53,7 @@ import Circuit.Parser.Json (decodeJson)
 import Circuit.Post (PendingPost, Post (..), deliversTo, pendingPost)
 import Control.Monad (forM_, unless, when)
 import Data.Foldable (traverse_)
-import Data.List (isPrefixOf, minimumBy, sort, sortOn)
+import Data.List (minimumBy, sortOn)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Ord (Down (..), comparing)
@@ -70,15 +63,24 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime)
-import Data.Time.Format.ISO8601 (iso8601Show)
 import FreeAgent.Agent (actionAgent)
 import FreeAgent.Cli.Config (rootOpt)
 import FreeAgent.Protocol.Bus (postLocal, readLogStrict, readSince)
-import FreeAgent.Protocol.BusFile (Flow (Continue), Human (..), attachHuman, humanNames, readCursor, readCursorAll, readHuman, removeHuman, tailLog, writeCursor)
+import FreeAgent.Protocol.BusFile (Flow (Continue), tailLog)
+import FreeAgent.Protocol.BusState
+  ( BusState (..),
+    loadBusState,
+    readCursor,
+    readCursorAll,
+    readCursorMaybe,
+    registerNames,
+    saveBusState,
+    writeCursor,
+  )
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)
 import Numeric.Natural (Natural)
 import Options.Applicative
-import System.Directory (doesFileExist, listDirectory)
+import System.Directory (doesFileExist)
 import System.Environment (lookupEnv)
 import System.Exit (exitFailure)
 import System.FilePath ((</>))
@@ -99,8 +101,6 @@ data BusCommand
   | WatchCommand FilePath [Text]
   | ReadCommand FilePath [Text] (Maybe Since) (Maybe Natural) Depth
   | InboxCommand FilePath Text Bool Depth
-  | AttachCommand FilePath Text
-  | DetachCommand FilePath Text
   | RetireCommand FilePath Text
   | CursorGetCommand FilePath Text
   | CursorSetCommand FilePath Text Natural
@@ -221,16 +221,10 @@ inboxCmd = do
   markRead <-
     switch
       ( long "mark-read"
-          <> help "Advance .cursor-NAME to the id after the highest post printed (default: leave the cursor alone)"
+          <> help "Advance NAME's cursor in the saved bus state (default: leave it alone)"
       )
   depth <- depthOpt (Depth 2)
   pure (InboxCommand root name markRead depth)
-
-attachCmd :: Parser BusCommand
-attachCmd = AttachCommand <$> rootOpt <*> nameArg
-
-detachCmd :: Parser BusCommand
-detachCmd = DetachCommand <$> rootOpt <*> nameArg
 
 retireCmd :: Parser BusCommand
 retireCmd = RetireCommand <$> rootOpt <*> nameArg
@@ -255,7 +249,7 @@ sinceParser =
             <$> strOption
               ( long "cursor"
                   <> metavar "NAME"
-                  <> help "Only posts at or after .cursor-NAME; an alternative to --since ID"
+                  <> help "Only posts at or after NAME's cursor in the saved bus state"
               )
         )
 
@@ -283,11 +277,9 @@ busParser =
     ( command "post" (info (postCmd <**> helper) (progDesc "Post flags or JSON; --edge carries reply ancestry; the content is --post or piped on stdin"))
         <> command "watch" (info (watchCmd <**> helper) (progDesc "Watch the log for posts addressed to NAMEs"))
         <> command "read" (info (readCmd <**> helper) (progDesc "Read posts addressed to NAMEs, or a thread by id"))
-        <> command "inbox" (info (inboxCmd <**> helper) (progDesc "Print unread posts addressed to NAME; --mark-read advances .cursor-NAME to the last printed id"))
-        <> command "attach" (info (attachCmd <**> helper) (progDesc "Record NAME as the human attached to this root (evidence only; changes no delivery or status path)"))
-        <> command "detach" (info (detachCmd <**> helper) (progDesc "Remove NAME's attached-human marker (the cursor and unread mail are untouched)"))
-        <> command "retire" (info (retireCmd <**> helper) (progDesc "Record NAME as retired without signalling its process; its pid, cursor, log and transcripts stay as evidence"))
-        <> command "cursor" (info (cursorCmd <**> helper) (progDesc "Read or write agent cursor"))
+        <> command "inbox" (info (inboxCmd <**> helper) (progDesc "Print unread posts; --mark-read advances the saved cursor state"))
+        <> command "retire" (info (retireCmd <**> helper) (progDesc "Record retirement in the saved bus state without signalling a process"))
+        <> command "cursor" (info (cursorCmd <**> helper) (progDesc "Read or write the saved cursor state"))
         <> command "status" (info (statusCmd <**> helper) (progDesc "Unified seat census: circle counts, directed unread, and last-post anchors"))
     )
 
@@ -301,8 +293,6 @@ runBusCommand (PostCommand root mfrom mto mpost edgeIds) =
 runBusCommand (WatchCommand root names) = runWatch root names
 runBusCommand (ReadCommand root names since thr depth) = runRead root names since thr depth
 runBusCommand (InboxCommand root name markRead depth) = runInbox root name markRead depth
-runBusCommand (AttachCommand root name) = runAttach root name
-runBusCommand (DetachCommand root name) = runDetach root name
 runBusCommand (RetireCommand root name) = runRetire root name
 runBusCommand (CursorGetCommand root name) = runCursorGet root name
 runBusCommand (CursorSetCommand root name pid) = runCursorSet root name pid
@@ -341,6 +331,14 @@ requireBus root = do
   unless exists $ do
     TIO.putStrLn (noBusMessage root)
     exitFailure
+
+loadState :: FilePath -> IO BusState
+loadState root =
+  loadBusState root >>= either (\why -> TIO.hPutStrLn stderr ("🔴 " <> why) >> exitFailure) pure
+
+saveState :: FilePath -> BusState -> IO ()
+saveState root state =
+  saveBusState root state >>= either (\why -> TIO.hPutStrLn stderr ("🔴 " <> why) >> exitFailure) pure
 
 -- | One command on the act path: content as an option or on stdin, sender and
 -- recipients defaulted, edges optional.
@@ -384,6 +382,8 @@ runPost root mfrom mto mpost edgeIds = do
         exitFailure
       Right () -> pure ()
   stored <- postChecked root' (applyEdgeFlag edgeIds . built)
+  state <- loadState root'
+  saveState root' (registerNames (from (snd stored) ++ to (snd stored)) state)
   TIO.putStrLn (encodeRow stored)
   where
     invalidJson why = do
@@ -399,13 +399,16 @@ runWatch root names = do
   when (null names) $ do
     TIO.putStrLn "🔴 watch requires at least one name"
     exitFailure
+  state <- loadState root
+  saveState root (registerNames names state)
   let path = root </> "log.jsonl"
   exists <- doesFileExist path
   posts <- if exists then loadPosts path else pure []
   let start = case posts of
         [] -> 0
         _ -> highestId posts + 1
-  tailLog path names start (actionAgent watchBatch) []
+  _ <- tailLog path names start (actionAgent watchBatch) []
+  pure ()
   where
     watchBatch batch = do
       traverse_ (TIO.putStrLn . encodeRow) batch
@@ -436,87 +439,36 @@ runRead root names since mThread depth = do
       sinceId <- case since of
         Nothing -> pure 0
         Just (SinceId pid) -> pure pid
-        Just (SinceCursor name) -> readCursorAll root' name
+        Just (SinceCursor name) -> readCursorAll <$> loadState root' <*> pure name
       traverse_ (TIO.putStrLn . renderWirePost depth) (readSince posts names sinceId)
 
--- | Print NAME's unread mail: posts addressed to NAME with id at or after
--- @.cursor-NAME@ (the cursor holds the next unread id, as 'readCursor' and
--- 'writeCursor' define it). The cursor is the name's own state and moves
--- only with @--mark-read@, and then only to the id after the highest post
--- printed: never to the log tip, never past a post that was not printed.
--- The view labels nothing and changes no delivery path.
+-- | Print NAME's unread mail from the loaded cursor state. With
+-- @--mark-read@, save one whole snapshot advanced past the highest post shown.
 runInbox :: FilePath -> Text -> Bool -> Depth -> IO ()
 runInbox root name markRead depth = do
   root' <- resolveRoot root
   requireBus root'
   let path = root' </> "log.jsonl"
   posts <- loadPosts path
-  sinceId <- readCursorAll root' name
-  let shown = readSince posts [name] sinceId
+  state <- loadState root'
+  let sinceId = readCursorAll state name
+      shown = readSince posts [name] sinceId
   traverse_ (TIO.putStrLn . renderWirePost depth) shown
   when (markRead && not (null shown)) $
-    writeCursor root' name (highestId shown + 1)
+    saveState root' (writeCursor name (highestId shown + 1) state)
 
 -- | The highest id in a non-empty set of stored posts.
 highestId :: [(UTCTime, Post Natural [] Text Text)] -> Natural
 highestId = maximum . map (stamp . snd)
 
--- | Record NAME as the human attached to this root: write the per-root
--- @.human-NAME@ marker carrying @root@, @name@, @attached_at@ and the
--- cursor value read at attach time.
---
--- Idempotent: an existing marker is left byte-identical, so re-attaching
--- never rewrites @attached_at@ and never moves the cursor. The marker is
--- evidence, not authority — it changes no delivery or status path, and it is
--- not a second cursor owner.
-runAttach :: FilePath -> Text -> IO ()
-runAttach root name = do
-  root' <- resolveRoot root
-  requireBus root'
-  existing <- readHuman root' name
-  case existing of
-    Just h -> TIO.putStrLn ("✓ already " <> humanLine h)
-    Nothing -> do
-      h <- attachHuman root' name
-      TIO.putStrLn ("✓ " <> humanLine h)
-
--- | The one line that says what the marker says: @attached as NAME on ROOT@.
-humanLine :: Human -> Text
-humanLine h =
-  "attached as "
-    <> humanName h
-    <> " on "
-    <> T.pack (humanRoot h)
-    <> " (cursor "
-    <> T.pack (show (humanCursor h))
-    <> ", since "
-    <> T.pack (iso8601Show (humanAttachedAt h))
-    <> ")"
-
--- | Remove NAME's attached-human marker. The cursor and the log are
--- untouched, so mail unread while detached stays unread.
-runDetach :: FilePath -> Text -> IO ()
-runDetach root name = do
-  root' <- resolveRoot root
-  requireBus root'
-  removed <- removeHuman root' name
-  TIO.putStrLn
-    ( "✓ "
-        <> (if removed then "detached" else "not attached")
-        <> " as "
-        <> name
-        <> " on "
-        <> T.pack root'
-    )
-
--- | Record retirement independently of process liveness. The pid, cursor, log
--- posts and transcripts stay as evidence. No process is signalled; a later
--- seat launch clears the marker.
+-- | Record retirement independently of process liveness in this command's
+-- state. No process is signalled.
 runRetire :: FilePath -> Text -> IO ()
 runRetire root name = do
   root' <- resolveRoot root
   requireBus root'
-  writeRetirement root' name
+  state <- loadState root'
+  saveState root' (writeRetirement name state)
   TIO.putStrLn ("⚫ " <> name <> " retired on " <> T.pack root')
 
 data ThreadRoot = ResolvedRoot Natural | UnresolvedParent Natural
@@ -584,11 +536,15 @@ renderWirePostWith label (Depth d) stored
 
 runCursorGet :: FilePath -> Text -> IO ()
 runCursorGet root name = do
-  pid <- readCursor root name
-  TIO.putStrLn (T.pack (show pid))
+  state <- loadState root
+  posts <- loadPosts (root </> "log.jsonl")
+  let tip = if null posts then 0 else highestId posts + 1
+  TIO.putStrLn (T.pack (show (readCursor tip state name)))
 
 runCursorSet :: FilePath -> Text -> Natural -> IO ()
-runCursorSet root name pid = writeCursor root name pid
+runCursorSet root name pid = do
+  state <- loadState root
+  saveState root (writeCursor name pid state)
 
 -- ---------------------------------------------------------------------------
 -- status
@@ -633,17 +589,16 @@ data StatusSnapshot = StatusSnapshot
 -- last posts. A missing cursor has the same meaning as in 'runInbox': every
 -- addressed post is unread. Reading status never advances a cursor or writes
 -- a heartbeat.
-readStatus :: FilePath -> IO StatusSnapshot
-readStatus root = do
+readStatus :: FilePath -> BusState -> IO StatusSnapshot
+readStatus root state = do
   requireBus root
   posts <- loadPosts (root </> "log.jsonl")
-  entries <- listDirectory root
-  let cursorNames = namesWithPrefix ".cursor-"
-      pidNames = namesWithPrefix ".pid-"
-      retiredNames = namesWithPrefix ".retired-"
-      namesWithPrefix prefix = sort [T.pack (drop (length prefix) e) | e <- entries, prefix `isPrefixOf` e]
-  humans <- humanNames root
-  rows <- traverse (statusRow posts) ((Set.toList . Set.fromList) (pidNames ++ retiredNames ++ cursorNames ++ humans ++ participants posts))
+  let stateNames =
+        Map.keys (busPids state)
+          ++ Set.toList (busRetirements state)
+          ++ Map.keys (busCursors state)
+          ++ Map.keys (busAgents state)
+  rows <- traverse (statusRow posts) ((Set.toList . Set.fromList) (stateNames ++ participants posts))
   pure
     StatusSnapshot
       { snapshotLast = listToMaybe (sortOn (Down . stamp . snd) posts),
@@ -651,9 +606,9 @@ readStatus root = do
       }
   where
     statusRow posts n = do
-      mcursor <- cursorIfExists n
-      mhb <- readHeartbeat root n
-      retired <- readRetirement root n
+      let mcursor = readCursorMaybe state n
+          retired = readRetirement state n
+      mhb <- readHeartbeat state n
       let mailCursor = fromMaybe 0 mcursor
           unread = length [() | s <- posts, stamp (snd s) >= mailCursor, deliversTo (snd s) [n]]
       pure
@@ -666,11 +621,6 @@ readStatus root = do
             statusRetired = retired,
             statusLast = lastFor n posts
           }
-
-    cursorIfExists n = do
-      let p = root </> (".cursor-" <> T.unpack n)
-      found <- doesFileExist p
-      if found then Just <$> readCursorAll root n else pure Nothing
 
     lastFor n posts =
       listToMaybe $
@@ -737,5 +687,6 @@ statusEvidence row =
 -- seat rows, and depth 2 adds the pid, retirement, cursor, and last-post evidence.
 runStatus :: FilePath -> Depth -> IO ()
 runStatus root depth = do
-  snapshot <- readStatus root
+  state <- loadState root
+  snapshot <- readStatus root state
   TIO.putStr (renderStatus depth snapshot)

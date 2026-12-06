@@ -1,47 +1,60 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The live seat runtime over one Backend session. The bus remains ground;
--- clients supply events and evidence, while this loop owns explicit posts,
--- transcripts, transactions, cursors, pids, and retirement. Post text controls
--- nothing: a seat stops only when its typed 'AfterTurn' says so.
+-- | The live seat runtime over one Backend session. Bus bookkeeping moves
+-- through an explicit channel; persistence, reports, and fatal-error handling
+-- are selected by the caller.
 module FreeAgent.Protocol.Runtime
   ( Seat (..),
     AfterTurn (..),
     RebootConfig (..),
+    RuntimeConfig (..),
+    defaultRuntimeConfig,
+    RuntimeEvent (..),
+    RuntimeError (..),
+    renderRuntimeError,
     runSeat,
+    runSeatWith,
     runRefreshedSeat,
+    runRefreshedSeatWith,
   )
 where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel))
 import Circuit.Post (PendingPost, Post (..), pendingPost)
-import Control.Exception (IOException, bracket, throwIO, try)
-import Control.Monad (forM, forM_, void)
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Circuit.Post.Graph (nextStamp)
+import Control.Exception (bracket)
+import Control.Monad (foldM, void)
 import Data.List (nub)
 import Data.Maybe (fromMaybe)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
-import FreeAgent.Agent (Agent, actionAgent, runAgent)
+import FreeAgent.Agent (Agent, runAgent)
 import FreeAgent.Backend
 import FreeAgent.Backend.Cli (TranscriptOutcome (..), TranscriptRecord (..), encodeTranscriptLine)
 import FreeAgent.Backend.Usage (readHermesUsage)
-import FreeAgent.Protocol.Bus (commitStamper, initialiseStamper, readFileStrict, readLogStrict)
-import FreeAgent.Protocol.BusFile
-  ( Flow (..),
-    cursorPath,
+import FreeAgent.Protocol.Bus (Stamper, commitStamper, initialiseStamper, readFileStrict, readLogStrict, stamperGraph)
+import FreeAgent.Protocol.BusFile (Flow (..), tailLog)
+import FreeAgent.Protocol.BusState
+  ( BusState,
+    claimActiveBatch,
+    clearActiveBatch,
+    defaultBusState,
+    readActiveBatch,
     readCursor,
     readCursorAll,
+    readCursorMaybe,
     readTransaction,
+    recoverCommittedActive,
     recoverTransaction,
-    tailLog,
+    registerAgent,
     writeCursor,
     writeTransaction,
   )
-import FreeAgent.Protocol.Heartbeat (clearRetirement, writePid, writeRetirement)
+import FreeAgent.Protocol.Heartbeat (clearRetirement, recordPid, writeRetirement)
 import FreeAgent.Protocol.Refresh
   ( RefreshConfig (..),
     RefreshObservation (..),
@@ -57,19 +70,12 @@ import FreeAgent.Protocol.Refresh
     refreshPolicyPath,
   )
 import Numeric.Natural (Natural)
-import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, removeFile)
+import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute)
 import System.Environment (setEnv)
-import System.Exit (exitFailure)
 import System.FilePath (takeDirectory, (</>))
-import System.IO (BufferMode (LineBuffering), hPutStrLn, hSetBuffering, stderr, stdout)
-import System.IO.Error (isAlreadyExistsError)
-import System.Posix.IO (OpenMode (WriteOnly), closeFd, creat, defaultFileFlags, exclusive, openFd)
 import System.Posix.Process (getProcessID)
 import Text.Read (readMaybe)
 
--- | Consecutive terminal non-deliveries tolerated before standing down.
--- Completed turns reset this count; each ceiling or exhaustion commits its
--- batch before the count increases.
 maxConsecutiveSkips :: Int
 maxConsecutiveSkips = 3
 
@@ -82,9 +88,6 @@ data Seat = Seat
     seatAfterCompleted :: UTCTime -> IO AfterTurn
   }
 
--- | What a seat asks for once a turn has settled: posts to publish, and
--- whether the seat stops with a refresh request after publishing them. The
--- decision is typed, so no word in a published payload can stop a seat.
 data AfterTurn
   = CarryOn [PendingPost Natural [] Text Text]
   | StopAfter [PendingPost Natural [] Text Text] RefreshRequest
@@ -93,225 +96,353 @@ newtype RebootConfig = RebootConfig
   { rebootSessionFile :: FilePath
   }
 
--- | What disk already knows about an input batch. An active marker or a
--- settled-turn row makes automatic crash recovery ambiguous: exactly-once
--- cannot be reconstructed by invoking the opaque client again. A publication
--- carrying provenance is useful forensic evidence but is not turn identity, because
--- the agent can publish independently through its bus tool. Failed/cancelled
--- rows without an active marker are completed terminal evidence, so a later
--- explicit launch remains the declared retry.
+data RuntimeConfig = RuntimeConfig
+  { runtimeLoad :: IO (Either Text BusState),
+    runtimeCheckpoint :: BusState -> IO (Either Text ()),
+    runtimeReport :: RuntimeEvent -> IO ()
+  }
+
+defaultRuntimeConfig :: RuntimeConfig
+defaultRuntimeConfig =
+  RuntimeConfig
+    { runtimeLoad = pure (Right defaultBusState),
+      runtimeCheckpoint = const (pure (Right ())),
+      runtimeReport = const (pure ())
+    }
+
+data RuntimeEvent = RuntimeInfo Text | RuntimeWarning Text
+  deriving (Eq, Show)
+
+data RuntimeError
+  = RuntimeLoadError Text
+  | RuntimeCheckpointError Text
+  | RuntimeBackendStartup BackendOutcome
+  | RuntimeBackendUnavailable Text
+  | RuntimeBackendFailed Text
+  | RuntimeRefreshCadence
+  deriving (Eq, Show)
+
+renderRuntimeError :: RuntimeError -> Text
+renderRuntimeError = \case
+  RuntimeLoadError why -> "bus state load failed: " <> why
+  RuntimeCheckpointError why -> "bus state checkpoint failed: " <> why
+  RuntimeBackendStartup outcome -> "backend startup failed: " <> T.pack (show outcome)
+  RuntimeBackendUnavailable why -> "backend unavailable: " <> why <> "; input left unsettled"
+  RuntimeBackendFailed why -> "backend failed: " <> why <> "; input left unsettled"
+  RuntimeRefreshCadence -> "refresh supervisor stopped: more than 10 refreshes within 60 seconds"
+
 data BatchFootprint = BatchFootprint
   { footprintPublished :: [Natural],
     footprintTranscript :: [(Natural, Text)],
     footprintActive :: Bool
   }
 
-runSeat :: Seat -> IO ()
-runSeat = void . runSeatResult
+type RefreshMachine =
+  ( Agent (K IO) (RefreshState (Maybe AfterTurn) AfterTurn) (UTCTime, UTCTime) (AfterTurn, RefreshObservation),
+    RefreshState (Maybe AfterTurn) AfterTurn
+  )
 
-runSeatResult :: Seat -> IO (Maybe RefreshRequest, Maybe Text)
-runSeatResult seat = do
-  hSetBuffering stdout LineBuffering
-  absoluteRoot <- makeAbsolute (seatRoot seat)
-  setEnv "FREE_AGENT_BUS_ROOT" absoluteRoot
+data RuntimeState = RuntimeState
+  { runtimeBus :: BusState,
+    runtimeStamper :: Stamper,
+    runtimeSkips :: Int,
+    runtimeRequested :: Maybe RefreshRequest,
+    runtimeNote :: Maybe Text,
+    runtimeFlow :: Flow,
+    runtimeError :: Maybe RuntimeError,
+    runtimeHandoff :: Maybe Text,
+    runtimeFirstDelivery :: Bool,
+    runtimeRefresh :: Maybe (RefreshState (Maybe AfterTurn) AfterTurn)
+  }
+
+data SeatResult = SeatResult (Maybe RefreshRequest) (Maybe Text) BusState (Maybe (RefreshState (Maybe AfterTurn) AfterTurn))
+
+runSeat :: Seat -> IO (Either RuntimeError ())
+runSeat = runSeatWith defaultRuntimeConfig
+
+runSeatWith :: RuntimeConfig -> Seat -> IO (Either RuntimeError ())
+runSeatWith config seat = do
+  root <- makeAbsolute (seatRoot seat)
+  loaded <- runtimeLoad config
+  case loaded of
+    Left why -> pure (Left (RuntimeLoadError why))
+    Right initial -> void <$> runSeatResult config root seat Nothing initial Nothing
+
+runSeatResult :: RuntimeConfig -> FilePath -> Seat -> Maybe Text -> BusState -> Maybe RefreshMachine -> IO (Either RuntimeError SeatResult)
+runSeatResult config root seat handoff initialBus refreshMachine = do
+  setEnv "FREE_AGENT_BUS_ROOT" root
   bracket (openBackend (seatBackend seat)) closeSession $ \session ->
     case sessionStartupFailure session of
-      Just outcome -> do
-        TIO.hPutStrLn stderr $ "🔴 backend startup failed: " <> T.take 400 (T.pack (show outcome))
-        ioError (userError "backend startup failed")
-      Nothing -> run absoluteRoot session
+      Just outcome -> pure (Left (RuntimeBackendStartup outcome))
+      Nothing -> run session
   where
-    run root session = do
-      let agentName = seatName seat
-          names = seatNames seat
-          path = root </> "log.jsonl"
-          transcript = root </> ".transcripts" </> T.unpack agentName <> ".jsonl"
+    agentName = seatName seat
+    names = seatNames seat
+    path = root </> "log.jsonl"
+    transcript = root </> ".transcripts" </> T.unpack agentName <> ".jsonl"
+
+    run session = do
       pid <- getProcessID
-      TIO.putStrLn $ "🟢 free-agent seat starting: " <> T.intercalate "," names <> " (pid=" <> T.pack (show pid) <> ")"
-      TIO.putStrLn $ "   root: " <> T.pack root
-      skips <- newIORef (0 :: Int)
-      stamper <- initialiseStamper root >>= newIORef
-      requested <- newIORef Nothing
-      rebootNote <- newIORef Nothing
+      stamper <- initialiseStamper root
+      let recovered =
+            recoverCommittedActive agentName $
+              maybe initialBus (\recoveredCursor -> writeCursor agentName recoveredCursor initialBus) $
+                recoverTransaction (readTransaction initialBus agentName) (readCursorMaybe initialBus agentName)
+          cursor = readCursor (nextStamp (stamperGraph stamper)) recovered agentName
+          bus =
+            clearRetirement agentName
+              . recordPid agentName pid
+              . writeCursor agentName cursor
+              . registerAgent agentName (Set.fromList names)
+              $ recovered
+          initial =
+            RuntimeState
+              { runtimeBus = bus,
+                runtimeStamper = stamper,
+                runtimeSkips = 0,
+                runtimeRequested = Nothing,
+                runtimeNote = Nothing,
+                runtimeFlow = Continue,
+                runtimeError = Nothing,
+                runtimeHandoff = handoff,
+                runtimeFirstDelivery = True,
+                runtimeRefresh = fmap snd refreshMachine
+              }
+      runtimeReport config . RuntimeInfo $
+        "🟢 free-agent seat starting: " <> T.intercalate "," names <> " (pid=" <> T.pack (show pid) <> ")"
+      runtimeReport config (RuntimeInfo ("   root: " <> T.pack root))
+      runtimeReport config (RuntimeInfo ("   cursor: " <> T.pack (show cursor)))
+      checked <- checkpoint initial
+      case runtimeError checked of
+        Just err -> pure (Left err)
+        Nothing -> do
+          final <- tailLog path names cursor (batchAgent session) checked
+          retired <- checkpoint final {runtimeBus = writeRetirement agentName (runtimeBus final)}
+          pure $ case runtimeError retired of
+            Just err -> Left err
+            Nothing -> Right (SeatResult (runtimeRequested retired) (runtimeNote retired) (runtimeBus retired) (runtimeRefresh retired))
 
-      let appendPost pending = do
-            state <- readIORef stamper
-            (newState, stored) <- commitStamper root (state, pending)
-            writeIORef stamper newState
-            pure stored
-          runBatch [] = pure Continue
-          runBatch (stored : rest) = do
-            let ordinary = stored : rest
-                deliverable = filter (notElem agentName . from . snd) ordinary
-                batchCursor = stamp (snd (last ordinary)) + 1
-            current <- readCursor root agentName
-            let nextCursor = max current batchCursor
-            if null deliverable
-              then writeCursor root agentName nextCursor >> pure Continue
-              else deliverBatch deliverable nextCursor
+    checkpoint state = do
+      saved <- runtimeCheckpoint config (runtimeBus state)
+      pure $ case (runtimeError state, saved) of
+        (Just err, _) -> state {runtimeError = Just err}
+        (Nothing, Left why) -> state {runtimeFlow = Halt, runtimeError = Just (RuntimeCheckpointError why)}
+        (Nothing, Right ()) -> state
 
-          deliverBatch storedBatch nextCursor = do
-            prior <- readBatchFootprint root agentName (map (stamp . snd) storedBatch)
-            if footprintAmbiguous prior
-              then ambiguousBatch
-              else attempt 1 AutomaticSession
-            where
-              batchIds = map (stamp . snd) storedBatch
-              senders = nub [sender | p <- map snd storedBatch, sender <- from p, sender /= agentName]
-              ids = T.intercalate "," (map (T.pack . show) batchIds)
-              senderNote
-                | null senders = ""
-                | otherwise = "; sender " <> T.intercalate "," senders
+    batchAgent session =
+      Channel
+        (K (\(state, batch) -> runBatch session state batch >>= checkpoint))
+        (K (\state -> pure (state, runtimeFlow state)))
 
-              notice line = do
-                footprint <- readBatchFootprint root agentName batchIds
-                appendPost $
-                  pendingPost [agentName] [] $
-                    line
-                      <> senderNote
-                      <> "; "
-                      <> renderFootprint footprint
-                      <> "; unaddressed on purpose — answering this would spend a turn on it"
+    appendPost pending state = do
+      (newStamper, stored) <- commitStamper root (runtimeStamper state, pending)
+      pure (state {runtimeStamper = newStamper}, stored)
 
-              ambiguousBatch = do
-                TIO.putStrLn $ "🟡 " <> agentName <> " ambiguous recovery on posts " <> ids <> "; client not re-invoked"
-                _ <- notice $ "🔴 ambiguous recovery on posts " <> ids <> "; prior output or turn evidence exists, so automatic replay is refused; reconcile the batch explicitly"
-                pure Halt
+    publish posts state = foldM (\current pending -> fst <$> appendPost pending current) state posts
 
-              attempt n sessionChoice = do
-                prompt <- seatPrompt seat Nothing storedBatch
-                started <- getCurrentTime
-                claimed <- claimActiveBatch root agentName batchIds
-                if not claimed
-                  then ambiguousBatch
-                  else do
-                    accepted <- sendSession session (BackendRequest prompt sessionChoice)
-                    case accepted of
-                      Left err -> clearActive >> environmentFailed ("send refused: " <> T.pack (show err))
-                      Right () -> drain n sessionChoice started
+    runBatch _ state [] = pure state {runtimeFlow = Continue}
+    runBatch backendSession state (stored : rest) = do
+      let ordinary = stored : rest
+          deliverable = filter (notElem agentName . from . snd) ordinary
+          batchCursor = stamp (snd (last ordinary)) + 1
+          current = readCursorAll (runtimeBus state) agentName
+          nextCursor = max current batchCursor
+      if null deliverable
+        then pure state {runtimeBus = writeCursor agentName nextCursor (runtimeBus state), runtimeFlow = Continue}
+        else deliverBatch backendSession state deliverable nextCursor
 
-              drain n sessionChoice started = do
-                event <- nextEvent session
-                case event of
-                  Output output -> do
-                    _ <- appendPost (pendingPost [agentName] [] (outputText output))
-                    drain n sessionChoice started
-                  Settled (Unavailable why) -> clearActive >> environmentFailed why
-                  Settled outcome -> do
-                    ended <- getCurrentTime
-                    recordTranscript n outcome started ended
-                    case outcome of
-                      Ceiling {} -> pure ()
-                      Exhausted {} -> pure ()
-                      _ -> clearActive
-                    case outcome of
-                      Completed _ -> do
-                        after <- seatAfterCompleted seat ended
-                        let (extra, stopRequest, verdict) = case after of
-                              CarryOn posts -> (posts, Nothing, Continue)
-                              StopAfter posts request -> (posts, Just request, Halt)
-                        maybe (pure ()) (writeIORef requested . Just) stopRequest
-                        _ <- publish extra
-                        writeTransaction root agentName nextCursor
-                        writeCursor root agentName nextCursor
-                        writeIORef skips 0
-                        forM_ stopRequest $ \request ->
-                          forM_ (policyPreReboot (requestPolicy request)) $ \prompt -> do
-                            note <- leaveNote prompt
-                            writeIORef rebootNote note
-                        pure verdict
-                      Cancelled _ -> pure Halt
-                      Stale why _
-                        | sessionChoice == AutomaticSession -> do
-                            TIO.putStrLn $ "🟡 " <> agentName <> " stale session on posts " <> ids <> "; one explicit fresh attempt: " <> T.take 200 why
-                            attempt (n + 1) FreshSession
-                        | otherwise -> failedBatch ("stale fresh session: " <> why)
-                      Failed kind why _ -> failedBatch (outcomeDetail kind why)
-                      Ceiling why _ -> terminalBatch "tool-iteration ceiling" why
-                      Exhausted why _ -> terminalBatch "context exhaustion" why
-                      Interrupted why _ -> interruptedBatch why
+    deliverBatch backendSession state storedBatch nextCursor = do
+      prior <- readBatchFootprint root (runtimeBus state) agentName batchIds
+      if footprintAmbiguous prior
+        then ambiguousBatch state
+        else attempt state 1 AutomaticSession
+      where
+        batchIds = map (stamp . snd) storedBatch
+        senders = nub [sender | p <- map snd storedBatch, sender <- from p, sender /= agentName]
+        ids = T.intercalate "," (map (T.pack . show) batchIds)
+        senderNote
+          | null senders = ""
+          | otherwise = "; sender " <> T.intercalate "," senders
 
-              clearActive = removeFile (activeBatchPath root agentName)
+        notice line current = do
+          footprint <- readBatchFootprint root (runtimeBus current) agentName batchIds
+          (next, _) <-
+            appendPost
+              ( pendingPost [agentName] [] $
+                  line
+                    <> senderNote
+                    <> "; "
+                    <> renderFootprint footprint
+                    <> "; unaddressed on purpose — answering this would spend a turn on it"
+              )
+              current
+          pure next
 
-              publish posts = forM posts appendPost
+        ambiguousBatch current = do
+          runtimeReport config . RuntimeWarning $ "🟡 " <> agentName <> " ambiguous recovery on posts " <> ids <> "; client not re-invoked"
+          next <-
+            notice
+              "🔴 ambiguous recovery on posts; prior output or turn evidence exists, so automatic replay is refused; reconcile the batch explicitly"
+              current
+          pure next {runtimeFlow = Halt}
 
-              recordTranscript n outcome started ended =
-                appendBackendTranscript transcript (stamp (snd (last storedBatch))) started ended (Just n) outcome
+        completedAfter current ended = case (refreshMachine, runtimeRefresh current) of
+          (Just (machine, _), Just machineState) -> do
+            (next, (after, observation)) <- runAgent machine (machineState, (ended, ended))
+            after' <- case observation of
+              RefreshDisabled -> pure after
+              RefreshPolicyUnavailable err -> do
+                runtimeReport config (RuntimeWarning ("refresh policy unavailable: " <> err))
+                pure after
+              RefreshUsageUnavailable err -> do
+                runtimeReport config (RuntimeWarning ("refresh usage unavailable: " <> err))
+                pure after
+              RefreshObserved _ -> pure after
+              RefreshRequested request -> do
+                let refreshNotice =
+                      pendingPost [agentName] [] $
+                        "🔵 automatic refresh at " <> T.pack (show (requestTokens request)) <> " prompt tokens"
+                pure $ case after of
+                  CarryOn posts -> StopAfter (posts <> [refreshNotice]) request
+                  StopAfter {} -> after
+            pure (after', Just next)
+          _ -> do
+            after <- seatAfterCompleted seat ended
+            pure (after, Nothing)
 
-              leaveNote prompt = do
-                started <- getCurrentTime
-                accepted <- sendSession session (BackendRequest prompt AutomaticSession)
-                case accepted of
-                  Left err -> do
-                    hPutStrLn stderr ("pre-reboot prompt refused: " <> show err <> "; restarting without a note")
-                    pure Nothing
-                  Right () -> drainNote started []
-                where
-                  drainNote started chunks = do
-                    event <- nextEvent session
-                    case event of
-                      Output output -> do
-                        _ <- appendPost (pendingPost [agentName] [] (outputText output))
-                        let chunks' = case outputChannel output of
-                              ReplyOutput -> outputText output : chunks
-                              _ -> chunks
-                        drainNote started chunks'
-                      Settled outcome -> do
-                        ended <- getCurrentTime
-                        recordTranscript 1 outcome started ended
-                        case outcome of
-                          Completed _ -> pure (Just (T.intercalate "\n" (reverse chunks)))
-                          _ -> do
-                            hPutStrLn stderr ("pre-reboot prompt did not complete: " <> take 200 (show outcome) <> "; restarting without a note")
-                            pure Nothing
+        attempt current n sessionChoice = do
+          prompt <-
+            seatPrompt
+              seat
+              (if runtimeFirstDelivery current then runtimeHandoff current else Nothing)
+              storedBatch
+          started <- getCurrentTime
+          let (claimed, claimedBus) = claimActiveBatch agentName batchIds (runtimeBus current)
+              claimedState = current {runtimeBus = claimedBus, runtimeFirstDelivery = False}
+          if not claimed
+            then ambiguousBatch current
+            else do
+              accepted <- sendSession backendSession (BackendRequest prompt sessionChoice)
+              case accepted of
+                Left err -> environmentFailed (clearActive claimedState) ("send refused: " <> T.pack (show err))
+                Right () -> drain claimedState n sessionChoice started
 
-              environmentFailed why = do
-                TIO.hPutStrLn stderr $ "🔴 " <> agentName <> " backend unavailable on posts " <> ids <> ": " <> T.take 400 why
-                _ <- notice $ "🔴 backend unavailable on posts " <> ids <> ": " <> T.take 200 why <> "; no turn started and the cursor is unmoved"
-                ioError (userError (T.unpack ("backend unavailable on posts " <> ids <> "; input left unsettled")))
+        drain current n sessionChoice started = do
+          event <- nextEvent backendSession
+          case event of
+            Output output -> do
+              (next, _) <- appendPost (pendingPost [agentName] [] (outputText output)) current
+              drain next n sessionChoice started
+            Settled (Unavailable why) -> environmentFailed (clearActive current) why
+            Settled outcome -> do
+              ended <- getCurrentTime
+              recordTranscript n outcome started ended
+              let cleared = case outcome of
+                    Ceiling {} -> current
+                    Exhausted {} -> current
+                    _ -> clearActive current
+              case outcome of
+                Completed _ -> do
+                  (after, nextRefresh) <- completedAfter current ended
+                  let (extra, stopRequest, verdict) = case after of
+                        CarryOn posts -> (posts, Nothing, Continue)
+                        StopAfter posts request -> (posts, Just request, Halt)
+                      settled =
+                        cleared
+                          { runtimeBus = writeCursor agentName nextCursor . writeTransaction agentName nextCursor $ runtimeBus cleared,
+                            runtimeSkips = 0,
+                            runtimeRequested = stopRequest,
+                            runtimeFlow = verdict,
+                            runtimeRefresh = nextRefresh
+                          }
+                  published <- publish extra settled
+                  case stopRequest >>= policyPreReboot . requestPolicy of
+                    Nothing -> pure published
+                    Just prompt -> do
+                      (next, note) <- leaveNote published prompt
+                      pure next {runtimeNote = note}
+                Cancelled _ -> pure cleared {runtimeFlow = Halt}
+                Stale why _
+                  | sessionChoice == AutomaticSession -> do
+                      runtimeReport config . RuntimeWarning $
+                        "🟡 " <> agentName <> " stale session on posts " <> ids <> "; one explicit fresh attempt: " <> T.take 200 why
+                      attempt cleared (n + 1) FreshSession
+                  | otherwise -> failedBatch cleared ("stale fresh session: " <> why)
+                Failed kind why _ -> failedBatch cleared (outcomeDetail kind why)
+                Ceiling why _ -> terminalBatch cleared "tool-iteration ceiling" why
+                Exhausted why _ -> terminalBatch cleared "context exhaustion" why
+                Interrupted why _ -> interruptedBatch cleared why
 
-              failedBatch why = do
-                TIO.hPutStrLn stderr $ "🔴 " <> agentName <> " backend failed on posts " <> ids <> ": " <> T.take 400 why
-                _ <- notice $ "🔴 backend failed on posts " <> ids <> ": " <> T.take 200 why <> "; no automatic retry or skip; reconcile before restart"
-                ioError (userError (T.unpack ("backend failed on posts " <> ids <> "; input left unsettled")))
+        clearActive current = current {runtimeBus = clearActiveBatch agentName (runtimeBus current)}
 
-              interruptedBatch why = do
-                TIO.putStrLn $ "🔴 " <> agentName <> " interrupted on posts " <> ids <> "; input left unsettled: " <> T.take 400 why
-                _ <- notice $ "🔴 interrupted on posts " <> ids <> ": " <> T.take 200 why <> "; no automatic replay and the cursor is unmoved"
-                pure Halt
+        recordTranscript n outcome started ended =
+          appendBackendTranscript transcript (stamp (snd (last storedBatch))) started ended (Just n) outcome
 
-              terminalBatch kind why = do
-                TIO.putStrLn $ "🔴 " <> agentName <> " " <> kind <> " on posts " <> ids <> "; committed without replay: " <> T.take 400 why
-                _ <- notice $ "🔴 " <> kind <> " on posts " <> ids <> ": " <> T.take 200 why <> "; batch closed as a terminal decision without replay"
-                commitSkip
+        leaveNote current prompt = do
+          started <- getCurrentTime
+          accepted <- sendSession backendSession (BackendRequest prompt AutomaticSession)
+          case accepted of
+            Left err -> do
+              runtimeReport config . RuntimeWarning . T.pack $
+                "pre-reboot prompt refused: " <> show err <> "; restarting without a note"
+              pure (current, Nothing)
+            Right () -> drainNote current started []
+          where
+            drainNote noteState started chunks = do
+              event <- nextEvent backendSession
+              case event of
+                Output output -> do
+                  (next, _) <- appendPost (pendingPost [agentName] [] (outputText output)) noteState
+                  let chunks' = case outputChannel output of
+                        ReplyOutput -> outputText output : chunks
+                        _ -> chunks
+                  drainNote next started chunks'
+                Settled outcome -> do
+                  ended <- getCurrentTime
+                  recordTranscript 1 outcome started ended
+                  case outcome of
+                    Completed _ -> pure (noteState, Just (T.intercalate "\n" (reverse chunks)))
+                    _ -> do
+                      runtimeReport config . RuntimeWarning . T.pack $
+                        "pre-reboot prompt did not complete: " <> take 200 (show outcome) <> "; restarting without a note"
+                      pure (noteState, Nothing)
 
-              commitSkip = do
-                writeTransaction root agentName nextCursor
-                writeCursor root agentName nextCursor
-                clearActive
-                seen <- readIORef skips
-                writeIORef skips (seen + 1)
-                pure $ if seen + 1 >= maxConsecutiveSkips then Halt else Continue
+        environmentFailed current why = do
+          next <- notice ("🔴 backend unavailable on posts " <> ids <> "; no turn started and the cursor is unmoved") current
+          pure next {runtimeFlow = Halt, runtimeError = Just (RuntimeBackendUnavailable why)}
 
-      completed <- readTransaction root agentName
-      hasCursor <- doesFileExist (cursorPath root agentName)
-      currentCursor <- if hasCursor then Just <$> readCursorAll root agentName else pure Nothing
-      forM_ (recoverTransaction completed currentCursor) (writeCursor root agentName)
-      recoverCommittedActive root agentName
-      cursor <- readCursor root agentName
-      TIO.putStrLn $ "   cursor: " <> T.pack (cursorPath root agentName) <> " @ " <> T.pack (show cursor)
-      writePid root agentName
-      clearRetirement root agentName
-      tailLog path names cursor (actionAgent runBatch) []
-      writeRetirement root agentName
-      (,) <$> readIORef requested <*> readIORef rebootNote
+        failedBatch current why = do
+          next <- notice ("🔴 backend failed on posts " <> ids <> "; no automatic retry or skip; reconcile before restart") current
+          pure next {runtimeFlow = Halt, runtimeError = Just (RuntimeBackendFailed why)}
 
--- | Interpret local refresh requests only after their turns have settled. The
--- resolved JSON policy is reread after every turn, so edits take effect without
--- restarting the seat. Its optional pre-reboot turn can leave a note; the next
--- run receives only the selected post-reboot instruction and any note.
-runRefreshedSeat :: RebootConfig -> Seat -> IO ()
-runRefreshedSeat rebootConfig seat = supervise Nothing (initialRefreshState Nothing)
+        interruptedBatch current why = do
+          runtimeReport config . RuntimeWarning $
+            "🔴 " <> agentName <> " interrupted on posts " <> ids <> "; input left unsettled: " <> T.take 400 why
+          next <- notice ("🔴 interrupted on posts " <> ids <> "; no automatic replay and the cursor is unmoved") current
+          pure next {runtimeFlow = Halt}
+
+        terminalBatch current kind why = do
+          runtimeReport config . RuntimeWarning $
+            "🔴 " <> agentName <> " " <> kind <> " on posts " <> ids <> "; committed without replay: " <> T.take 400 why
+          next <- notice ("🔴 " <> kind <> " on posts " <> ids <> "; batch closed as a terminal decision without replay") current
+          let seen = runtimeSkips next + 1
+          pure
+            next
+              { runtimeBus = clearActiveBatch agentName . writeCursor agentName nextCursor . writeTransaction agentName nextCursor $ runtimeBus next,
+                runtimeSkips = seen,
+                runtimeFlow = if seen >= maxConsecutiveSkips then Halt else Continue
+              }
+
+runRefreshedSeat :: RebootConfig -> Seat -> IO (Either RuntimeError ())
+runRefreshedSeat = runRefreshedSeatWith defaultRuntimeConfig
+
+runRefreshedSeatWith :: RuntimeConfig -> RebootConfig -> Seat -> IO (Either RuntimeError ())
+runRefreshedSeatWith config rebootConfig seat = do
+  root <- makeAbsolute (seatRoot seat)
+  loaded <- runtimeLoad config
+  case loaded of
+    Left why -> pure (Left (RuntimeLoadError why))
+    Right initial -> supervise root initial Nothing (initialRefreshState Nothing)
   where
     agentConfig =
       RefreshConfig
@@ -327,50 +458,24 @@ runRefreshedSeat rebootConfig seat = supervise Nothing (initialRefreshState Noth
         )
     refreshAgent = refresh agentConfig mainAgent
 
-    supervise handoff initial = do
-      state <- newIORef initial
-      firstDelivery <- newIORef True
-      let prompt storedBatch = do
-            isFirst <- readIORef firstDelivery
-            writeIORef firstDelivery False
-            seatPrompt seat (if isFirst then handoff else Nothing) storedBatch
-          afterCompleted at = do
-            current <- readIORef state
-            (next, (after, observation)) <- runAgent refreshAgent (current, (at, at))
-            writeIORef state next
-            case observation of
-              RefreshDisabled -> pure after
-              RefreshPolicyUnavailable err -> do
-                hPutStrLn stderr ("refresh policy unavailable: " <> T.unpack err)
-                pure after
-              RefreshUsageUnavailable err -> do
-                hPutStrLn stderr ("refresh usage unavailable: " <> T.unpack err)
-                pure after
-              RefreshObserved _ -> pure after
-              RefreshRequested request -> do
-                let notice =
-                      pendingPost [seatName seat] [] $
-                        "🔵 automatic refresh at "
-                          <> T.pack (show (requestTokens request))
-                          <> " prompt tokens"
-                pure $ case after of
-                  CarryOn posts -> StopAfter (posts <> [notice]) request
-                  StopAfter {} -> after
-      (requested, note) <- runSeatResult (seat {seatPrompt = const prompt, seatAfterCompleted = afterCompleted})
-      next <- readIORef state
-      case requested of
-        Nothing -> pure ()
-        Just request -> do
-          let (current, limited) = refreshCadence (requestedAt request) (refreshHistory next)
+    supervise root bus handoff initial = do
+      result <- runSeatResult config root seat handoff bus (Just (refreshAgent, initial))
+      case result of
+        Left err -> pure (Left err)
+        Right (SeatResult Nothing _ _ _) -> pure (Right ())
+        Right (SeatResult (Just request) note nextBus nextState) -> do
+          let next = fromMaybe initial nextState
+              (current, limited) = refreshCadence (requestedAt request) (refreshHistory next)
           if limited
-            then hPutStrLn stderr "refresh supervisor stopped: more than 10 refreshes within 60 seconds" >> exitFailure
+            then pure (Left RuntimeRefreshCadence)
             else do
-              archive <- preserveForRefresh (seatRoot seat) (seatName seat) (rebootSessionFile rebootConfig) request
-              supervise (rebootHandoff (policyPostReboot (requestPolicy request)) note archive) next {refreshHistory = current, refreshPending = Nothing}
+              archive <- preserveForRefresh nextBus (seatName seat) (rebootSessionFile rebootConfig) request
+              supervise
+                root
+                nextBus
+                (rebootHandoff (policyPostReboot (requestPolicy request)) note archive)
+                next {refreshHistory = current, refreshPending = Nothing}
 
--- | Append one backend-neutral transcript row. Evidence absent from the
--- backend stays absent; only the historical integer exit field needs a
--- fallback for protocols that have no process exit code.
 appendBackendTranscript :: FilePath -> Natural -> UTCTime -> UTCTime -> Maybe Int -> BackendOutcome -> IO ()
 appendBackendTranscript path postId started ended attempt outcome = do
   createDirectoryIfMissing True (takeDirectory path)
@@ -410,27 +515,13 @@ appendBackendTranscript path postId started ended attempt outcome = do
 outcomeDetail :: FailureKind -> Text -> Text
 outcomeDetail kind why = T.pack (show kind) <> ": " <> why
 
--- An active marker and a settled row make a crash ambiguous. Failed and
--- cancelled rows do not: a later explicit launch is the declared retry for an
--- interrupted or failed turn whose reply was never settled. Publication alone
--- is deliberately insufficient. The active marker is claimed before client
--- invocation and cleared only after terminal evidence is appended, so it owns
--- the ordinary crash window; a bus edge citation carries no such causation.
--- If an operator deletes both active and settled evidence after a turn has
--- published, no file-local predicate can recover that lost turn identity.
 footprintAmbiguous :: BatchFootprint -> Bool
 footprintAmbiguous footprint =
-  footprintActive footprint
-    || any ((== "settled") . snd) (footprintTranscript footprint)
+  footprintActive footprint || any ((== "settled") . snd) (footprintTranscript footprint)
 
 renderFootprint :: BatchFootprint -> Text
 renderFootprint footprint =
-  "evidence published "
-    <> published
-    <> "; transcript "
-    <> rows
-    <> "; active "
-    <> if footprintActive footprint then "yes" else "no"
+  "evidence published " <> published <> "; transcript " <> rows <> "; active " <> if footprintActive footprint then "yes" else "no"
   where
     published = case footprintPublished footprint of
       [] -> "none"
@@ -443,66 +534,13 @@ renderFootprint footprint =
           <> T.intercalate "," [T.pack (show pid) <> ":" <> outcome | (pid, outcome) <- values]
           <> ")"
 
--- | Claim one same-name active batch atomically. A competing process that
--- loses exclusive creation must take the ambiguity path; it never waits for
--- the winner to clear the marker and then invokes the input itself.
-claimActiveBatch :: FilePath -> Text -> [Natural] -> IO Bool
-claimActiveBatch root agentName batchIds = do
-  let path = activeBatchPath root agentName
-  created <-
-    try
-      ( bracket
-          (openFd path WriteOnly defaultFileFlags {creat = Just 0o600, exclusive = True})
-          closeFd
-          (\_ -> pure ())
-      ) ::
-      IO (Either IOException ())
-  case created of
-    Right () -> TIO.writeFile path (T.pack (show batchIds)) >> pure True
-    Left err
-      | isAlreadyExistsError err -> pure False
-      | otherwise -> throwIO err
-
-activeBatchPath :: FilePath -> Text -> FilePath
-activeBatchPath root agentName = root </> (".active-" <> T.unpack agentName)
-
--- | Clear an active marker only when the committed transaction covers every
--- id it names. A terminal ceiling/exhaustion writes transaction and cursor
--- before removing its marker, so a crash in that last window otherwise blocks
--- every later batch at exclusive claim. Missing, malformed, newer, and
--- uncommitted markers stay intact for the ordinary ambiguity guard.
-recoverCommittedActive :: FilePath -> Text -> IO ()
-recoverCommittedActive root agentName = do
-  completed <- readTransaction root agentName
-  let path = activeBatchPath root agentName
-  exists <- doesFileExist path
-  if not exists
-    then pure ()
-    else do
-      content <- readFileStrict path
-      case (completed, readMaybe (T.unpack content) :: Maybe [Natural]) of
-        (Just nextCursor, Just activeIds)
-          | all (< nextCursor) activeIds -> do
-              _ <- try (removeFile path) :: IO (Either IOException ())
-              pure ()
-        _ -> pure ()
-
-readBatchFootprint :: FilePath -> Text -> [Natural] -> IO BatchFootprint
-readBatchFootprint root agentName ids = do
+readBatchFootprint :: FilePath -> BusState -> Text -> [Natural] -> IO BatchFootprint
+readBatchFootprint root bus agentName ids = do
   published <- readPublished
   transcript <- readTranscript
-  BatchFootprint published transcript <$> readActive
+  let active = maybe False (any (`elem` ids)) (readActiveBatch bus agentName)
+  pure (BatchFootprint published transcript active)
   where
-    readActive = do
-      let path = activeBatchPath root agentName
-      exists <- doesFileExist path
-      if not exists
-        then pure False
-        else do
-          content <- readFileStrict path
-          pure $ case (readMaybe (T.unpack content) :: Maybe [Natural]) of
-            Just activeIds -> any (`elem` ids) activeIds
-            Nothing -> True
     readPublished = do
       let path = root </> "log.jsonl"
       exists <- doesFileExist path
@@ -531,9 +569,7 @@ readBatchFootprint root agentName ids = do
               pid `elem` ids,
               Just outcome <- [rowOutcome line]
             ]
-    rowPost line =
-      readMaybe . T.unpack . T.takeWhile (/= ',')
-        =<< T.stripPrefix "{\"post_id\":" line
+    rowPost line = readMaybe . T.unpack . T.takeWhile (/= ',') =<< T.stripPrefix "{\"post_id\":" line
     rowOutcome line = case T.breakOn "\"outcome\":\"" line of
       (_, rest)
         | T.null rest -> Nothing

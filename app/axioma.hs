@@ -13,6 +13,7 @@ import Axioma.Protocol.Bus (busTopic)
 import Axioma.Protocol.BusFile (busFileTopic)
 import Axioma.Protocol.Heartbeat (heartbeatTopic)
 import Axioma.Protocol.Refresh (refreshTopic)
+import Axioma.Protocol.Runtime (runtimeTopic)
 import Circuit.Axioma.Test (Topics, runAxioma)
 
 topics :: Topics
@@ -21,11 +22,12 @@ topics =
     ("stdports", "process framing, death-as-content, merged stdio, and honest doubles (S1-S6)", stdPortsTopic),
     ("bus", "file-log kernel, decoding, and lock witnesses", busTopic),
     ("bus-cli", "bus CLI status, thread reading, and post projections", cliBusTopic),
-    ("bus-file", "tailLog draining and partial-line handling", busFileTopic),
-    ("heartbeat", "pid-backed liveness and independent retirement", heartbeatTopic),
+    ("bus-file", "process-owned bus state, tailLog draining, and partial-line handling", busFileTopic),
+    ("heartbeat", "pid-backed liveness and independent retirement state", heartbeatTopic),
     ("cli", "backend interruption and tool-iteration ceiling classifiers", cliTopic),
     ("gateway", "gateway SSE frame decoding", gatewayTopic),
     ("refresh", "live JSON policy, composable requests, and session preservation", refreshTopic),
+    ("runtime", "channel-owned state and silent Either error boundaries", runtimeTopic),
     ("acp", "ACP scripted protocol and body witnesses", acpTopic),
     ("activity", "independent activity sampling", activityTopic),
     ("usage", "Hermes latest-prompt usage anchor", usageTopic)

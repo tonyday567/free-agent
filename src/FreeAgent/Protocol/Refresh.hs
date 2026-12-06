@@ -32,7 +32,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime)
 import FreeAgent.Agent (Agent, runAgent)
-import FreeAgent.Protocol.BusFile (readCursor)
+import FreeAgent.Protocol.BusState (BusState, readCursorAll)
 import System.Directory (doesFileExist, renameFile)
 import System.FilePath ((</>))
 
@@ -150,11 +150,11 @@ rebootHandoff postPrompt note archive = case (postPrompt, note) of
 
 -- | Archive the current session after the protocol has accepted a request.
 -- The handoff note is returned to the supervising protocol, not written as a
--- second control channel. Cursor and transaction files remain ground truth.
-preserveForRefresh :: FilePath -> Text -> FilePath -> RefreshRequest -> IO Text
-preserveForRefresh root name sessionFile request = do
+-- second control channel. The same bus state continues into the fresh session.
+preserveForRefresh :: BusState -> Text -> FilePath -> RefreshRequest -> IO Text
+preserveForRefresh bus name sessionFile request = do
   sid <- T.strip <$> TIO.readFile sessionFile
-  cursor <- readCursor root name
+  let cursor = readCursorAll bus name
   let stamp = formatTime defaultTimeLocale "%Y%m%d-%H%M%S%Q" (requestedAt request)
       archive = sessionFile <> ".pre-refresh-" <> stamp
   renameFile sessionFile archive
