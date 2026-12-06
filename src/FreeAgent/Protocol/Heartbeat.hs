@@ -1,93 +1,88 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TypeApplications #-}
 
--- | Seat heartbeats: file-truth liveness for the bus.
+-- | Live seat presence over a pid held in bus state.
 --
--- A seat writes @.hb-NAME@ in the bus root on every transition — wake,
--- working, idle — and a final @dead@ when it exits. The file is one line:
---
--- > <state> <utc-timestamp> <pid>
---
--- Legacy files without a pid still parse, but a stale heartbeat without
--- verifiable process evidence reads non-fab. A current file lets the status
--- reader probe the pid without polling or invoking the seat, separating a
--- crash from a live but stale seat. A torn read parses to 'Nothing'.
---
--- The seat manager writes the same file with @dead@ when it retires a seat
--- it launched; the seat writes @dead@ itself on a clean exit.
+-- A seat records its pid once in @.pid-NAME@. A heartbeat is not persisted:
+-- 'readHeartbeat' obtains a fresh process-liveness observation. Retirement is
+-- independent operator evidence in @.retired-NAME@ and never alters the pid or
+-- signals its process.
 module FreeAgent.Protocol.Heartbeat
-  ( -- * States
-    HbState (..),
-    Heartbeat,
-    hbText,
-
-    -- * File
-    hbPath,
-    writeHeartbeat,
+  ( Heartbeat (..),
+    pidPath,
+    writePid,
     readHeartbeat,
-    parseHb,
+    readRetirement,
+    writeRetirement,
+    clearRetirement,
   )
 where
 
+import Control.Exception (IOException, try)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time (UTCTime, getCurrentTime)
-import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
-import System.Directory (doesFileExist)
+import FreeAgent.Protocol.Bus (readFileStrict)
+import System.Directory (doesFileExist, removeFile)
 import System.FilePath ((</>))
+import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.Posix.Process (getProcessID)
+import System.Posix.Signals (nullSignal, signalProcess)
 import System.Posix.Types (CPid)
 import Text.Read (readMaybe)
 
--- | The three live states plus the retire marker.
---
--- 'Wake' is the seat starting up, 'Working' is a delivered post being
--- handled, 'Idle' is the seat blocked on its ping latch — ready and
--- waiting for input. 'Dead' is written by the seat on clean exit and by
--- the seat manager when it retires a seat.
-data HbState
-  = Wake
-  | Working
-  | Idle
-  | Dead
-  deriving (Eq, Ord, Show, Enum, Bounded)
+-- | A fresh observation of the pid in bus state. 'Nothing' means the process
+-- query was inconclusive. A permission refusal still proves that the pid exists.
+data Heartbeat = Heartbeat
+  { heartbeatPid :: CPid,
+    heartbeatAlive :: Maybe Bool
+  }
+  deriving (Eq, Show)
 
-type Heartbeat = (HbState, UTCTime, Maybe CPid)
+pidPath :: FilePath -> Text -> FilePath
+pidPath root name = root </> (".pid-" <> T.unpack name)
 
--- | The wire token for a state, as written in the heartbeat file.
-hbText :: HbState -> Text
-hbText = \case
-  Wake -> "wake"
-  Working -> "working"
-  Idle -> "idle"
-  Dead -> "dead"
-
--- | Path to a seat's heartbeat file.
-hbPath :: FilePath -> Text -> FilePath
-hbPath root name = root </> (".hb-" <> T.unpack name)
-
--- | Write the heartbeat for a seat. Truncating write: the reader tolerates
--- a torn line as 'Nothing'.
-writeHeartbeat :: FilePath -> Text -> HbState -> IO ()
-writeHeartbeat root name st = do
-  ts <- getCurrentTime
+-- | Record the current process as a seat. The pid remains after exit as
+-- evidence; retirement is recorded separately.
+writePid :: FilePath -> Text -> IO ()
+writePid root name = do
   pid <- getProcessID
-  TIO.writeFile (hbPath root name) (hbText st <> " " <> T.pack (iso8601Show ts) <> " " <> T.pack (show pid) <> "\n")
+  TIO.writeFile (pidPath root name) (T.pack (show pid))
 
--- | Read a seat's heartbeat, if the file exists and parses.
+-- | Probe the pid currently held in bus state. No heartbeat is written.
 readHeartbeat :: FilePath -> Text -> IO (Maybe Heartbeat)
 readHeartbeat root name = do
-  let path = hbPath root name
+  let path = pidPath root name
   exists <- doesFileExist path
   if not exists
     then pure Nothing
-    else parseHb <$> TIO.readFile path
+    else do
+      content <- readFileStrict path
+      case readMaybe (T.unpack (T.strip content)) of
+        Nothing -> pure Nothing
+        Just pid -> Just . Heartbeat pid <$> pidAlive pid
 
--- | Parse current @state timestamp pid@ and legacy @state timestamp@ files.
-parseHb :: Text -> Maybe Heartbeat
-parseHb t = case T.words (T.strip t) of
-  [s, ts] -> (,,) <$> stateOf s <*> iso8601ParseM (T.unpack ts) <*> pure Nothing
-  [s, ts, pid] -> (,,) <$> stateOf s <*> iso8601ParseM (T.unpack ts) <*> (Just <$> readMaybe (T.unpack pid))
-  _ -> Nothing
-  where
-    stateOf s = lookup s [(hbText st, st) | st <- [minBound .. maxBound]]
+pidAlive :: CPid -> IO (Maybe Bool)
+pidAlive pid = do
+  result <- try @IOException (signalProcess nullSignal pid)
+  pure $ case result of
+    Right () -> Just True
+    Left e
+      | isDoesNotExistError e -> Just False
+      | isPermissionError e -> Just True
+      | otherwise -> Nothing
+
+retirementPath :: FilePath -> Text -> FilePath
+retirementPath root name = root </> (".retired-" <> T.unpack name)
+
+readRetirement :: FilePath -> Text -> IO Bool
+readRetirement root name = doesFileExist (retirementPath root name)
+
+writeRetirement :: FilePath -> Text -> IO ()
+writeRetirement root name = writeFile (retirementPath root name) ""
+
+clearRetirement :: FilePath -> Text -> IO ()
+clearRetirement root name = do
+  let path = retirementPath root name
+  exists <- doesFileExist path
+  if exists then removeFile path else pure ()

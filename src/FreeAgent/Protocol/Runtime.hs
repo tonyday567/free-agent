@@ -2,7 +2,7 @@
 
 -- | The live seat runtime over one Backend session. The bus remains ground;
 -- clients supply events and evidence, while this loop owns explicit posts,
--- transcripts, transactions, cursors, and heartbeats. Post text controls
+-- transcripts, transactions, cursors, pids, and retirement. Post text controls
 -- nothing: a seat stops only when its typed 'AfterTurn' says so.
 module FreeAgent.Protocol.Runtime
   ( Seat (..),
@@ -16,7 +16,7 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel))
 import Circuit.Post (PendingPost, Post (..), pendingPost)
-import Control.Exception (IOException, bracket, onException, throwIO, try)
+import Control.Exception (IOException, bracket, throwIO, try)
 import Control.Monad (forM, forM_, void)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (nub)
@@ -40,7 +40,7 @@ import FreeAgent.Protocol.BusFile
     writeCursor,
     writeTransaction,
   )
-import FreeAgent.Protocol.Heartbeat (HbState (..), writeHeartbeat)
+import FreeAgent.Protocol.Heartbeat (clearRetirement, writePid, writeRetirement)
 import FreeAgent.Protocol.Refresh
   ( RefreshConfig (..),
     RefreshObservation (..),
@@ -305,15 +305,10 @@ runSeatResult seat = do
       recoverCommittedActive root agentName
       cursor <- readCursor root agentName
       TIO.putStrLn $ "   cursor: " <> T.pack (cursorPath root agentName) <> " @ " <> T.pack (show cursor)
-      writeHeartbeat root agentName Wake
-      let follow =
-            tailLog path names cursor $ \storedBatch -> do
-              writeHeartbeat root agentName Working
-              result <- runBatch storedBatch
-              writeHeartbeat root agentName Idle
-              pure result
-      follow `onException` writeHeartbeat root agentName Dead
-      writeHeartbeat root agentName Dead
+      writePid root agentName
+      clearRetirement root agentName
+      tailLog path names cursor runBatch
+      writeRetirement root agentName
       (,) <$> readIORef requested <*> readIORef rebootNote
 
 -- | Interpret local refresh requests only after their turns have settled. The

@@ -12,7 +12,7 @@
 --   free-agent llm --root ROOT --name NAME
 --   free-agent cmd --root ROOT --name NAME --cmd CMD [ARG...]
 --   free-agent bus [SUBCOMMAND]
---   free-agent status [ROOT] [--threshold SECS]
+--   free-agent status [ROOT]
 module Main (main) where
 
 import Circuit.Post (Post (..))
@@ -21,7 +21,7 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time (NominalDiffTime, UTCTime)
+import Data.Time (UTCTime)
 import Data.Version (showVersion)
 import FreeAgent.Backend (BareConfig (..), acpBackend, commandBackend, defaultBareConfig, directHttpBackend, dshAcpBackend, dshBackend, gatewayBackend, hermesBackend, kimiBackend)
 import FreeAgent.Backend.Acp (AcpConfig (..), defaultAcpConfig)
@@ -63,7 +63,7 @@ import System.IO (stderr)
 data Command
   = AgentCmd Int BackendConfig
   | BusCmd BusCommand
-  | StatusCmd FilePath (Maybe NominalDiffTime) Depth
+  | StatusCmd FilePath Depth
   | UsageCmd HermesUsageSource
   | RefreshCmd Int HermesConfig
   deriving (Show)
@@ -150,7 +150,7 @@ commandParser =
         <> command "dsh" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendDsh <$> parseDshConfig) <**> helper) (progDesc "DSH seat"))
         <> command "dsh-acp" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendDshAcp <$> parseDshAcpConfig) <**> helper) (progDesc "Persistent DSH ACP seat"))
         <> command "acp" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendAcp <$> parseAcpConfig) <**> helper) (progDesc "ACP seat (persistent repl)"))
-        <> command "status" (info (StatusCmd <$> rootOpt <*> optional thresholdOpt <*> depthOpt (Depth 1) <**> helper) (progDesc "Unified bus seat census"))
+        <> command "status" (info (StatusCmd <$> rootOpt <*> depthOpt (Depth 1) <**> helper) (progDesc "Unified bus seat census"))
         <> command
           "usage"
           ( info
@@ -182,18 +182,6 @@ commandParser =
             <> showDefault
             <> help "Bus root directory"
         )
-    thresholdOpt =
-      option
-        (eitherReader readSeconds)
-        ( long "threshold"
-            <> short 't'
-            <> metavar "SECS"
-            <> help "Seconds before an unverifiable heartbeat reads as non-fab"
-        )
-      where
-        readSeconds s = case reads s of
-          [(n, "")] -> Right (fromInteger n :: NominalDiffTime)
-          _ -> Left ("expected a whole number of seconds, got: " ++ s)
 
 hermesUsageSourceParser :: Parser HermesUsageSource
 hermesUsageSourceParser =
@@ -235,7 +223,7 @@ main = do
   case cmd of
     AgentCmd budget backend -> runBackend budget backend
     BusCmd busCmd -> runBusCommand busCmd
-    StatusCmd root mthreshold depth -> runStatus root (fromMaybe 900 mthreshold) depth
+    StatusCmd root depth -> runStatus root depth
     UsageCmd source -> case source of
       HermesSessionFile sessionFile ->
         readHermesUsage sessionFile >>= \case

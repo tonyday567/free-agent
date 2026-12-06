@@ -22,7 +22,7 @@ topics =
     ("bus", "file-log kernel, decoding, and lock witnesses", busTopic),
     ("bus-cli", "bus CLI status, thread reading, and post projections", cliBusTopic),
     ("bus-file", "tailLog draining and partial-line handling", busFileTopic),
-    ("heartbeat", "heartbeat files and legacy decoding", heartbeatTopic),
+    ("heartbeat", "pid-backed liveness and independent retirement", heartbeatTopic),
     ("cli", "backend interruption and tool-iteration ceiling classifiers", cliTopic),
     ("gateway", "gateway SSE frame decoding", gatewayTopic),
     ("refresh", "live JSON policy, composable requests, and session preservation", refreshTopic),

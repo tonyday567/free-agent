@@ -1,6 +1,5 @@
 {-# LANGUAGE ApplicativeDo #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE TypeApplications #-}
 
 -- | free-agent bus CLI.
 --
@@ -14,7 +13,7 @@
 --   detach [ROOT] NAME
 --   cursor [ROOT] get NAME
 --   cursor [ROOT] set NAME ID
---   status [ROOT] [--threshold SECS] [--depth 0|1|2]
+--   status [ROOT] [--depth 0|1|2]
 --
 -- @post@ is the only posting command: the content is @--post TEXT@ or piped on
 -- stdin with @--from@, and a whole post line on stdin is the JSON mode where
@@ -35,10 +34,10 @@
 -- form.
 --
 -- @--depth@ selects the cascade: 0 is a census, 1 adds seat rows, 2 adds
--- heartbeat, cursor, and last-post evidence. The depth is always an explicit
+-- pid, cursor, and last-post evidence. The depth is always an explicit
 -- flag; the api never guesses the consumer.
 --
--- @status@ reads one snapshot of heartbeats, pids, cursors, and the log:
+-- @status@ probes the pids in bus state and reads cursors and the log:
 -- circle membership, directed unread counts, and last-post anchors.
 module FreeAgent.Cli.Bus
   ( BusCommand (..),
@@ -59,7 +58,6 @@ where
 import Circuit.Parser.Framing (decodePendingPost, encodeRow)
 import Circuit.Parser.Json (decodeJson)
 import Circuit.Post (PendingPost, Post (..), deliversTo, pendingPost)
-import Control.Exception (IOException, try)
 import Control.Monad (forM_, unless, when)
 import Data.Foldable (traverse_)
 import Data.List (isPrefixOf, minimumBy, sort, sortOn)
@@ -71,12 +69,12 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
-import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
+import Data.Time (UTCTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import FreeAgent.Cli.Config (rootOpt)
 import FreeAgent.Protocol.Bus (postLocal, readLogStrict, readSince)
 import FreeAgent.Protocol.BusFile (Flow (Continue), Human (..), attachHuman, humanNames, readCursor, readCursorAll, readHuman, removeHuman, tailLog, writeCursor)
-import FreeAgent.Protocol.Heartbeat (HbState (..), Heartbeat, hbPath, hbText, readHeartbeat)
+import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)
 import Numeric.Natural (Natural)
 import Options.Applicative
 import System.Directory (doesFileExist, listDirectory)
@@ -84,9 +82,6 @@ import System.Environment (lookupEnv)
 import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO (hFlush, hIsTerminalDevice, stderr, stdin, stdout)
-import System.IO.Error (isDoesNotExistError, isPermissionError)
-import System.Posix.Signals (nullSignal, signalProcess)
-import System.Posix.Types (CPid)
 
 wirePost :: (UTCTime, Post Natural [] Text Text) -> Post Natural [] Text Text
 wirePost = snd
@@ -108,7 +103,7 @@ data BusCommand
   | RetireCommand FilePath Text
   | CursorGetCommand FilePath Text
   | CursorSetCommand FilePath Text Natural
-  | StatusCommand FilePath NominalDiffTime Depth
+  | StatusCommand FilePath Depth
   deriving (Show)
 
 -- ---------------------------------------------------------------------------
@@ -278,25 +273,8 @@ cursorCmd =
         <> command "set" (info (cursorSetCmd <**> helper) (progDesc "Set cursor"))
     )
 
-thresholdOpt :: Parser NominalDiffTime
-thresholdOpt =
-  option
-    (eitherReader readSeconds)
-    ( long "threshold"
-        <> short 't'
-        <> metavar "SECS"
-        <> value 900
-        <> showDefault
-        <> help "Seconds before an unverifiable heartbeat reads as non-fab"
-    )
-  where
-    readSeconds s =
-      case reads s of
-        [(n, "")] -> Right (fromInteger n :: NominalDiffTime)
-        _ -> Left ("expected a whole number of seconds, got: " ++ s)
-
 statusCmd :: Parser BusCommand
-statusCmd = StatusCommand <$> rootOpt <*> thresholdOpt <*> depthOpt (Depth 1)
+statusCmd = StatusCommand <$> rootOpt <*> depthOpt (Depth 1)
 
 busParser :: Parser BusCommand
 busParser =
@@ -307,7 +285,7 @@ busParser =
         <> command "inbox" (info (inboxCmd <**> helper) (progDesc "Print unread posts addressed to NAME; --mark-read advances .cursor-NAME to the last printed id"))
         <> command "attach" (info (attachCmd <**> helper) (progDesc "Record NAME as the human attached to this root (evidence only; changes no delivery or status path)"))
         <> command "detach" (info (detachCmd <**> helper) (progDesc "Remove NAME's attached-human marker (the cursor and unread mail are untouched)"))
-        <> command "retire" (info (retireCmd <**> helper) (progDesc "Write the dead marker to NAME's heartbeat: the seat joins the retired circle, its cursor, log and transcripts stay as evidence; no process is signalled"))
+        <> command "retire" (info (retireCmd <**> helper) (progDesc "Record NAME as retired without signalling its process; its pid, cursor, log and transcripts stay as evidence"))
         <> command "cursor" (info (cursorCmd <**> helper) (progDesc "Read or write agent cursor"))
         <> command "status" (info (statusCmd <**> helper) (progDesc "Unified seat census: circle counts, directed unread, and last-post anchors"))
     )
@@ -327,7 +305,7 @@ runBusCommand (DetachCommand root name) = runDetach root name
 runBusCommand (RetireCommand root name) = runRetire root name
 runBusCommand (CursorGetCommand root name) = runCursorGet root name
 runBusCommand (CursorSetCommand root name pid) = runCursorSet root name pid
-runBusCommand (StatusCommand root threshold depth) = runStatus root threshold depth
+runBusCommand (StatusCommand root depth) = runStatus root depth
 
 -- ---------------------------------------------------------------------------
 -- act: post
@@ -528,28 +506,14 @@ runDetach root name = do
         <> T.pack root'
     )
 
--- | Retire a seat: write the @dead@ marker to its heartbeat. The seat joins
--- the black retired circle in the next status; its cursor, log posts,
--- transcripts and the heartbeat file itself stay as evidence. No process is
--- signalled — a genuinely live seat's next heartbeat write overwrites the
--- marker, which is the honest outcome of a mistaken retirement. The pid
--- recorded is the seat's last known one, not the caller's.
+-- | Record retirement independently of process liveness. The pid, cursor, log
+-- posts and transcripts stay as evidence. No process is signalled; a later
+-- seat launch clears the marker.
 runRetire :: FilePath -> Text -> IO ()
 runRetire root name = do
   root' <- resolveRoot root
   requireBus root'
-  mhb <- readHeartbeat root' name
-  ts <- getCurrentTime
-  let mpid = case mhb of
-        Just (_, _, p) -> p
-        Nothing -> Nothing
-  TIO.writeFile
-    (hbPath root' name)
-    ( "dead "
-        <> T.pack (iso8601Show ts)
-        <> maybe "" (\p -> " " <> T.pack (show p)) mpid
-        <> "\n"
-    )
+  writeRetirement root' name
   TIO.putStrLn ("⚫ " <> name <> " retired on " <> T.pack root')
 
 data ThreadRoot = ResolvedRoot Natural | UnresolvedParent Natural
@@ -627,54 +591,25 @@ runCursorSet root name pid = writeCursor root name pid
 -- status
 -- ---------------------------------------------------------------------------
 
--- | An idle seat parks: 🟡 past this many seconds of silence. Below it
--- silence still reads as readiness; past it, as storage.
-idleParkedAfter :: NominalDiffTime
-idleParkedAfter = 3600
-
-pidAlive :: CPid -> IO (Maybe Bool)
-pidAlive pid = do
-  result <- try @IOException (signalProcess nullSignal pid)
-  pure $ case result of
-    Right () -> Just True
-    Left e
-      | isDoesNotExistError e -> Just False
-      | isPermissionError e -> Just True
-      | otherwise -> Nothing
-
-data SeatCircle = CircleWorking | CircleReady | CircleParked | CircleCrashed | CircleRetired | CircleNonFab
+data SeatCircle = CircleLive | CircleCrashed | CircleRetired | CircleNonFab
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 circleGlyph :: SeatCircle -> Text
 circleGlyph = \case
-  CircleWorking -> "🟣"
-  CircleReady -> "🟢"
-  CircleParked -> "🟡"
+  CircleLive -> "🟣"
   CircleCrashed -> "🔴"
   CircleRetired -> "⚫"
   CircleNonFab -> "⚪"
 
--- | Classify the current fab presence. White means non-fab: there is no
--- heartbeat, or a stale heartbeat has no process evidence. Explicit death is
--- retired, while a dead pid without that marker is crashed.
-seatCircle :: NominalDiffTime -> UTCTime -> Maybe Heartbeat -> IO SeatCircle
-seatCircle _ _ Nothing = pure CircleNonFab
-seatCircle _ _ (Just (Dead, _, _)) = pure CircleRetired
-seatCircle threshold now (Just (st, ts, mpid)) = do
-  alive <- maybe (pure Nothing) pidAlive mpid
-  let age = diffUTCTime now ts
-      stale = age > threshold
-      circle
-        | alive == Just False = CircleCrashed
-        | st == Working && alive == Just True = CircleWorking
-        | (st == Wake || st == Idle) && alive == Just True =
-            if age > idleParkedAfter then CircleParked else CircleReady
-        | stale = CircleNonFab
-        | otherwise = case st of
-            Wake -> CircleReady
-            Idle -> CircleReady
-            Working -> CircleWorking
-  pure circle
+-- | Classify fresh process evidence, with explicit retirement taking
+-- precedence. White means non-fab: no usable pid or an inconclusive probe.
+seatCircle :: Bool -> Maybe Heartbeat -> SeatCircle
+seatCircle retired _ | retired = CircleRetired
+seatCircle _ Nothing = CircleNonFab
+seatCircle _ (Just (Heartbeat _ alive)) = case alive of
+  Just True -> CircleLive
+  Just False -> CircleCrashed
+  Nothing -> CircleNonFab
 
 data StatusRow = StatusRow
   { statusName :: Text,
@@ -682,6 +617,7 @@ data StatusRow = StatusRow
     statusUnread :: Int,
     statusCursor :: Maybe Natural,
     statusHeartbeat :: Maybe Heartbeat,
+    statusRetired :: Bool,
     statusLast :: Maybe ((UTCTime, Post Natural [] Text Text))
   }
 
@@ -692,36 +628,39 @@ data StatusSnapshot = StatusSnapshot
 
 -- | Read the one status model: circle membership, directed unread mail, and
 -- last posts. A missing cursor has the same meaning as in 'runInbox': every
--- addressed post is unread. Reading status never advances a cursor.
-readStatus :: FilePath -> NominalDiffTime -> IO StatusSnapshot
-readStatus root threshold = do
+-- addressed post is unread. Reading status never advances a cursor or writes
+-- a heartbeat.
+readStatus :: FilePath -> IO StatusSnapshot
+readStatus root = do
   requireBus root
   posts <- loadPosts (root </> "log.jsonl")
-  now <- getCurrentTime
   entries <- listDirectory root
-  let cursorNames = sort [T.pack (drop (length (".cursor-" :: String)) e) | e <- entries, ".cursor-" `isPrefixOf` e]
-      hbNames = sort [T.pack (drop (length (".hb-" :: String)) e) | e <- entries, ".hb-" `isPrefixOf` e]
+  let cursorNames = namesWithPrefix ".cursor-"
+      pidNames = namesWithPrefix ".pid-"
+      retiredNames = namesWithPrefix ".retired-"
+      namesWithPrefix prefix = sort [T.pack (drop (length prefix) e) | e <- entries, prefix `isPrefixOf` e]
   humans <- humanNames root
-  rows <- traverse (statusRow now posts) ((Set.toList . Set.fromList) (hbNames ++ cursorNames ++ humans ++ participants posts))
+  rows <- traverse (statusRow posts) ((Set.toList . Set.fromList) (pidNames ++ retiredNames ++ cursorNames ++ humans ++ participants posts))
   pure
     StatusSnapshot
       { snapshotLast = listToMaybe (sortOn (Down . stamp . snd) posts),
         snapshotRows = rows
       }
   where
-    statusRow now posts n = do
+    statusRow posts n = do
       mcursor <- cursorIfExists n
       mhb <- readHeartbeat root n
-      circle <- seatCircle threshold now mhb
+      retired <- readRetirement root n
       let mailCursor = fromMaybe 0 mcursor
           unread = length [() | s <- posts, stamp (snd s) >= mailCursor, deliversTo (snd s) [n]]
       pure
         StatusRow
           { statusName = n,
-            statusCircle = circle,
+            statusCircle = seatCircle retired mhb,
             statusUnread = unread,
             statusCursor = mcursor,
             statusHeartbeat = mhb,
+            statusRetired = retired,
             statusLast = lastFor n posts
           }
 
@@ -779,21 +718,21 @@ statusLine row =
 statusEvidence :: StatusRow -> [Text]
 statusEvidence row =
   maybe [] heartbeatEvidence (statusHeartbeat row)
+    <> ["    retired: yes" | statusRetired row]
     <> ["    cursor: " <> maybe "—" (T.pack . show) (statusCursor row)]
     <> maybe [] (\s -> ["    log: " <> encodeRow s]) (statusLast row)
   where
-    heartbeatEvidence (st, ts, mpid) =
-      [ "    hb: "
-          <> hbText st
-          <> " "
-          <> T.pack (iso8601Show ts)
-          <> " pid="
-          <> maybe "legacy" (T.pack . show) mpid
-      ]
+    heartbeatEvidence (Heartbeat pid alive) =
+      ["    pid: " <> T.pack (show pid) <> " " <> liveness]
+      where
+        liveness = case alive of
+          Just True -> "live"
+          Just False -> "gone"
+          Nothing -> "unknown"
 
 -- | Print the unified status snapshot. Depth 0 is the census, depth 1 adds
--- seat rows, and depth 2 adds the heartbeat, cursor, and last-post evidence.
-runStatus :: FilePath -> NominalDiffTime -> Depth -> IO ()
-runStatus root threshold depth = do
-  snapshot <- readStatus root threshold
+-- seat rows, and depth 2 adds the pid, retirement, cursor, and last-post evidence.
+runStatus :: FilePath -> Depth -> IO ()
+runStatus root depth = do
+  snapshot <- readStatus root
   TIO.putStr (renderStatus depth snapshot)
