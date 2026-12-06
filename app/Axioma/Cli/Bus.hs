@@ -20,7 +20,7 @@ import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, getCurrentTime, parseTimeM)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyEdgeFlag, busParser, checkEdgeId, runBusCommand, runStatus, seatCircle, threadComponents)
-import FreeAgent.Protocol.Bus (postLocal, readFileStrict)
+import FreeAgent.Protocol.Bus (postLocal, readFileStrict, readLogStrict)
 import FreeAgent.Protocol.BusFile (readCursor, writeCursor)
 import FreeAgent.Protocol.Heartbeat (HbState (..), hbPath, readHeartbeat, writeHeartbeat)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
@@ -272,4 +272,17 @@ cliBusTopic verbosity = do
           && to (applyEdgeFlag [4, 5] jsonPost) == ["old"]
     removePathForcibly root
     pure (parseChecks <> [edgeCheck, deliveryCheck, validationCheck, untouchedCheck, audienceCheck])
-  pure (concat [decodeChecks, heartbeatChecks, statusChecks, threadChecks, flagChecks])
+  when (verbosity == Axioms) $ putStrLn "glyph payload is text"
+  glyphChecks <- do
+    root <- tempRoot "free-agent-glyph-text"
+    _ <- postLocal root (pendingPost ["runner"] ["seat"] "🛑")
+    stored <- readLogStrict (root </> "log.jsonl")
+    glyphCheck <- case map snd stored of
+      [p] ->
+        checkV verbosity "a bare glyph post is delivered as ordinary text" $
+          post p == "🛑" && to p == ["seat"] && deliversTo p ["seat"]
+      _ -> checkV verbosity "glyph fixture holds exactly one stored post" False
+    removePathForcibly root
+    pure [glyphCheck]
+
+  pure (concat [decodeChecks, heartbeatChecks, statusChecks, threadChecks, flagChecks, glyphChecks])

@@ -47,9 +47,8 @@ import FreeAgent.Cli.Config
     parseLlmConfig,
     swallowedSeatOption,
   )
-import FreeAgent.Protocol.Mark (Mark (StandDown), markGlyph)
 import FreeAgent.Protocol.Refresh (preserveForRefresh, refreshCadence, refreshDue, refreshExitCode, refreshRequestPath, writeRefreshRequest)
-import FreeAgent.Protocol.Runtime (Seat (..), runSeat)
+import FreeAgent.Protocol.Runtime (AfterTurn (..), Seat (..), runSeat)
 import Numeric.Natural (Natural)
 import Options.Applicative
 import Paths_free_agent (version)
@@ -326,22 +325,23 @@ runHermesAuto threshold rebootFile budget cfg = do
       backend = hermesBackend (hcModel cfg) (hcProvider cfg) (hcReasoning cfg) (hcYolo cfg) sessionFile
       automaticRefresh =
         case threshold of
-          Nothing -> pure []
+          Nothing -> pure (CarryOn [])
           Just limit ->
             readHermesUsage sessionFile >>= \case
               Left err -> do
                 hPutStrLn stderr ("refresh usage unavailable: " <> T.unpack err)
-                pure []
+                pure (CarryOn [])
               Right (_, tokens)
-                | not (refreshDue limit tokens) -> pure []
+                | not (refreshDue limit tokens) -> pure (CarryOn [])
                 | otherwise -> do
                     writeRefreshRequest root agentName tokens
-                    pure
-                      [ pendingPost
-                          [agentName]
-                          []
-                          (markGlyph StandDown <> "\nautomatic refresh at " <> T.pack (show tokens) <> " prompt tokens")
-                      ]
+                    pure $
+                      StopAfter
+                        [ pendingPost
+                            [agentName]
+                            []
+                            ("🔵 automatic refresh at " <> T.pack (show tokens) <> " prompt tokens")
+                        ]
       promptFor storedBatch = do
         isFirst <- readIORef firstDelivery
         writeIORef firstDelivery False
@@ -394,7 +394,7 @@ runKimi budget cfg = do
       promptFor = pure . ("\n\nUser messages:\n" <>) . renderMail
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  runSeat (Seat budget agentName names (kcRoot cfg) backend promptFor (pure []))
+  runSeat (Seat budget agentName names (kcRoot cfg) backend promptFor (pure (CarryOn [])))
 
 runDsh :: Int -> DshConfig -> IO ()
 runDsh budget cfg = do
@@ -406,7 +406,7 @@ runDsh budget cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack (dcDshPatch cfg)
   forM_ (dcDshModelPatch cfg) $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeat (Seat budget agentName names (dcRoot cfg) backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names (dcRoot cfg) backend (pure . renderMail) (pure (CarryOn [])))
 
 runDshAcp :: Int -> DshAcpConfig -> IO ()
 runDshAcp budget cfg = do
@@ -436,7 +436,7 @@ runDshAcp budget cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack basePatch
   forM_ modelPatch $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeat (Seat budget agentName names root backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names root backend (pure . renderMail) (pure (CarryOn [])))
 
 acpTurnMicros :: Int
 acpTurnMicros = 600_000_000
@@ -452,7 +452,7 @@ runAcp budget cfg = do
           acpTurnMicros
           framedPrompt
   TIO.putStrLn $ "   protocol: acp (" <> T.pack (acAcpCommand cfg) <> ")"
-  runSeat (Seat budget agentName names (acRoot cfg) backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names (acRoot cfg) backend (pure . renderMail) (pure (CarryOn [])))
 
 runLlm :: Int -> LlmConfig -> IO ()
 runLlm budget cfg = do
@@ -474,7 +474,7 @@ runLlm budget cfg = do
           backend = directHttpBackend bareCfg ""
       TIO.putStrLn $ "   base: " <> baseUrl bareCfg
       TIO.putStrLn $ "   model: " <> model bareCfg
-      runSeat (Seat budget agentName names (lcRoot cfg) backend (pure . renderMail) (pure []))
+      runSeat (Seat budget agentName names (lcRoot cfg) backend (pure . renderMail) (pure (CarryOn [])))
 
 runGateway :: Int -> GatewayCliConfig -> IO ()
 runGateway budget cfg = do
@@ -485,7 +485,7 @@ runGateway budget cfg = do
       gwCfg = defaultGatewayConfig {gwBaseUrl = gcwBaseUrl cfg, gwKeyEnv = gcwKeyEnv cfg, gwCwd = home </> "pit"}
       backend = gatewayBackend gwCfg framedPrompt
   TIO.putStrLn $ "   gateway: " <> gwBaseUrl gwCfg
-  runSeat (Seat budget agentName names (gcwRoot cfg) backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names (gcwRoot cfg) backend (pure . renderMail) (pure (CarryOn [])))
 
 runCommand :: Int -> CommandConfig -> IO ()
 runCommand budget cfg = do
@@ -502,4 +502,4 @@ runCommand budget cfg = do
           <> " came after `--`, so it is the command's argv and the seat never saw "
           <> (if length shadowed == 1 then "it." else "them.")
           <> " Put the seat's own flags before --cmd: `--delivery-budget 2 --cmd /bin/sh -- -c ...`"
-  runSeat (Seat budget agentName names (ccRoot cfg) backend (pure . renderMail) (pure []))
+  runSeat (Seat budget agentName names (ccRoot cfg) backend (pure . renderMail) (pure (CarryOn [])))

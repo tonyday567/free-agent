@@ -12,7 +12,6 @@ import Axioma.Cli.Bus (cliBusTopic)
 import Axioma.Protocol.Bus (busTopic)
 import Axioma.Protocol.BusFile (busFileTopic)
 import Axioma.Protocol.Heartbeat (heartbeatTopic)
-import Axioma.Protocol.Mark (markTopic)
 import Axioma.Protocol.Refresh (refreshTopic)
 import Circuit.Axioma.Test (Topics, runAxioma)
 
@@ -24,7 +23,6 @@ topics =
     ("bus-cli", "bus CLI status, thread reading, and post projections", cliBusTopic),
     ("bus-file", "tailLog draining and partial-line handling", busFileTopic),
     ("heartbeat", "heartbeat files and legacy decoding", heartbeatTopic),
-    ("mark", "the halt form (Y1): a status label is content, a bare first line is control", markTopic),
     ("cli", "backend interruption and tool-iteration ceiling classifiers", cliTopic),
     ("gateway", "gateway SSE frame decoding", gatewayTopic),
     ("refresh", "automatic same-name session refresh and durable handoff", refreshTopic),

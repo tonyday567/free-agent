@@ -2,9 +2,11 @@
 
 -- | The live seat runtime over one Backend session. The bus remains ground;
 -- clients supply events and evidence, while this loop owns explicit posts,
--- transcripts, transactions, cursors, heartbeats, and control marks.
+-- transcripts, transactions, cursors, and heartbeats. Post text controls
+-- nothing: a seat stops only when its typed 'AfterTurn' says so.
 module FreeAgent.Protocol.Runtime
   ( Seat (..),
+    AfterTurn (..),
     runSeat,
   )
 where
@@ -33,7 +35,6 @@ import FreeAgent.Protocol.BusFile
     writeTransaction,
   )
 import FreeAgent.Protocol.Heartbeat (HbState (..), writeHeartbeat)
-import FreeAgent.Protocol.Mark (Mark (..), controlMark, isEscalate, isHalt, markGlyph)
 import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, removeFile)
 import System.Environment (setEnv)
@@ -57,8 +58,15 @@ data Seat = Seat
     seatRoot :: FilePath,
     seatBackend :: Backend,
     seatPrompt :: [(UTCTime, Post Natural [] Text Text)] -> IO Text,
-    seatAfterCompleted :: IO [PendingPost Natural [] Text Text]
+    seatAfterCompleted :: IO AfterTurn
   }
+
+-- | What a seat asks for once a turn has settled: posts to publish, and
+-- whether the seat stops after publishing them. The decision is typed, so no
+-- word in a published payload can stop a seat.
+data AfterTurn
+  = CarryOn [PendingPost Natural [] Text Text]
+  | StopAfter [PendingPost Natural [] Text Text]
 
 -- | What disk already knows about an input batch. An active marker or a
 -- settled-turn row makes automatic crash recovery ambiguous: exactly-once
@@ -102,31 +110,16 @@ runSeat seat = do
             (newState, stored) <- commitStamper root (state, pending)
             writeIORef stamper newState
             pure stored
-          stopping stored = case controlMark (snd stored) of
-            Just mark -> isHalt mark || isEscalate mark
-            Nothing -> False
-          controlFlow stored = do
-            current <- readCursor root agentName
-            writeCursor root agentName (max current (stamp (snd stored) + 1))
-            pure Halt
-
           runBatch [] = pure Continue
-          runBatch (stored : rest)
-            | stopping stored = controlFlow stored
-            | otherwise = do
-                let (ordinary, remaining) = break stopping (stored : rest)
-                    deliverable = filter (notElem agentName . from . snd) ordinary
-                    batchCursor = stamp (snd (last ordinary)) + 1
-                current <- readCursor root agentName
-                let nextCursor = max current batchCursor
-                if null deliverable
-                  then do
-                    writeCursor root agentName nextCursor
-                    runBatch remaining
-                  else
-                    deliverBatch deliverable nextCursor >>= \case
-                      Continue -> runBatch remaining
-                      Halt -> pure Halt
+          runBatch (stored : rest) = do
+            let ordinary = stored : rest
+                deliverable = filter (notElem agentName . from . snd) ordinary
+                batchCursor = stamp (snd (last ordinary)) + 1
+            current <- readCursor root agentName
+            let nextCursor = max current batchCursor
+            if null deliverable
+              then writeCursor root agentName nextCursor >> pure Continue
+              else deliverBatch deliverable nextCursor
 
           deliverBatch storedBatch nextCursor = do
             prior <- readBatchFootprint root agentName (map (stamp . snd) storedBatch)
@@ -153,7 +146,7 @@ runSeat seat = do
 
               ambiguousBatch = do
                 TIO.putStrLn $ "🟡 " <> agentName <> " ambiguous recovery on posts " <> ids <> "; client not re-invoked"
-                _ <- notice $ markGlyph Escalate <> " ambiguous recovery on posts " <> ids <> "; prior output or turn evidence exists, so automatic replay is refused; reconcile the batch explicitly"
+                _ <- notice $ "🔴 ambiguous recovery on posts " <> ids <> "; prior output or turn evidence exists, so automatic replay is refused; reconcile the batch explicitly"
                 pure Halt
 
               attempt n sessionChoice = do
@@ -191,12 +184,15 @@ runSeat seat = do
                       _ -> clearActive
                     case outcome of
                       Completed _ -> do
-                        extra <- seatAfterCompleted seat
-                        published <- publish extra
+                        after <- seatAfterCompleted seat
+                        let (extra, verdict) = case after of
+                              CarryOn posts -> (posts, Continue)
+                              StopAfter posts -> (posts, Halt)
+                        _ <- publish extra
                         writeTransaction root agentName nextCursor
                         writeCursor root agentName nextCursor
                         writeIORef skips 0
-                        pure $ if any ((== Just StandDown) . controlMark . snd) published then Halt else Continue
+                        pure verdict
                       Cancelled _ -> pure Halt
                       Stale why _
                         | sessionChoice == AutomaticSession -> do
@@ -217,22 +213,22 @@ runSeat seat = do
 
               environmentFailed why = do
                 TIO.hPutStrLn stderr $ "🔴 " <> agentName <> " backend unavailable on posts " <> ids <> ": " <> T.take 400 why
-                _ <- notice $ markGlyph Escalate <> " backend unavailable on posts " <> ids <> ": " <> T.take 200 why <> "; no turn started and the cursor is unmoved"
+                _ <- notice $ "🔴 backend unavailable on posts " <> ids <> ": " <> T.take 200 why <> "; no turn started and the cursor is unmoved"
                 ioError (userError (T.unpack ("backend unavailable on posts " <> ids <> "; input left unsettled")))
 
               failedBatch why = do
                 TIO.hPutStrLn stderr $ "🔴 " <> agentName <> " backend failed on posts " <> ids <> ": " <> T.take 400 why
-                _ <- notice $ markGlyph Escalate <> " backend failed on posts " <> ids <> ": " <> T.take 200 why <> "; no automatic retry or skip; reconcile before restart"
+                _ <- notice $ "🔴 backend failed on posts " <> ids <> ": " <> T.take 200 why <> "; no automatic retry or skip; reconcile before restart"
                 ioError (userError (T.unpack ("backend failed on posts " <> ids <> "; input left unsettled")))
 
               interruptedBatch why = do
                 TIO.putStrLn $ "🔴 " <> agentName <> " interrupted on posts " <> ids <> "; input left unsettled: " <> T.take 400 why
-                _ <- notice $ markGlyph Escalate <> " interrupted on posts " <> ids <> ": " <> T.take 200 why <> "; no automatic replay and the cursor is unmoved"
+                _ <- notice $ "🔴 interrupted on posts " <> ids <> ": " <> T.take 200 why <> "; no automatic replay and the cursor is unmoved"
                 pure Halt
 
               terminalBatch kind why = do
                 TIO.putStrLn $ "🔴 " <> agentName <> " " <> kind <> " on posts " <> ids <> "; committed without replay: " <> T.take 400 why
-                _ <- notice $ markGlyph Escalate <> " " <> kind <> " on posts " <> ids <> ": " <> T.take 200 why <> "; batch closed as a terminal decision without replay"
+                _ <- notice $ "🔴 " <> kind <> " on posts " <> ids <> ": " <> T.take 200 why <> "; batch closed as a terminal decision without replay"
                 commitSkip
 
               commitSkip = do

@@ -16,11 +16,10 @@
 --
 -- = Stream marks
 --
--- The boundary grammar of a process stream is a type, 'ProcMarks' — the
--- level-0 grammar of 'FreeAgent.Protocol.Mark' surfaced at the process boundary.
--- A mark announces the end of a frame; everything before it is the payload.
--- 'splitFrame' is the stateless parse of the mark machine: the byte buffer
--- is the whole state.
+-- The boundary grammar of a process stream is a type, 'ProcMarks': the
+-- stream's own frame grammar, unrelated to any post payload. A mark announces
+-- the end of a frame; everything before it is the payload. 'splitFrame' is the
+-- stateless parse of the mark machine: the byte buffer is the whole state.
 --
 -- A pump thread per output handle frames the raw stream and closes each
 -- payload into an internal FIFO.  The emit ends are the queue read legs: an
@@ -280,12 +279,12 @@ openStdPorts encode decode cfg = trace (Lift (K step))
             hSetBuffering stdoutH NoBuffering
             hSetBuffering stderrH NoBuffering
 
-            -- Mark-carrying stdout uses the linear (empty-residual) mediator so
-            -- halt marks are preserved in order — now over 'Frame', so the
+            -- Framed stdout uses the linear (empty-residual) mediator so
+            -- frame ends are preserved in order — now over 'Frame', so the
             -- terminal frame cannot be dropped either.  Diagnostic stderr uses a
             -- bounded weakening mediator: old diagnostics may be dropped when
             -- the reader falls behind, but the process dialogue must never lose
-            -- a halt.
+            -- a frame end.
             qOut <- openFIFO :: IO (Poles () (K IO) (Frame a) (Frame a))
             qErr <- openNewest 100 :: IO (Poles () (K IO) (Frame a) (Frame a))
             outTid <- forkIO (pumpFrames (procMarks cfg) decode stdoutH ph (sink qOut))
