@@ -73,8 +73,7 @@ maxConsecutiveSkips :: Int
 maxConsecutiveSkips = 3
 
 data Seat = Seat
-  { seatBudget :: Int,
-    seatName :: Text,
+  { seatName :: Text,
     seatNames :: [Text],
     seatRoot :: FilePath,
     seatBackend :: Backend,
@@ -129,7 +128,6 @@ runSeatResult seat = do
       pid <- getProcessID
       TIO.putStrLn $ "🟢 free-agent seat starting: " <> T.intercalate "," names <> " (pid=" <> T.pack (show pid) <> ")"
       TIO.putStrLn $ "   root: " <> T.pack root
-      budget <- newIORef (max 0 (seatBudget seat))
       skips <- newIORef (0 :: Int)
       stamper <- initialiseStamper root >>= newIORef
       requested <- newIORef Nothing
@@ -180,23 +178,16 @@ runSeatResult seat = do
                 pure Halt
 
               attempt n sessionChoice = do
-                remaining <- readIORef budget
-                if remaining <= 0
-                  then do
-                    TIO.putStrLn $ "delivery budget exhausted for " <> agentName <> " on batch through post " <> T.pack (show (nextCursor - 1))
-                    pure Halt
+                prompt <- seatPrompt seat Nothing storedBatch
+                started <- getCurrentTime
+                claimed <- claimActiveBatch root agentName batchIds
+                if not claimed
+                  then ambiguousBatch
                   else do
-                    writeIORef budget (remaining - 1)
-                    prompt <- seatPrompt seat Nothing storedBatch
-                    started <- getCurrentTime
-                    claimed <- claimActiveBatch root agentName batchIds
-                    if not claimed
-                      then ambiguousBatch
-                      else do
-                        accepted <- sendSession session (BackendRequest prompt sessionChoice)
-                        case accepted of
-                          Left err -> clearActive >> environmentFailed ("send refused: " <> T.pack (show err))
-                          Right () -> drain n sessionChoice started
+                    accepted <- sendSession session (BackendRequest prompt sessionChoice)
+                    case accepted of
+                      Left err -> clearActive >> environmentFailed ("send refused: " <> T.pack (show err))
+                      Right () -> drain n sessionChoice started
 
               drain n sessionChoice started = do
                 event <- nextEvent session

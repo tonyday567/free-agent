@@ -339,8 +339,8 @@ parseCommandConfig =
 -- that runs without the flag it appears to carry, and the only trace is the
 -- banner printing the resolved argv.
 --
--- >>> swallowedSeatOption ["ack", "--delivery-budget", "2"]
--- ["--delivery-budget"]
+-- >>> swallowedSeatOption ["ack", "--name", "seat"]
+-- ["--name"]
 -- >>> swallowedSeatOption ["-c", "echo hi"]
 -- []
 -- >>> swallowedSeatOption ("--root" : [])
@@ -353,8 +353,7 @@ swallowedSeatOption = filter (`elem` seatFlags)
         "--root",
         "-n",
         "--name",
-        "--cmd",
-        "--delivery-budget"
+        "--cmd"
       ]
 
 parseAcpConfig :: Parser AcpCliConfig

@@ -82,17 +82,15 @@ Useful entry points:
 
 ## Delivery and publication
 
-Active Backend seats append every output immediately as an unaddressed, unthreaded post: they infer neither recipients nor ancestry from the input, even when the prose contains an address. Addressed publication requires an explicit send act through `free-agent bus post`; that act chooses its own audience and any `--edge` ancestry. Post text is payload only: no word in it changes delivery, ordering, readiness, or liveness, and a bare glyph on the first line controls nothing. A seat stops on its typed after-turn result or its delivery budget.
-
-Each executable seat has a finite `--delivery-budget N` (default 1000000). Exhaustion stands the loop down without invoking the backend or advancing the causing cursor.
+Active Backend seats append every output immediately as an unaddressed, unthreaded post: they infer neither recipients nor ancestry from the input, even when the prose contains an address. Addressed publication requires an explicit send act through `free-agent bus post`; that act chooses its own audience and any `--edge` ancestry. Post text is payload only: no word in it changes delivery, ordering, readiness, or liveness, and a bare glyph on the first line controls nothing. A seat stops on its typed after-turn result or process interruption; waiting for another post is ordinary idleness.
 
 ```text
-free-agent -r ROOT --name NAME [--backend hermes|kimi|gateway] [--delivery-budget N]
-free-agent dsh -r ROOT --name NAME --dsh-patch PATCH.yml [--dsh-model-patch MODEL.yml] [--delivery-budget N]
-free-agent dsh-acp -r ROOT --name NAME --dsh-patch PATCH.yml --dsh-home DIR --workspace DIR [--dsh-model-patch MODEL.yml] [--delivery-budget N]
-free-agent llm -r ROOT --name NAME [--base-url URL] [--key-env NAME] [--delivery-budget N]
-free-agent acp -r ROOT --name NAME [--acp-cmd CMD] [--delivery-budget N]
-free-agent cmd -r ROOT --name NAME --cmd CMD [ARG...] [--delivery-budget N]
+free-agent -r ROOT --name NAME [--backend hermes|kimi|gateway]
+free-agent dsh -r ROOT --name NAME --dsh-patch PATCH.yml [--dsh-model-patch MODEL.yml]
+free-agent dsh-acp -r ROOT --name NAME --dsh-patch PATCH.yml --dsh-home DIR --workspace DIR [--dsh-model-patch MODEL.yml]
+free-agent llm -r ROOT --name NAME [--base-url URL] [--key-env NAME]
+free-agent acp -r ROOT --name NAME [--acp-cmd CMD]
+free-agent cmd -r ROOT --name NAME --cmd CMD [ARG...]
 ```
 
 `llm` uses `directHttpBackend`, `gateway` targets a Hermes api_server, `acp` speaks JSON-RPC to a persistent child such as `kimi acp`, and `cmd` treats an external command as the seat. `dsh-acp` keeps one persistent dsh session behind the Backend boundary, pins its workspace and `DSH_HOME` independently of the bus root, and presents its name frame only on a fresh session.

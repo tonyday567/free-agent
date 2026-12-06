@@ -61,11 +61,11 @@ import System.IO (stderr)
 -- ---------------------------------------------------------------------------
 
 data Command
-  = AgentCmd Int BackendConfig
+  = AgentCmd BackendConfig
   | BusCmd BusCommand
   | StatusCmd FilePath Depth
   | UsageCmd HermesUsageSource
-  | RefreshCmd Int HermesConfig
+  | RefreshCmd HermesConfig
   deriving (Show)
 
 data HermesUsageSource
@@ -116,22 +116,10 @@ toGatewayConfig h =
       gcwKeyEnv = gwKeyEnv defaultGatewayConfig
     }
 
-deliveryBudgetOpt :: Parser Int
-deliveryBudgetOpt =
-  option
-    auto
-    ( long "delivery-budget"
-        <> metavar "N"
-        <> value 1_000_000
-        <> showDefault
-        <> help "Maximum backend deliveries before this seat stands down"
-    )
-
 defaultAgentParser :: Parser Command
 defaultAgentParser =
   AgentCmd
-    <$> deliveryBudgetOpt
-    <*> ((\tag cfg -> mkBackend tag cfg) <$> backendFlag <*> parseHermesConfig)
+    <$> (mkBackend <$> backendFlag <*> parseHermesConfig)
   where
     mkBackend HermesTag cfg = BackendHermes cfg
     mkBackend KimiTag cfg = BackendKimi (toKimiConfig cfg)
@@ -145,11 +133,11 @@ commandParser :: Parser Command
 commandParser =
   subparser
     ( command "bus" (info (BusCmd <$> busParser <**> helper) (progDesc "Bus subcommands"))
-        <> command "llm" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendLlm <$> parseLlmConfig) <**> helper) (progDesc "Direct API seat"))
-        <> command "cmd" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendCommand <$> parseCommandConfig) <**> helper) (progDesc "External-command seat"))
-        <> command "dsh" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendDsh <$> parseDshConfig) <**> helper) (progDesc "DSH seat"))
-        <> command "dsh-acp" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendDshAcp <$> parseDshAcpConfig) <**> helper) (progDesc "Persistent DSH ACP seat"))
-        <> command "acp" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendAcp <$> parseAcpConfig) <**> helper) (progDesc "ACP seat (persistent repl)"))
+        <> command "llm" (info (AgentCmd . BackendLlm <$> parseLlmConfig <**> helper) (progDesc "Direct API seat"))
+        <> command "cmd" (info (AgentCmd . BackendCommand <$> parseCommandConfig <**> helper) (progDesc "External-command seat"))
+        <> command "dsh" (info (AgentCmd . BackendDsh <$> parseDshConfig <**> helper) (progDesc "DSH seat"))
+        <> command "dsh-acp" (info (AgentCmd . BackendDshAcp <$> parseDshAcpConfig <**> helper) (progDesc "Persistent DSH ACP seat"))
+        <> command "acp" (info (AgentCmd . BackendAcp <$> parseAcpConfig <**> helper) (progDesc "ACP seat (persistent repl)"))
         <> command "status" (info (StatusCmd <$> rootOpt <*> depthOpt (Depth 1) <**> helper) (progDesc "Unified bus seat census"))
         <> command
           "usage"
@@ -166,7 +154,7 @@ commandParser =
         <> command
           "refresh"
           ( info
-              (RefreshCmd <$> deliveryBudgetOpt <*> parseHermesConfig <**> helper)
+              (RefreshCmd <$> parseHermesConfig <**> helper)
               (progDesc "Run a Hermes seat with live refresh.json policy")
           )
     )
@@ -221,7 +209,7 @@ main :: IO ()
 main = do
   cmd <- execParser opts
   case cmd of
-    AgentCmd budget backend -> runBackend budget backend
+    AgentCmd backend -> runBackend backend
     BusCmd busCmd -> runBusCommand busCmd
     StatusCmd root depth -> runStatus root depth
     UsageCmd source -> case source of
@@ -233,17 +221,17 @@ main = do
         readUsageIdentity usageFile >>= \case
           Left err -> TIO.putStrLn ("🔴 " <> err) >> exitFailure
           Right identity -> TIO.putStr (renderUsageIdentity identity)
-    RefreshCmd budget cfg -> runHermesRefresh budget cfg
+    RefreshCmd cfg -> runHermesRefresh cfg
 
-runBackend :: Int -> BackendConfig -> IO ()
-runBackend budget (BackendHermes cfg) = runHermes budget cfg
-runBackend budget (BackendKimi cfg) = runKimi budget cfg
-runBackend budget (BackendDsh cfg) = runDsh budget cfg
-runBackend budget (BackendDshAcp cfg) = runDshAcp budget cfg
-runBackend budget (BackendAcp cfg) = runAcp budget cfg
-runBackend budget (BackendLlm cfg) = runLlm budget cfg
-runBackend budget (BackendCommand cfg) = runCommand budget cfg
-runBackend budget (BackendGateway cfg) = runGateway budget cfg
+runBackend :: BackendConfig -> IO ()
+runBackend (BackendHermes cfg) = runHermes cfg
+runBackend (BackendKimi cfg) = runKimi cfg
+runBackend (BackendDsh cfg) = runDsh cfg
+runBackend (BackendDshAcp cfg) = runDshAcp cfg
+runBackend (BackendAcp cfg) = runAcp cfg
+runBackend (BackendLlm cfg) = runLlm cfg
+runBackend (BackendCommand cfg) = runCommand cfg
+runBackend (BackendGateway cfg) = runGateway cfg
 
 -- ---------------------------------------------------------------------------
 -- Shared seat configuration
@@ -265,16 +253,16 @@ decoratePost (ts, Post identity authors routes edges content) =
 renderMail :: [(UTCTime, Post Natural [] Text Text)] -> Text
 renderMail = T.intercalate "\n\n" . map (post . snd . decoratePost)
 
-runHermes :: Int -> HermesConfig -> IO ()
+runHermes :: HermesConfig -> IO ()
 runHermes = runHermesRefresh
 
-runHermesRefresh :: Int -> HermesConfig -> IO ()
-runHermesRefresh budget cfg = do
-  (seat, sessionFile) <- hermesSeat budget cfg
+runHermesRefresh :: HermesConfig -> IO ()
+runHermesRefresh cfg = do
+  (seat, sessionFile) <- hermesSeat cfg
   runRefreshedSeat (RebootConfig sessionFile) seat
 
-hermesSeat :: Int -> HermesConfig -> IO (Seat, FilePath)
-hermesSeat budget cfg = do
+hermesSeat :: HermesConfig -> IO (Seat, FilePath)
+hermesSeat cfg = do
   let names = hcNames cfg
       agentName = agentNameOf names
       root = hcRoot cfg
@@ -285,10 +273,10 @@ hermesSeat budget cfg = do
         pure (framedPrompt <> fromMaybe "" handoff <> "\n\nUser messages:\n" <> renderMail storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  pure (Seat budget agentName names root backend promptFor (const (pure (CarryOn []))), sessionFile)
+  pure (Seat agentName names root backend promptFor (const (pure (CarryOn []))), sessionFile)
 
-runKimi :: Int -> KimiConfig -> IO ()
-runKimi budget cfg = do
+runKimi :: KimiConfig -> IO ()
+runKimi cfg = do
   let names = kcNames cfg
       agentName = agentNameOf names
       sessionFile = fromMaybe (defaultSessionFile (kcRoot cfg) names) (kcSessionFile cfg)
@@ -296,10 +284,10 @@ runKimi budget cfg = do
       promptFor _ = pure . ("\n\nUser messages:\n" <>) . renderMail
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  runSeat (Seat budget agentName names (kcRoot cfg) backend promptFor (const (pure (CarryOn []))))
+  runSeat (Seat agentName names (kcRoot cfg) backend promptFor (const (pure (CarryOn []))))
 
-runDsh :: Int -> DshConfig -> IO ()
-runDsh budget cfg = do
+runDsh :: DshConfig -> IO ()
+runDsh cfg = do
   let names = dcNames cfg
       agentName = agentNameOf names
       sessionPath = dcRoot cfg </> ".transcripts" </> T.unpack agentName <> ".sid"
@@ -308,10 +296,10 @@ runDsh budget cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack (dcDshPatch cfg)
   forM_ (dcDshModelPatch cfg) $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeat (Seat budget agentName names (dcRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
+  runSeat (Seat agentName names (dcRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
 
-runDshAcp :: Int -> DshAcpConfig -> IO ()
-runDshAcp budget cfg = do
+runDshAcp :: DshAcpConfig -> IO ()
+runDshAcp cfg = do
   root <- makeAbsolute (dacRoot cfg)
   workspace <- makeAbsolute (dacWorkspace cfg)
   dshHome <- makeAbsolute (dacDshHome cfg)
@@ -338,13 +326,13 @@ runDshAcp budget cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack basePatch
   forM_ modelPatch $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeat (Seat budget agentName names root backend (const (pure . renderMail)) (const (pure (CarryOn []))))
+  runSeat (Seat agentName names root backend (const (pure . renderMail)) (const (pure (CarryOn []))))
 
 acpTurnMicros :: Int
 acpTurnMicros = 600_000_000
 
-runAcp :: Int -> AcpCliConfig -> IO ()
-runAcp budget cfg = do
+runAcp :: AcpCliConfig -> IO ()
+runAcp cfg = do
   let names = acNames cfg
       agentName = agentNameOf names
       framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
@@ -354,10 +342,10 @@ runAcp budget cfg = do
           acpTurnMicros
           framedPrompt
   TIO.putStrLn $ "   protocol: acp (" <> T.pack (acAcpCommand cfg) <> ")"
-  runSeat (Seat budget agentName names (acRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
+  runSeat (Seat agentName names (acRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
 
-runLlm :: Int -> LlmConfig -> IO ()
-runLlm budget cfg = do
+runLlm :: LlmConfig -> IO ()
+runLlm cfg = do
   key <- lookupEnv (lcKeyEnv cfg)
   case key of
     Nothing -> do
@@ -376,10 +364,10 @@ runLlm budget cfg = do
           backend = directHttpBackend bareCfg ""
       TIO.putStrLn $ "   base: " <> baseUrl bareCfg
       TIO.putStrLn $ "   model: " <> model bareCfg
-      runSeat (Seat budget agentName names (lcRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
+      runSeat (Seat agentName names (lcRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
 
-runGateway :: Int -> GatewayCliConfig -> IO ()
-runGateway budget cfg = do
+runGateway :: GatewayCliConfig -> IO ()
+runGateway cfg = do
   home <- getHomeDirectory
   let names = gcwNames cfg
       agentName = agentNameOf names
@@ -387,10 +375,10 @@ runGateway budget cfg = do
       gwCfg = defaultGatewayConfig {gwBaseUrl = gcwBaseUrl cfg, gwKeyEnv = gcwKeyEnv cfg, gwCwd = home </> "pit"}
       backend = gatewayBackend gwCfg framedPrompt
   TIO.putStrLn $ "   gateway: " <> gwBaseUrl gwCfg
-  runSeat (Seat budget agentName names (gcwRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
+  runSeat (Seat agentName names (gcwRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
 
-runCommand :: Int -> CommandConfig -> IO ()
-runCommand budget cfg = do
+runCommand :: CommandConfig -> IO ()
+runCommand cfg = do
   let names = ccNames cfg
       agentName = agentNameOf names
       backend = commandBackend (ccCmd cfg) (ccArgs cfg)
@@ -403,5 +391,5 @@ runCommand budget cfg = do
           <> T.intercalate ", " (map T.pack shadowed)
           <> " came after `--`, so it is the command's argv and the seat never saw "
           <> (if length shadowed == 1 then "it." else "them.")
-          <> " Put the seat's own flags before --cmd: `--delivery-budget 2 --cmd /bin/sh -- -c ...`"
-  runSeat (Seat budget agentName names (ccRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
+          <> " Put the seat's own flags before --cmd: `--root bus/ --cmd /bin/sh -- -c ...`"
+  runSeat (Seat agentName names (ccRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
