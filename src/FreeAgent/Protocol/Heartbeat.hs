@@ -33,7 +33,6 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
-import FreeAgent.Protocol (Name)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import System.Posix.Process (getProcessID)
@@ -64,19 +63,19 @@ hbText = \case
   Dead -> "dead"
 
 -- | Path to a seat's heartbeat file.
-hbPath :: FilePath -> Name -> FilePath
+hbPath :: FilePath -> Text -> FilePath
 hbPath root name = root </> (".hb-" <> T.unpack name)
 
 -- | Write the heartbeat for a seat. Truncating write: the reader tolerates
 -- a torn line as 'Nothing'.
-writeHeartbeat :: FilePath -> Name -> HbState -> IO ()
+writeHeartbeat :: FilePath -> Text -> HbState -> IO ()
 writeHeartbeat root name st = do
   ts <- getCurrentTime
   pid <- getProcessID
   TIO.writeFile (hbPath root name) (hbText st <> " " <> T.pack (iso8601Show ts) <> " " <> T.pack (show pid) <> "\n")
 
 -- | Read a seat's heartbeat, if the file exists and parses.
-readHeartbeat :: FilePath -> Name -> IO (Maybe Heartbeat)
+readHeartbeat :: FilePath -> Text -> IO (Maybe Heartbeat)
 readHeartbeat root name = do
   let path = hbPath root name
   exists <- doesFileExist path

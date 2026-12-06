@@ -19,10 +19,8 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
-import FreeAgent.Agent (Name)
 import FreeAgent.Backend
 import FreeAgent.Backend.Cli (TranscriptOutcome (..), TranscriptRecord (..), encodeTranscriptLine)
-import FreeAgent.Protocol (defaultProtocol, isSuppressedReply)
 import FreeAgent.Protocol.Bus (commitStamper, initialiseStamper, readFileStrict, readLogStrict)
 import FreeAgent.Protocol.BusFile
   ( Flow (..),
@@ -54,8 +52,8 @@ maxConsecutiveSkips = 3
 
 data Seat = Seat
   { seatBudget :: Int,
-    seatName :: Name,
-    seatNames :: [Name],
+    seatName :: Text,
+    seatNames :: [Text],
     seatRoot :: FilePath,
     seatBackend :: Backend,
     seatPrompt :: [(UTCTime, Post Natural [] Text Text)] -> IO Text,
@@ -212,11 +210,7 @@ runSeat seat = do
 
               clearActive = removeFile (activeBatchPath root agentName)
 
-              publish posts =
-                forM (filter keep posts) $ \pending ->
-                  appendPost pending
-                where
-                  keep pending = not (isSuppressedReply defaultProtocol (post (pending nextCursor)))
+              publish posts = forM posts appendPost
 
               recordTranscript n outcome started ended =
                 appendBackendTranscript transcript (stamp (snd (last storedBatch))) started ended (Just n) outcome
@@ -341,7 +335,7 @@ renderFootprint footprint =
 -- | Claim one same-name active batch atomically. A competing process that
 -- loses exclusive creation must take the ambiguity path; it never waits for
 -- the winner to clear the marker and then invokes the input itself.
-claimActiveBatch :: FilePath -> Name -> [Natural] -> IO Bool
+claimActiveBatch :: FilePath -> Text -> [Natural] -> IO Bool
 claimActiveBatch root agentName batchIds = do
   let path = activeBatchPath root agentName
   created <-
@@ -358,7 +352,7 @@ claimActiveBatch root agentName batchIds = do
       | isAlreadyExistsError err -> pure False
       | otherwise -> throwIO err
 
-activeBatchPath :: FilePath -> Name -> FilePath
+activeBatchPath :: FilePath -> Text -> FilePath
 activeBatchPath root agentName = root </> (".active-" <> T.unpack agentName)
 
 -- | Clear an active marker only when the committed transaction covers every
@@ -366,7 +360,7 @@ activeBatchPath root agentName = root </> (".active-" <> T.unpack agentName)
 -- before removing its marker, so a crash in that last window otherwise blocks
 -- every later batch at exclusive claim. Missing, malformed, newer, and
 -- uncommitted markers stay intact for the ordinary ambiguity guard.
-recoverCommittedActive :: FilePath -> Name -> IO ()
+recoverCommittedActive :: FilePath -> Text -> IO ()
 recoverCommittedActive root agentName = do
   completed <- readTransaction root agentName
   let path = activeBatchPath root agentName
@@ -382,7 +376,7 @@ recoverCommittedActive root agentName = do
               pure ()
         _ -> pure ()
 
-readBatchFootprint :: FilePath -> Name -> [Natural] -> IO BatchFootprint
+readBatchFootprint :: FilePath -> Text -> [Natural] -> IO BatchFootprint
 readBatchFootprint root agentName ids = do
   published <- readPublished
   transcript <- readTranscript

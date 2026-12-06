@@ -24,7 +24,6 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (NominalDiffTime, UTCTime, getCurrentTime)
 import Data.Version (showVersion)
-import FreeAgent.Agent (Name)
 import FreeAgent.Backend (BareConfig (..), acpBackend, commandBackend, defaultBareConfig, directHttpBackend, dshAcpBackend, dshBackend, gatewayBackend, hermesBackend, kimiBackend)
 import FreeAgent.Backend.Acp (AcpConfig (..), defaultAcpConfig)
 import FreeAgent.Backend.Gateway (GatewayConfig (..), defaultGatewayConfig)
@@ -48,7 +47,6 @@ import FreeAgent.Cli.Config
     parseLlmConfig,
     swallowedSeatOption,
   )
-import FreeAgent.Protocol (defaultProtocol, protocolSummary)
 import FreeAgent.Protocol.Mark (Mark (StandDown), markGlyph)
 import FreeAgent.Protocol.Refresh (preserveForRefresh, refreshCadence, refreshDue, refreshExitCode, refreshRequestPath, writeRefreshRequest)
 import FreeAgent.Protocol.Runtime (Seat (..), runSeat)
@@ -173,7 +171,7 @@ defaultAgentParser =
 commandParser :: Parser Command
 commandParser =
   subparser
-    ( command "bus" (info (BusCmd <$> busParser defaultProtocol <**> helper) (progDesc "Bus subcommands"))
+    ( command "bus" (info (BusCmd <$> busParser <**> helper) (progDesc "Bus subcommands"))
         <> command "llm" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendLlm <$> parseLlmConfig) <**> helper) (progDesc "Direct API seat"))
         <> command "cmd" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendCommand <$> parseCommandConfig) <**> helper) (progDesc "External-command seat"))
         <> command "dsh" (info (AgentCmd <$> deliveryBudgetOpt <*> (BackendDsh <$> parseDshConfig) <**> helper) (progDesc "DSH seat"))
@@ -248,7 +246,7 @@ opts =
     ( fullDesc
         <> progDesc "Unified free-agent CLI"
         <> header "free-agent - bus, seats, and status"
-        <> footer (T.unpack (protocolSummary defaultProtocol))
+        <> footer "Post content is plain text: recipients are the --to names, ancestry is --edge."
     )
 
 versionOption :: Parser (a -> a)
@@ -269,7 +267,7 @@ main = do
   cmd <- execParser opts
   case cmd of
     AgentCmd budget backend -> runBackend budget backend
-    BusCmd busCmd -> runBusCommand defaultProtocol busCmd
+    BusCmd busCmd -> runBusCommand busCmd
     StatusCmd root mthreshold depth -> runStatus root (fromMaybe 900 mthreshold) depth
     UsageCmd source -> case source of
       HermesSessionFile sessionFile ->
@@ -297,11 +295,11 @@ runBackend budget (BackendGateway cfg) = runGateway budget cfg
 -- Shared seat configuration
 -- ---------------------------------------------------------------------------
 
-agentNameOf :: [Name] -> Text
+agentNameOf :: [Text] -> Text
 agentNameOf [] = "agent"
 agentNameOf (n : _) = n
 
-defaultSessionFile :: FilePath -> [Name] -> FilePath
+defaultSessionFile :: FilePath -> [Text] -> FilePath
 defaultSessionFile root names = root </> ".sessions" </> T.unpack (agentNameOf names) <> ".sid"
 
 decoratePost :: (UTCTime, Post Natural [] Text Text) -> (UTCTime, Post Natural [] Text Text)

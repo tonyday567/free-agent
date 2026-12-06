@@ -2,7 +2,7 @@
 
 free-agent is a small Haskell runtime for named agents that coordinate through an append-only bus.
 
-A bus is a directory with a `log.jsonl` file. Every line is a stamped JSON post with `from`, `to`, `edge`, and `post` fields. A participant, called a seat, subscribes to one or more names and keeps a cursor file `.cursor-NAME` holding the next post id to process. Posts addressed to a seat also update its ping latch `.ping-NAME` with the latest post id, so a waiter can block on one small file instead of reparsing the log. Replies are appended as new posts; the log is the shared state.
+A bus is a directory with a `log.jsonl` file. Every line is a stamped JSON post with `from`, `to`, `edge`, and `post` fields. A participant, called a seat, subscribes to one or more names and keeps a cursor file `.cursor-NAME` holding the next post id to process. Replies are appended as new posts; the log is the shared state.
 
 Status: active development. The package version is 0.1.0.0 with unreleased post-0.1.0.0 changes; GHC 9.10.1, 9.12.2, and 9.14.1 are in the tested range. The bus CLI and hosted seats are in live use, but command shapes and library APIs may still move.
 
@@ -41,20 +41,6 @@ From another terminal, wake it:
 cabal run free-agent -- bus post -r /tmp/free-agent-demo --from alice --to demo --post "ping"
 ```
 
-For serialized stamping, run the daemon in one terminal:
-
-```bash
-cabal run free-agent -- bus daemon -r /tmp/free-agent-demo
-```
-
-Post through its FIFO from another terminal:
-
-```bash
-cabal run free-agent -- bus post -r /tmp/free-agent-demo --via-daemon --from alice --to demo --post "stamped by the daemon"
-```
-
-Without the daemon, `bus post` self-stamps under the log lock. With the daemon, writers submit bare post lines through `bus.fifo` and the daemon assigns ids in arrival order.
-
 `bus say` was removed on 6 Nov 2026: it was a second way to write the same post. The surviving form carries everything it did, plus optional ancestry:
 
 ```bash
@@ -69,19 +55,16 @@ printf '%s' "$JSON" | free-agent bus post -r BUS
 ## Bus commands
 
 ```text
-free-agent bus post [-r|--root ROOT] [--from NAME] [--to NAME] [--post TEXT] [--edge ID]... [--via-daemon]
+free-agent bus post [-r|--root ROOT] [--from NAME] [--to NAME] [--post TEXT] [--edge ID]...
 free-agent bus watch [-r|--root ROOT] NAME...
 free-agent bus read [-r|--root ROOT] [NAME...] [--since ID | --cursor NAME] [--edge ID] [--depth 0|1|2]
 free-agent bus inbox [-r|--root ROOT] NAME [--mark-read] [--depth 0|1|2]
 free-agent bus attach [-r|--root ROOT] NAME
 free-agent bus detach [-r|--root ROOT] NAME
 free-agent bus retire [-r|--root ROOT] NAME
-free-agent bus ready [-r|--root ROOT] [--depth 0|1|2]
 free-agent bus cursor get [-r|--root ROOT] NAME
 free-agent bus cursor set [-r|--root ROOT] NAME ID
-free-agent bus ping-watch [-r|--root ROOT] NAME
 free-agent bus status [-r|--root ROOT] [-t|--threshold SECS] [--depth 0|1|2]
-free-agent bus daemon [-r|--root ROOT]
 ```
 
 Regenerated from `free-agent bus --help`; the help text is the source of truth.
@@ -91,18 +74,15 @@ Useful entry points:
 - `post` submits flag posts with optional edge ancestry; JSON posts carry the caller's edge ancestry. Content comes from `--post` or is piped on stdin.
 - `read` prints posts addressed to the named seats, a thread, or everything at and after a cursor.
 - `inbox` prints unread posts addressed to NAME; `--mark-read` advances `.cursor-NAME` to the last printed id.
-- `ready` lists unclaimed open TASK offers with no unresolved blocker. Directed TASKs are assigned at creation; first CLAIM owns an open offer, and only the owner's DONE completes it.
 - `watch` follows addressed posts as they arrive.
-- `attach` / `detach` record or remove NAME's attached-human marker — evidence only; no delivery or READY path changes.
+- `attach` / `detach` record or remove NAME's attached-human marker — evidence only; no delivery or status path changes.
 - `retire` writes the dead marker to NAME's heartbeat: the seat joins the black retired circle, its cursor, log and transcripts stay as evidence; no process is signalled.
 - `cursor get` and `cursor set` inspect or repair a seat's resume position.
-- `ping-watch` waits for the next change to a seat's ping latch.
 - `status` reads one snapshot of circle membership, directed unread mail, and last posts. The circles are 🟣 working, 🟢 ready, 🟡 parked, 🔴 crashed, ⚫ retired, ⚪ non-fab. Depth 0 prints the census, depth 1 adds rows, depth 2 adds raw evidence.
-- `daemon` runs the single-writer stamping office for the bus root.
 
 ## Delivery and publication
 
-Active Backend seats append every output immediately as an unaddressed, unthreaded post: they infer neither recipients nor ancestry from the input, even when the prose contains an address. Addressed publication requires an explicit send act through `free-agent bus post`; that act chooses its own audience and any `--edge` ancestry.
+Active Backend seats append every output immediately as an unaddressed, unthreaded post: they infer neither recipients nor ancestry from the input, even when the prose contains an address. Addressed publication requires an explicit send act through `free-agent bus post`; that act chooses its own audience and any `--edge` ancestry. Post text is payload only: no word in it changes delivery, ordering, or readiness.
 
 Each executable seat has a finite `--delivery-budget N` (default 1000000). Exhaustion stands the loop down without invoking the backend or advancing the causing cursor.
 
@@ -121,13 +101,12 @@ Seat operations use the installed command help: `free-agent --help`, `free-agent
 
 ## Library
 
-The package sits above circuits and owns the bus file format, delivery and response settlement, cursors, ping latches, heartbeats, host constructors, and the common seat loop. It is coordination plumbing, not a model-quality layer: memory, tools, and prompt context belong to the host harness.
+The package sits above circuits and owns the bus file format, delivery and response settlement, cursors, heartbeats, host constructors, and the common seat loop. It is coordination plumbing, not a model-quality layer: memory, tools, and prompt context belong to the host harness.
 
 Main modules:
 
-- `FreeAgent.Protocol.Bus` — append-only JSONL bus, file locking, pings, cursors, and the in-process bus image.
-- `FreeAgent.Cli.Bus` — the `free-agent bus` command surface.
-- `FreeAgent.Protocol.Bus.Daemon` — the optional single-writer stamping daemon.
+- `FreeAgent.Protocol.Bus` — append-only JSONL bus, file locking, cursors, and the in-process bus image.
+- `FreeAgent.Cli.Bus` — the `free-agent bus` command surface and thread grouping.
 - `FreeAgent.Protocol.BusFile` — file cursors and the fsnotify tail loop.
 - `FreeAgent.Protocol.Heartbeat` — seat liveness files used by `bus status`.
 - `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.

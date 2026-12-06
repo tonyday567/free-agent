@@ -9,7 +9,6 @@ import Axioma.Backend.Gateway (gatewayTopic)
 import Axioma.Backend.StdPorts (stdPortsTopic)
 import Axioma.Backend.Usage (usageTopic)
 import Axioma.Cli.Bus (cliBusTopic)
-import Axioma.Protocol (protocolTopic)
 import Axioma.Protocol.Bus (busTopic)
 import Axioma.Protocol.BusFile (busFileTopic)
 import Axioma.Protocol.Heartbeat (heartbeatTopic)
@@ -22,10 +21,9 @@ topics =
   [ ("agent", "circuit agents, per-input emission, and streaming meetings", agentTopic),
     ("stdports", "process framing, death-as-content, merged stdio, and honest doubles (S1-S6)", stdPortsTopic),
     ("bus", "file-log kernel, decoding, and lock witnesses", busTopic),
-    ("bus-cli", "bus CLI status, READY, and post projections", cliBusTopic),
+    ("bus-cli", "bus CLI status, thread reading, and post projections", cliBusTopic),
     ("bus-file", "tailLog draining and partial-line handling", busFileTopic),
     ("heartbeat", "heartbeat files and legacy decoding", heartbeatTopic),
-    ("protocol", "configurable protocol vocabulary", protocolTopic),
     ("mark", "the halt form (Y1): a status label is content, a bare first line is control", markTopic),
     ("cli", "backend interruption and tool-iteration ceiling classifiers", cliTopic),
     ("gateway", "gateway SSE frame decoding", gatewayTopic),

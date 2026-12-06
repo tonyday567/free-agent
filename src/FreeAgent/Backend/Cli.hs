@@ -9,8 +9,7 @@ module FreeAgent.Backend.Cli
     Cli (..),
     StderrPolicy (..),
     kimiCli,
-    kimiCliWith,
-    kimiTextWith,
+    kimiText,
     dshCli,
     hermesCli,
     parseSessionId,
@@ -32,7 +31,6 @@ import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Clock (UTCTime)
-import FreeAgent.Protocol (Protocol, defaultProtocol, protocolEmptyReply, scrubPresentationBullet)
 import System.Exit (ExitCode (..))
 import System.FilePath ((-<.>))
 
@@ -97,11 +95,7 @@ data StderrPolicy
 -- but teed raw to @\<sessionFile\>.stderr.log@ — interiority stays
 -- searchable, never silently dropped.
 kimiCli :: Maybe Text -> Maybe Text -> FilePath -> Cli
-kimiCli = kimiCliWith defaultProtocol
-
--- | Kimi recipe over an explicit reply-address and presentation vocabulary.
-kimiCliWith :: Protocol -> Maybe Text -> Maybe Text -> FilePath -> Cli
-kimiCliWith protocol model provider sessionFile =
+kimiCli model provider sessionFile =
   Cli
     { cliCommand = "kimi",
       cliArgv = \prompt mSid ->
@@ -115,7 +109,7 @@ kimiCliWith protocol model provider sessionFile =
       cliStale = \_ out ->
         "Session \"" `T.isInfixOf` out && "not found" `T.isInfixOf` out,
       cliExhausted = \_ _ -> False,
-      cliScrub = kimiTextWith protocol,
+      cliScrub = kimiText,
       cliStderr = StderrDrop,
       -- Interiority log: NAME.sid -> NAME.stderr.log
       cliStderrTee = Just (sessionFile -<.> "stderr.log"),
@@ -129,17 +123,13 @@ kimiSessionId out =
     (l : _) -> listToMaybe (reverse (T.words l))
     [] -> Nothing
 
--- | Drop the resume-hint line and one addressed presentation bullet.
--- Ordinary bullets and addressed lines behind a preamble stay untouched.
-kimiTextWith :: Protocol -> Text -> Text
-kimiTextWith protocol text =
-  let clean =
-        T.strip
-          . T.unlines
-          . filter (not . ("To resume this session:" `T.isPrefixOf`))
-          . T.lines
-          $ text
-   in scrubPresentationBullet protocol clean
+-- | Drop the resume-hint line. Ordinary bullets stay untouched.
+kimiText :: Text -> Text
+kimiText =
+  T.strip
+    . T.unlines
+    . filter (not . ("To resume this session:" `T.isPrefixOf`))
+    . T.lines
 
 -- | Best-effort extraction of a top-level @"key": "value"@ string field
 -- (space after the colon optional; escapes respected).  Not a JSON parser —
@@ -295,7 +285,6 @@ cleanCliOut =
   where
     keep l
       | T.null l = False
-      | protocolEmptyReply defaultProtocol == l = False
       | "↪" `T.isPrefixOf` l = False
       | "kimi version" `T.isPrefixOf` l = False
       | "To resume this session:" `T.isPrefixOf` l = False

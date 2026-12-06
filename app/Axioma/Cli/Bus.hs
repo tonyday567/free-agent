@@ -10,7 +10,7 @@ import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Parser.Framing (decodeRow)
 import Circuit.Post (Post (..), deliversTo, pendingPost)
-import Control.Exception (SomeException, bracket, evaluate, try)
+import Control.Exception (SomeException, bracket, try)
 import Control.Monad (when)
 import Data.Either (isLeft)
 import Data.Maybe (listToMaybe, mapMaybe)
@@ -19,8 +19,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, getCurrentTime, parseTimeM)
 import Data.Time.Format.ISO8601 (iso8601Show)
-import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyEdgeFlag, busParser, checkEdgeId, readyPosts, readyWarnings, runBusCommand, runStatus, seatCircle, threadComponents)
-import FreeAgent.Protocol (defaultProtocol)
+import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyEdgeFlag, busParser, checkEdgeId, runBusCommand, runStatus, seatCircle, threadComponents)
 import FreeAgent.Protocol.Bus (postLocal, readFileStrict)
 import FreeAgent.Protocol.BusFile (readCursor, writeCursor)
 import FreeAgent.Protocol.Heartbeat (HbState (..), hbPath, readHeartbeat, writeHeartbeat)
@@ -57,7 +56,7 @@ cliBusTopic verbosity = do
   decodeChecks <- do
     cliRoot <- tempRoot "free-agent-b12-cli"
     TIO.writeFile (cliRoot </> "log.jsonl") ("{\"id\":0,\"ts\":\"BROKEN\",\"from\":\"a\",\"to\":[\"b\"],\"edge\":[],\"post\":\"x\"}\n")
-    refused <- try @SomeException (runBusCommand defaultProtocol (ReadCommand cliRoot ["b"] (Just (SinceId 0)) Nothing (Depth 2)))
+    refused <- try @SomeException (runBusCommand (ReadCommand cliRoot ["b"] (Just (SinceId 0)) Nothing (Depth 2)))
     cliCheck <- checkV verbosity "a malformed row makes bus read exit non-zero" (isLeft refused)
     removePathForcibly cliRoot
     pure [cliCheck]
@@ -175,154 +174,6 @@ cliBusTopic verbosity = do
     removePathForcibly root
     pure (pidChecks <> snapshotChecks <> [retiredCheck])
 
-  -------------------------------------------------------------------------
-  -- READY is a pure reader over the log, not a second task store.
-  -------------------------------------------------------------------------
-  when (verbosity == Axioms) $ putStrLn "bus task READY view"
-  readyChecks <- do
-    let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> (ts, Post i [f] audience ancestors text)
-          Nothing -> error "bad READY fixture timestamp"
-        readyIds = map (stamp . snd) . readyPosts defaultProtocol
-        posts =
-          [ stored 0 "moka" [] [] "TASK · open offer",
-            stored 1 "moka" [] [] "TASK · claimed offer",
-            stored 2 "mucho" ["moka"] [1] "CLAIM · task 1",
-            stored 3 "moka" ["mucho"] [] "TASK · assigned work",
-            stored 4 "moka" [] [] "TASK · completed offer",
-            stored 5 "mucho" ["moka"] [4] "CLAIM · task 4",
-            stored 6 "mucho" ["moka"] [4] "DONE · task 4",
-            stored 7 "moka" [] [] "TASK · blocked offer",
-            stored 8 "moka" [] [] "LINK · 0 blocks 7",
-            stored 9 "moka" [] [] "TASK · resolved offer",
-            stored 10 "moka" ["mucho"] [] "TASK · assigned blocker",
-            stored 11 "mucho" ["moka"] [10] "DONE · task 10",
-            stored 12 "moka" [] [] "LINK · 10 blocks 9",
-            stored 13 "mucho" ["moka"] [0] "NOTE · unrelated reply",
-            stored 14 "moka" [] [] "TASKED · malformed prose",
-            stored 15 "moka" [] [] "LINK · malformed dependency"
-          ]
-    sequence
-      [ checkV verbosity "READY contains only unclaimed open offers with resolved blockers" $ readyIds posts == [0, 9],
-        checkV verbosity "a CLAIM removes an open offer" $ 1 `notElem` readyIds posts,
-        checkV verbosity "a directed TASK is assigned rather than READY" $ 3 `notElem` readyIds posts,
-        checkV verbosity "an owner DONE removes an open offer" $ 4 `notElem` readyIds posts,
-        checkV verbosity "an incomplete blocker withholds READY" $ 7 `notElem` readyIds posts,
-        checkV verbosity "a completed blocker releases READY" $ 9 `elem` readyIds posts,
-        checkV verbosity "unrelated replies and malformed prose do not change READY" $ readyIds posts == readyIds (take 13 posts)
-      ]
-
-  conflictChecks <- do
-    let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> (ts, Post i [f] audience ancestors text)
-          Nothing -> error "bad READY conflict fixture timestamp"
-        readyIds = map (stamp . snd) . readyPosts defaultProtocol
-        posts =
-          [ stored 20 "moka" [] [] "TASK · contested blocker",
-            stored 21 "mucho" ["moka"] [20] "CLAIM · task 20",
-            stored 22 "stinky" ["moka"] [20] "CLAIM · task 20",
-            stored 23 "stinky" ["moka"] [20] "DONE · task 20",
-            stored 24 "moka" [] [] "TASK · dependent offer",
-            stored 25 "moka" [] [] "LINK · 20 blocks 24"
-          ]
-    sequence
-      [ checkV verbosity "a later claimer cannot complete the first claimer's task" $ readyIds posts == [],
-        checkV verbosity "the first claimer's DONE resolves the dependent offer" $
-          readyIds (posts <> [stored 26 "mucho" ["moka"] [20] "DONE · task 20"]) == [24]
-      ]
-
-  ancestryChecks <- do
-    let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> (ts, Post i [f] audience ancestors text)
-          Nothing -> error "bad ancestry fixture timestamp"
-        readyIds = map (stamp . snd) . readyPosts defaultProtocol
-        offer = stored 30 "moka" [] [] "TASK · parcel alpha"
-        claimInside = stored 31 "mucho" ["moka"] [30] "CLAIM · parcel alpha"
-        claimOutside = stored 31 "mucho" ["moka"] [] "CLAIM · parcel alpha"
-        dependent = stored 32 "moka" [] [] "TASK · dependent parcel"
-        dependency = stored 33 "moka" [] [] "LINK · 30 blocks 32"
-        doneInside = stored 34 "mucho" ["moka"] [30] "DONE · parcel alpha"
-        doneOutside = stored 34 "mucho" ["moka"] [] "DONE · parcel alpha"
-        withDone donePost = [offer, claimInside, dependent, dependency, donePost]
-        namesPostAndOffer warning =
-          "post 31" `T.isInfixOf` warning
-            && "offer 30" `T.isInfixOf` warning
-            && "--edge 30" `T.isInfixOf` warning
-    sequence
-      [ checkV verbosity "an inside CLAIM removes its offer from READY" $
-          readyIds [offer, claimInside] == [],
-        checkV verbosity "an outside CLAIM leaves its offer READY" $
-          readyIds [offer, claimOutside] == [30],
-        checkV verbosity "an inside CLAIM earns no ancestry warning" $
-          null (readyWarnings defaultProtocol [offer, claimInside]),
-        checkV verbosity "an outside CLAIM names the post and resembling offer" $
-          case readyWarnings defaultProtocol [offer, claimOutside] of
-            [warning] -> namesPostAndOffer warning
-            _ -> False,
-        checkV verbosity "an unrelated outside CLAIM earns no spurious offer warning" $
-          null (readyWarnings defaultProtocol [offer, stored 35 "mucho" ["moka"] [] "CLAIM · unrelated"]),
-        checkV verbosity "an owner DONE inside the component releases a dependent offer" $
-          readyIds (withDone doneInside) == [32],
-        checkV verbosity "an owner DONE outside the component leaves the dependent offer blocked" $
-          readyIds (withDone doneOutside) == [],
-        checkV verbosity "inside CLAIM and DONE earn no ancestry warnings beside another open offer" $
-          null (readyWarnings defaultProtocol (withDone doneInside)),
-        checkV verbosity "an outside DONE names its post and resembling offer" $
-          case readyWarnings defaultProtocol (withDone doneOutside) of
-            [warning] ->
-              "post 34" `T.isInfixOf` warning
-                && "offer 30" `T.isInfixOf` warning
-                && "--edge 30" `T.isInfixOf` warning
-            _ -> False,
-        checkV verbosity "an addressed outside CLAIM is a claim, not a silent no-op" $
-          case readyWarnings defaultProtocol [offer, stored 36 "mucho" ["moka"] [] "@moka: CLAIM · parcel alpha"] of
-            [warning] ->
-              "post 36" `T.isInfixOf` warning
-                && "offer 30" `T.isInfixOf` warning
-                && "--edge 30" `T.isInfixOf` warning
-            _ -> False,
-        checkV verbosity "the READY remedy names a command the same build has" $
-          case readyWarnings defaultProtocol [offer, claimOutside] of
-            [warning] ->
-              "bus post --from mucho --edge 30 --post CLAIM" `T.isInfixOf` warning
-                && not ("bus say" `T.isInfixOf` warning)
-            _ -> False,
-        checkV verbosity "the READY remedy says where to stand, since the default root is bus/ beneath the free-agent home" $
-          case readyWarnings defaultProtocol [offer, claimOutside] of
-            [warning] -> "from the bus root you queried" `T.isInfixOf` warning
-            _ -> False
-      ]
-
-  -------------------------------------------------------------------------
-  -- READY lint distance: a stray below its resembling offers must not
-  -- underflow the Natural subtraction in the closest-id tie-break.
-  -------------------------------------------------------------------------
-  distanceChecks <- do
-    let stored i f audience ancestors text = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> (ts, Post i [f] audience ancestors text)
-          Nothing -> error "bad READY distance fixture timestamp"
-        near = stored 42 "moka" [] [] "TASK · omega parcel"
-        far = stored 43 "moka" [] [] "TASK · sigma parcel"
-        below = [stored 41 "mucho" ["moka"] [] "DONE · omega sigma", near, far]
-        above = [stored 44 "mucho" ["moka"] [] "DONE · omega sigma", near, far]
-    belowOutcome <- try (evaluate (length (readyWarnings defaultProtocol below))) :: IO (Either SomeException Int)
-    belowCheck <- checkV verbosity "a stray below its offers computes the lint without underflow" $
-      case belowOutcome of
-        Right 1 ->
-          case readyWarnings defaultProtocol below of
-            [warning] -> "post 41" `T.isInfixOf` warning && "offer 42" `T.isInfixOf` warning
-            _ -> False
-        _ -> False
-    aboveOutcome <- try (evaluate (length (readyWarnings defaultProtocol above))) :: IO (Either SomeException Int)
-    aboveCheck <- checkV verbosity "a stray above its offers still picks the nearest id" $
-      case aboveOutcome of
-        Right 1 ->
-          case readyWarnings defaultProtocol above of
-            [warning] -> "post 44" `T.isInfixOf` warning && "offer 43" `T.isInfixOf` warning
-            _ -> False
-        _ -> False
-    pure [belowCheck, aboveCheck]
-
   when (verbosity == Axioms) $ putStrLn "bus thread components"
   threadChecks <- do
     let stored i ancestors = case parseTimeText "2026-10-28T00:00:00" of
@@ -353,7 +204,7 @@ cliBusTopic verbosity = do
   flagChecks <- do
     root <- tempRoot "free-agent-post-flags"
     _ <- postLocal root (pendingPost ["human"] ["seat"] "parent")
-    let parseFlags = execParserPure defaultPrefs (info (busParser defaultProtocol) mempty)
+    let parseFlags = execParserPure defaultPrefs (info (busParser) mempty)
     parseChecks <-
       sequence
         [ checkV verbosity "post --edge reaches the command record" $
@@ -396,7 +247,7 @@ cliBusTopic verbosity = do
                       && all (not . (`T.isInfixOf` msg)) ["--channel", "--body", "--thread"]
               _ -> False
         ]
-    runBusCommand defaultProtocol (PostCommand root (Just "seat") ["ops"] (Just "reply") [0])
+    runBusCommand (PostCommand root (Just "seat") ["ops"] (Just "reply") [0])
     content <- TIO.readFile (root </> "log.jsonl")
     let landed = map snd (mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content))
         replyPost = last landed
@@ -421,4 +272,4 @@ cliBusTopic verbosity = do
           && to (applyEdgeFlag [4, 5] jsonPost) == ["old"]
     removePathForcibly root
     pure (parseChecks <> [edgeCheck, deliveryCheck, validationCheck, untouchedCheck, audienceCheck])
-  pure (concat [decodeChecks, heartbeatChecks, statusChecks, readyChecks, conflictChecks, ancestryChecks, distanceChecks, threadChecks, flagChecks])
+  pure (concat [decodeChecks, heartbeatChecks, statusChecks, threadChecks, flagChecks])

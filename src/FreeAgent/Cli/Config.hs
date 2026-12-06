@@ -30,7 +30,6 @@ where
 
 import Data.Text (Text)
 import Data.Text qualified as T
-import FreeAgent.Agent (Name)
 import Options.Applicative
 
 -- ---------------------------------------------------------------------------
@@ -54,7 +53,7 @@ data BackendConfig
 
 data HermesConfig = HermesConfig
   { hcRoot :: FilePath,
-    hcNames :: [Name],
+    hcNames :: [Text],
     hcSessionFile :: Maybe FilePath,
     hcModel :: Maybe Text,
     hcProvider :: Maybe Text,
@@ -65,7 +64,7 @@ data HermesConfig = HermesConfig
 
 data KimiConfig = KimiConfig
   { kcRoot :: FilePath,
-    kcNames :: [Name],
+    kcNames :: [Text],
     kcSessionFile :: Maybe FilePath,
     kcModel :: Maybe Text,
     kcProvider :: Maybe Text
@@ -74,7 +73,7 @@ data KimiConfig = KimiConfig
 
 data DshConfig = DshConfig
   { dcRoot :: FilePath,
-    dcNames :: [Name],
+    dcNames :: [Text],
     dcDshPatch :: FilePath,
     dcDshModelPatch :: Maybe FilePath
   }
@@ -84,7 +83,7 @@ data DshConfig = DshConfig
 -- and dsh session store are deliberately independent and explicit.
 data DshAcpConfig = DshAcpConfig
   { dacRoot :: FilePath,
-    dacNames :: [Name],
+    dacNames :: [Text],
     dacDshPatch :: FilePath,
     dacDshModelPatch :: Maybe FilePath,
     dacDshHome :: FilePath,
@@ -94,7 +93,7 @@ data DshAcpConfig = DshAcpConfig
 
 data LlmConfig = LlmConfig
   { lcRoot :: FilePath,
-    lcNames :: [Name],
+    lcNames :: [Text],
     lcModel :: Maybe Text,
     lcBaseUrl :: Text,
     lcKeyEnv :: String
@@ -103,7 +102,7 @@ data LlmConfig = LlmConfig
 
 data CommandConfig = CommandConfig
   { ccRoot :: FilePath,
-    ccNames :: [Name],
+    ccNames :: [Text],
     ccCmd :: FilePath,
     ccArgs :: [String]
   }
@@ -111,7 +110,7 @@ data CommandConfig = CommandConfig
 
 data GatewayCliConfig = GatewayCliConfig
   { gcwRoot :: FilePath,
-    gcwNames :: [Name],
+    gcwNames :: [Text],
     gcwBaseUrl :: Text,
     gcwKeyEnv :: String
   }
@@ -121,7 +120,7 @@ data GatewayCliConfig = GatewayCliConfig
 -- speaking JSON-RPC over stdio (see "FreeAgent.Backend.Acp").
 data AcpCliConfig = AcpCliConfig
   { acRoot :: FilePath,
-    acNames :: [Name],
+    acNames :: [Text],
     -- | The ACP executable (default @kimi@; invoked as @kimi acp@).
     acAcpCommand :: FilePath
   }
@@ -156,7 +155,7 @@ rootOpt =
         <> help "Bus root directory containing log.jsonl"
     )
 
-namesOpt :: Parser [Name]
+namesOpt :: Parser [Text]
 namesOpt =
   some
     ( option

@@ -45,7 +45,6 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime (..), getCurrentTime)
-import FreeAgent.Protocol (Name)
 import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
@@ -211,7 +210,7 @@ formatDecodeErrors path (RowError row offset reason) =
 -- | Select addressed posts with ids at or after the cursor. The cursor is the
 -- next unprocessed id. This is pure; file waiting and incremental reads belong
 -- to the watcher.
-readSince :: [(UTCTime, Post Natural [] Text Text)] -> [Name] -> Natural -> [(UTCTime, Post Natural [] Text Text)]
+readSince :: [(UTCTime, Post Natural [] Text Text)] -> [Text] -> Natural -> [(UTCTime, Post Natural [] Text Text)]
 readSince posts names since =
   [ stored
   | stored <- posts,

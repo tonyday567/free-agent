@@ -12,7 +12,6 @@
 --   inbox [ROOT] NAME [--mark-read] [--depth 0|1|2]
 --   attach [ROOT] NAME
 --   detach [ROOT] NAME
---   ready [ROOT] [--depth 0|1|2]
 --   cursor [ROOT] get NAME
 --   cursor [ROOT] set NAME ID
 --   status [ROOT] [--threshold SECS] [--depth 0|1|2]
@@ -28,7 +27,7 @@
 -- addressed to it is unread, and the first @--mark-read@ bootstraps the
 -- cursor file. @attach@ writes the per-root @.human-NAME@ marker and @detach@
 -- removes it; the marker is evidence that a name is a person rather than a
--- seat, so no delivery, READY, claim, DONE or completion path reads it.
+-- seat, so no delivery or status path reads it.
 --
 -- @--since@ and @--cursor@ are alternatives, not a composition: both are
 -- accepted alone (@--since ID@, @--cursor NAME@) and naming both fails, so
@@ -50,8 +49,6 @@ module FreeAgent.Cli.Bus
     busParser,
     checkEdgeId,
     depthOpt,
-    readyPosts,
-    readyWarnings,
     runBusCommand,
     runStatus,
     seatCircle,
@@ -62,9 +59,8 @@ where
 import Circuit.Parser.Framing (decodePendingPost, encodeRow)
 import Circuit.Parser.Json (decodeJson)
 import Circuit.Post (PendingPost, Post (..), deliversTo, pendingPost)
-import Control.Exception (IOException, SomeException, displayException, try)
+import Control.Exception (IOException, try)
 import Control.Monad (forM_, unless, when)
-import Data.Char (isAlphaNum)
 import Data.Foldable (traverse_)
 import Data.List (isPrefixOf, minimumBy, sort, sortOn)
 import Data.Map qualified as Map
@@ -77,9 +73,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
-import FreeAgent.Agent (Name)
 import FreeAgent.Cli.Config (rootOpt)
-import FreeAgent.Protocol (BlockLink (..), PostKind (..), Protocol, hasPostKind, kindWord, parseBlockLink, parsePostKind)
 import FreeAgent.Protocol.Bus (postLocal, readLogStrict, readSince)
 import FreeAgent.Protocol.BusFile (Flow (Continue), Human (..), attachHuman, humanNames, readCursor, readCursorAll, readHuman, removeHuman, tailLog, writeCursor)
 import FreeAgent.Protocol.Heartbeat (HbState (..), Heartbeat, hbPath, hbText, readHeartbeat)
@@ -112,7 +106,6 @@ data BusCommand
   | AttachCommand FilePath Text
   | DetachCommand FilePath Text
   | RetireCommand FilePath Text
-  | ReadyCommand FilePath Depth
   | CursorGetCommand FilePath Text
   | CursorSetCommand FilePath Text Natural
   | StatusCommand FilePath NominalDiffTime Depth
@@ -246,9 +239,6 @@ detachCmd = DetachCommand <$> rootOpt <*> nameArg
 retireCmd :: Parser BusCommand
 retireCmd = RetireCommand <$> rootOpt <*> nameArg
 
-readyCmd :: Parser BusCommand
-readyCmd = ReadyCommand <$> rootOpt <*> depthOpt (Depth 1)
-
 -- | @--since@ and @--cursor@ are two independent options, and the parser
 -- cannot accept them together: @option auto@ claims the token after
 -- @--since@, so @--since --cursor NAME@ is read as @--since@ with the value
@@ -308,17 +298,16 @@ thresholdOpt =
 statusCmd :: Parser BusCommand
 statusCmd = StatusCommand <$> rootOpt <*> thresholdOpt <*> depthOpt (Depth 1)
 
-busParser :: Protocol -> Parser BusCommand
-busParser protocol =
+busParser :: Parser BusCommand
+busParser =
   subparser
     ( command "post" (info (postCmd <**> helper) (progDesc "Post flags or JSON; --edge carries reply ancestry; the content is --post or piped on stdin"))
         <> command "watch" (info (watchCmd <**> helper) (progDesc "Watch the log for posts addressed to NAMEs"))
         <> command "read" (info (readCmd <**> helper) (progDesc "Read posts addressed to NAMEs, or a thread by id"))
         <> command "inbox" (info (inboxCmd <**> helper) (progDesc "Print unread posts addressed to NAME; --mark-read advances .cursor-NAME to the last printed id"))
-        <> command "attach" (info (attachCmd <**> helper) (progDesc "Record NAME as the human attached to this root (evidence only; changes no delivery or READY path)"))
+        <> command "attach" (info (attachCmd <**> helper) (progDesc "Record NAME as the human attached to this root (evidence only; changes no delivery or status path)"))
         <> command "detach" (info (detachCmd <**> helper) (progDesc "Remove NAME's attached-human marker (the cursor and unread mail are untouched)"))
         <> command "retire" (info (retireCmd <**> helper) (progDesc "Write the dead marker to NAME's heartbeat: the seat joins the retired circle, its cursor, log and transcripts stay as evidence; no process is signalled"))
-        <> command "ready" (info (readyCmd <**> helper) (progDesc (T.unpack ("List unclaimed open " <> kindWord protocol Task <> "s with no unresolved blocker"))))
         <> command "cursor" (info (cursorCmd <**> helper) (progDesc "Read or write agent cursor"))
         <> command "status" (info (statusCmd <**> helper) (progDesc "Unified seat census: circle counts, directed unread, and last-post anchors"))
     )
@@ -327,19 +316,18 @@ busParser protocol =
 -- Main dispatch
 -- ---------------------------------------------------------------------------
 
-runBusCommand :: Protocol -> BusCommand -> IO ()
-runBusCommand _ (PostCommand root mfrom mto mpost edgeIds) =
+runBusCommand :: BusCommand -> IO ()
+runBusCommand (PostCommand root mfrom mto mpost edgeIds) =
   runPost root mfrom mto mpost edgeIds
-runBusCommand _ (WatchCommand root names) = runWatch root names
-runBusCommand _ (ReadCommand root names since thr depth) = runRead root names since thr depth
-runBusCommand _ (InboxCommand root name markRead depth) = runInbox root name markRead depth
-runBusCommand _ (AttachCommand root name) = runAttach root name
-runBusCommand _ (DetachCommand root name) = runDetach root name
-runBusCommand _ (RetireCommand root name) = runRetire root name
-runBusCommand protocol (ReadyCommand root depth) = runReady protocol root depth
-runBusCommand _ (CursorGetCommand root name) = runCursorGet root name
-runBusCommand _ (CursorSetCommand root name pid) = runCursorSet root name pid
-runBusCommand _ (StatusCommand root threshold depth) = runStatus root threshold depth
+runBusCommand (WatchCommand root names) = runWatch root names
+runBusCommand (ReadCommand root names since thr depth) = runRead root names since thr depth
+runBusCommand (InboxCommand root name markRead depth) = runInbox root name markRead depth
+runBusCommand (AttachCommand root name) = runAttach root name
+runBusCommand (DetachCommand root name) = runDetach root name
+runBusCommand (RetireCommand root name) = runRetire root name
+runBusCommand (CursorGetCommand root name) = runCursorGet root name
+runBusCommand (CursorSetCommand root name pid) = runCursorSet root name pid
+runBusCommand (StatusCommand root threshold depth) = runStatus root threshold depth
 
 -- ---------------------------------------------------------------------------
 -- act: post
@@ -498,8 +486,8 @@ highestId = maximum . map (stamp . snd)
 --
 -- Idempotent: an existing marker is left byte-identical, so re-attaching
 -- never rewrites @attached_at@ and never moves the cursor. The marker is
--- evidence, not authority — it changes no delivery, READY, claim, DONE or
--- completion path, and it is not a second cursor owner.
+-- evidence, not authority — it changes no delivery or status path, and it is
+-- not a second cursor owner.
 runAttach :: FilePath -> Text -> IO ()
 runAttach root name = do
   root' <- resolveRoot root
@@ -564,158 +552,6 @@ runRetire root name = do
     )
   TIO.putStrLn ("⚫ " <> name <> " retired on " <> T.pack root')
 
--- | Print the open offers, then the lint rows.  The root must be a bus
--- like every other command requires, and a view that dies partway names
--- its death on stderr and exits non-zero rather than trailing off like
--- an empty queue.
-runReady :: Protocol -> FilePath -> Depth -> IO ()
-runReady protocol root depth = do
-  root' <- resolveRoot root
-  requireBus root'
-  view <- try @SomeException $ do
-    posts <- loadPosts (root' </> "log.jsonl")
-    traverse_ (TIO.putStrLn . renderWirePost depth) (readyPosts protocol posts)
-    traverse_ (TIO.hPutStrLn stderr) (readyWarnings protocol posts)
-  case view of
-    Right () -> pure ()
-    Left e -> do
-      TIO.hPutStrLn
-        stderr
-        ( "🔴 ready: the view died: "
-            <> T.pack (displayException e)
-            <> " — the rows above are not the full view"
-        )
-      exitFailure
-
--- | Open TASK offers that have no claim, owner DONE, or unresolved blocker.
--- A directed TASK is assigned at creation and is therefore not an open offer.
-readyPosts :: Protocol -> [(UTCTime, Post Natural [] Text Text)] -> [(UTCTime, Post Natural [] Text Text)]
-readyPosts protocol posts = filter isReady [task | task <- posts, isRootTask protocol task, null (to (wirePost task))]
-  where
-    index = componentIndex posts
-    -- Target id to the blockers that cite it, built once: scanning the
-    -- whole log for a @LINK@ per task is the quadratic this hoist removes.
-    blockersByTarget = Map.fromListWith (++) [(linkTarget link, [linkBlocker link]) | stored <- posts, Just link <- [parseBlockLink protocol (post (wirePost stored))]]
-
-    -- Root-TASK ids whose owner has posted a DONE in the task's own
-    -- component: a blocker id is resolved exactly when it names such a
-    -- task. Built once so resolving each blocker is one Set membership,
-    -- not a whole-log scan per blocker — the quadratic free's
-    -- blocker-heavy witness caught in @any@ over every post per blocker.
-    resolvedTaskIds =
-      Set.fromList
-        [ stamp (snd task)
-        | task <- posts,
-          isRootTask protocol task,
-          let component = componentOf index task,
-          taskComplete protocol (taskOwner protocol task component) component
-        ]
-
-    isReady task =
-      let component = componentOf index task
-          owner = taskOwner protocol task component
-          blockers = blockersFor (stamp (snd task))
-       in owner == Nothing
-            && not (taskComplete protocol owner component)
-            && all blockerResolved blockers
-
-    blockersFor taskId = Map.findWithDefault [] taskId blockersByTarget
-
-    blockerResolved blocker = Set.member blocker resolvedTaskIds
-
--- | Diagnose CLAIM and DONE posts that cannot settle any incomplete public
--- offer because they lie outside every such offer's thread component.
-readyWarnings :: Protocol -> [(UTCTime, Post Natural [] Text Text)] -> [Text]
-readyWarnings protocol posts =
-  [ warning stray offer
-  | stray <- posts,
-    hasKind Claim stray || hasKind Done stray,
-    outside stray,
-    Just offer <- [resemblingOffer stray offers]
-  ]
-  where
-    hasKind kind stored = hasPostKind protocol kind (post (wirePost stored))
-    -- Shared across strays: recomputing the components and the offer set
-    -- per stray turned a page of lint into minutes on a long log. The
-    -- component index is built once here and reused for every offer lookup.
-    index = componentIndex posts
-    offerComponents = map (componentOf index) (taskOffers posts)
-    -- Every post id held by a task-offer component, so a stray CLAIM/DONE
-    -- outside all of them is one Set test instead of a per-offer scan.
-    offerComponentIds = Set.fromList [stamp (snd p) | comp <- offerComponents, p <- comp]
-    offers = openOffers posts
-
-    taskOffers = filter (\task -> isRootTask protocol task && null (to (wirePost task)))
-
-    openOffers =
-      filter
-        ( \task ->
-            let component = componentOf index task
-             in not (taskComplete protocol (taskOwner protocol task component) component)
-        )
-        . taskOffers
-
-    outside stray = stamp (snd stray) `Set.notMember` offerComponentIds
-
-    warning stray offer =
-      let strayId = T.pack (show (stamp (snd stray)))
-          offerId = T.pack (show (stamp (snd offer)))
-          kind = maybe "" (kindWord protocol) (parsePostKind protocol (post (wirePost stray)))
-       in "🟡 post "
-            <> strayId
-            <> " "
-            <> kind
-            <> " is outside every open offer component; resembles offer "
-            <> offerId
-            <> " — re-post from the bus root you queried: bus post --from "
-            <> T.intercalate "," (from (wirePost stray))
-            <> " --edge "
-            <> offerId
-            <> " --post "
-            <> kind
-
--- | Absolute distance between post ids.  'Natural' subtraction is
--- partial: @abs (a - b)@ throws underflow when @a < b@ instead of
--- returning the distance, so the difference is taken in the larger
--- direction.
-idDistance :: Natural -> Natural -> Natural
-idDistance a b
-  | a >= b = a - b
-  | otherwise = b - a
-
--- | Choose the closest-looking offer without changing offer or component
--- semantics: an explicit id wins, then shared body tokens, then id distance.
-resemblingOffer :: (UTCTime, Post Natural [] Text Text) -> [(UTCTime, Post Natural [] Text Text)] -> Maybe ((UTCTime, Post Natural [] Text Text))
-resemblingOffer stray offers =
-  listToMaybe
-    [ offer
-    | offer <- sortOn resemblance offers,
-      let (explicitId, sharedTokens) = scores offer,
-      explicitId || sharedTokens > 0
-    ]
-  where
-    strayId = stamp (snd stray)
-    strayTokens = bodyTokens (post (wirePost stray))
-    resemblance offer =
-      let (explicitId, sharedTokens) = scores offer
-       in (Down explicitId, Down sharedTokens, idDistance strayId (stamp (snd offer)))
-
-    scores offer =
-      let offerId = stamp (snd offer)
-          offerTokens = bodyTokens (post (wirePost offer))
-       in (T.pack (show offerId) `elem` strayTokens, length (filter (`elem` offerTokens) strayTokens))
-
-    bodyTokens = T.words . T.toLower . T.map (\c -> if isAlphaNum c then c else ' ')
-
--- | The thread component holding a post, looked up by post id from a
--- partition built once by 'componentIndex'. The fallback to @[task]@ keeps
--- the prior behaviour when a post belongs to no slice.
-componentOf :: Map.Map Natural [(UTCTime, Post Natural [] Text Text)] -> (UTCTime, Post Natural [] Text Text) -> [(UTCTime, Post Natural [] Text Text)]
-componentOf index task =
-  case Map.lookup (stamp (snd task)) index of
-    Just vs -> sortOn (stamp . snd) vs
-    Nothing -> [task]
-
 data ThreadRoot = ResolvedRoot Natural | UnresolvedParent Natural
   deriving (Eq, Ord)
 
@@ -740,25 +576,6 @@ threadComponents posts = Map.elems groups
                 parents -> go (p : seen) (minimumBy (comparing frameId) parents)
     groups = Map.fromListWith (++) [(rootOf p, [p]) | p <- posts]
 
--- | Post-id to thread-component index for READY.
-componentIndex :: [(UTCTime, Post Natural [] Text Text)] -> Map.Map Natural [(UTCTime, Post Natural [] Text Text)]
-componentIndex posts =
-  Map.fromList [(stamp (snd p), vs) | vs <- threadComponents posts, p <- vs]
-
-taskOwner :: Protocol -> (UTCTime, Post Natural [] Text Text) -> [(UTCTime, Post Natural [] Text Text)] -> Maybe Name
-taskOwner protocol task component =
-  case to (wirePost task) of
-    [assignee] -> Just assignee
-    [] -> listToMaybe [author | reply <- component, hasPostKind protocol Claim (post (wirePost reply)), author <- from (wirePost reply)]
-    _ -> Nothing
-
-taskComplete :: Protocol -> Maybe Name -> [(UTCTime, Post Natural [] Text Text)] -> Bool
-taskComplete protocol owner component =
-  maybe False (\name -> any (\reply -> hasPostKind protocol Done (post (wirePost reply)) && name `elem` from (wirePost reply)) component) owner
-
-isRootTask :: Protocol -> (UTCTime, Post Natural [] Text Text) -> Bool
-isRootTask protocol stored = null (edge (wirePost stored)) && hasPostKind protocol Task (post (wirePost stored))
-
 -- | Print the group selected by the least-resolved-parent thread rule.
 runThreadView :: [(UTCTime, Post Natural [] Text Text)] -> Natural -> Depth -> IO ()
 runThreadView posts tid depth =
@@ -779,7 +596,7 @@ renderWirePost = renderWirePostWith (const "")
 --
 -- The label annotates names the row already carries; it adds, removes and
 -- reorders nothing, so a view's rows are the same rows with or without it.
-renderWirePostWith :: (Name -> Text) -> Depth -> (UTCTime, Post Natural [] Text Text) -> Text
+renderWirePostWith :: (Text -> Text) -> Depth -> (UTCTime, Post Natural [] Text Text) -> Text
 renderWirePostWith label (Depth d) stored
   | d <= 0 = headLine
   | d == 1 = headLine <> " " <> excerpt
@@ -860,7 +677,7 @@ seatCircle threshold now (Just (st, ts, mpid)) = do
   pure circle
 
 data StatusRow = StatusRow
-  { statusName :: Name,
+  { statusName :: Text,
     statusCircle :: SeatCircle,
     statusUnread :: Int,
     statusCursor :: Maybe Natural,

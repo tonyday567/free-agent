@@ -11,10 +11,10 @@ module FreeAgent.Protocol.Refresh
   )
 where
 
+import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, getCurrentTime)
-import FreeAgent.Agent (Name)
 import FreeAgent.Protocol.BusFile (readCursor)
 import System.Directory (createDirectoryIfMissing, renameFile)
 import System.FilePath ((</>))
@@ -41,15 +41,15 @@ refreshCadence now recent =
   let current = now : filter (addUTCTime (-60) now <) recent
    in (current, length current > 10)
 
-refreshRequestPath :: FilePath -> Name -> FilePath
+refreshRequestPath :: FilePath -> Text -> FilePath
 refreshRequestPath root name = root </> (".refresh-" <> T.unpack name)
 
-writeRefreshRequest :: FilePath -> Name -> Int -> IO ()
+writeRefreshRequest :: FilePath -> Text -> Int -> IO ()
 writeRefreshRequest root name tokens =
   TIO.writeFile (refreshRequestPath root name) (T.pack (show tokens) <> "\n")
 
 -- | Preserve the current session and write the one-time reboot note.
-preserveForRefresh :: FilePath -> Name -> FilePath -> IO FilePath
+preserveForRefresh :: FilePath -> Text -> FilePath -> IO FilePath
 preserveForRefresh root name sessionFile = do
   tokens <- T.strip <$> TIO.readFile (refreshRequestPath root name)
   sid <- T.strip <$> TIO.readFile sessionFile

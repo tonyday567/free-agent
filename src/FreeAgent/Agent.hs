@@ -1,7 +1,6 @@
 -- | Agents as circuit bodies, with effectful steps and pure meetings.
 module FreeAgent.Agent
-  ( Name,
-    Agent,
+  ( Agent,
     PostAgent,
     MeetingAgent,
     actionAgent,
@@ -18,17 +17,16 @@ import Circuit.Category (K (..))
 import Circuit.Channel (Body, Channel (Channel), Step (..), bodyAsStep)
 import Circuit.Post
 import Data.Text (Text)
-import FreeAgent.Protocol (Name)
 import Numeric.Natural (Natural)
 
 -- | A body with explicit state and interface.
 type Agent arr s i o = Body (,) (,) s s arr i o
 
 -- | An effectful agent consuming posts and producing constructors awaiting stamps.
-type PostAgent s = Agent (K IO) s (Post Natural [] Name Text) [PendingPost Natural [] Name Text]
+type PostAgent s = Agent (K IO) s (Post Natural [] Text Text) [PendingPost Natural [] Text Text]
 
 -- | A roster of pure postal agents.
-type MeetingAgent a = [(Name, Agent (->) [Post Natural [] Name a] (Post Natural [] Name a) [PendingPost Natural [] Name a])]
+type MeetingAgent a = [(Text, Agent (->) [Post Natural [] Text a] (Post Natural [] Text a) [PendingPost Natural [] Text a])]
 
 -- | Lift an effectful action into a body that retains its latest input.
 actionAgent :: (i -> IO o) -> Agent (K IO) i i o
@@ -40,16 +38,16 @@ actionAgent action =
 -- | Apply an effect to one post body and construct an author-directed reply.
 -- The reply remains pending until the runner supplies its commit stamp.
 circuitStep ::
-  Name ->
+  Text ->
   (Text -> IO Text) ->
-  Step (,) (,) () () (K IO) (Post Natural [] Name Text) (PendingPost Natural [] Name Text)
+  Step (,) (,) () () (K IO) (Post Natural [] Text Text) (PendingPost Natural [] Text Text)
 circuitStep name action =
   Step $ K $ \((), input) -> do
     response <- action (post input)
     pure ((), \newStamp -> replyFrom newStamp [name] input response)
 
 -- | Store the pending reply in commit and expose it through emit.
-circuitAgent :: Name -> (Text -> IO Text) -> PostAgent [PendingPost Natural [] Name Text]
+circuitAgent :: Text -> (Text -> IO Text) -> PostAgent [PendingPost Natural [] Text Text]
 circuitAgent name action =
   Channel
     ( K $ \(_, input) -> do
@@ -64,7 +62,7 @@ runAgent agent = runK (step (bodyAsStep agent))
 
 -- | Run one body step per input and assign consecutive stamps after the newest
 -- input. An empty input batch has no output.
-runPosts :: s -> PostAgent s -> [Post Natural [] Name Text] -> IO [Post Natural [] Name Text]
+runPosts :: s -> PostAgent s -> [Post Natural [] Text Text] -> IO [Post Natural [] Text Text]
 runPosts _ _ [] = pure []
 runPosts initial agent inputs = go initial (succ (maximum (map stamp inputs))) inputs
   where
@@ -80,13 +78,13 @@ tape :: ([i] -> o) -> Agent (->) [i] i o
 tape f = Channel (\(history, input) -> input : history) (\history -> (history, f history))
 
 data MeetingState a = MeetingState
-  { meetingHistory :: [Post Natural [] Name a],
-    meetingInbox :: [Post Natural [] Name a]
+  { meetingHistory :: [Post Natural [] Text a],
+    meetingInbox :: [Post Natural [] Text a]
   }
 
 -- | Stream an oldest-first meeting log. Generated posts appear in roster and
 -- emission order; the stream ends when every inbox is empty.
-meeting :: MeetingAgent a -> [Post Natural [] Name a] -> [Post Natural [] Name a]
+meeting :: MeetingAgent a -> [Post Natural [] Text a] -> [Post Natural [] Text a]
 meeting roster seed = seed <> drain (initialStates seed) (nextStamp seed)
   where
     initialStates posts =

@@ -54,7 +54,6 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
-import FreeAgent.Protocol (Name)
 import FreeAgent.Protocol.Bus (decodeLogStrict, readFileStrict, readLogStrict, readSince, touchLog, withLogRead)
 import Numeric.Natural (Natural)
 import System.Directory (doesFileExist, listDirectory, removeFile)
@@ -84,13 +83,13 @@ data Flow = Continue | Halt
 --     everything addressed to it is unread;
 --   * the cold-boot view ('readCursor') — a seat starts at the log tip and
 --     does not answer the past.
-cursorPath :: FilePath -> Name -> FilePath
+cursorPath :: FilePath -> Text -> FilePath
 cursorPath root name = root </> (".cursor-" <> T.unpack name)
 
 -- | Read the cursor for an agent. If no cursor file exists, defaults to the
 -- latest post id + 1 in the bus log so the agent skips history on cold boot.
 -- Returns 0 only when the log itself is absent or empty.
-readCursor :: FilePath -> Name -> IO Natural
+readCursor :: FilePath -> Text -> IO Natural
 readCursor root name = do
   let path = cursorPath root name
   exists <- doesFileExist path
@@ -101,7 +100,7 @@ readCursor root name = do
 -- | The mail view of 'readCursor': a missing cursor means the name has seen
 -- nothing, so everything addressed to it is unread. Inbox and read use this;
 -- seats use 'readCursor', whose cold-boot default skips history.
-readCursorAll :: FilePath -> Name -> IO Natural
+readCursorAll :: FilePath -> Text -> IO Natural
 readCursorAll root name = do
   let path = cursorPath root name
   exists <- doesFileExist path
@@ -128,17 +127,17 @@ latestStamp root = do
 
 -- | Persist the cursor for an agent. Writes @stamp + 1@ so the next wake
 -- starts after the post just processed.
-writeCursor :: FilePath -> Name -> Natural -> IO ()
+writeCursor :: FilePath -> Text -> Natural -> IO ()
 writeCursor root name pid =
   TIO.writeFile (cursorPath root name) (T.pack (show pid))
 
 -- | Path to a seat's completed-turn marker. Its value is the cursor that the
 -- completed batch authorises. It is recovery evidence, not a decision ledger.
-transactionPath :: FilePath -> Name -> FilePath
+transactionPath :: FilePath -> Text -> FilePath
 transactionPath root name = root </> (".transaction-" <> T.unpack name)
 
 -- | Read the cursor authorised by the last completed agent turn.
-readTransaction :: FilePath -> Name -> IO (Maybe Natural)
+readTransaction :: FilePath -> Text -> IO (Maybe Natural)
 readTransaction root name = do
   let path = transactionPath root name
   exists <- doesFileExist path
@@ -150,7 +149,7 @@ readTransaction root name = do
 
 -- | Mark a batch complete before advancing its cursor. The marker remains as
 -- the last completed-turn boundary; a later batch overwrites it on completion.
-writeTransaction :: FilePath -> Name -> Natural -> IO ()
+writeTransaction :: FilePath -> Text -> Natural -> IO ()
 writeTransaction root name pid =
   TIO.writeFile (transactionPath root name) (T.pack (show pid))
 
@@ -158,7 +157,7 @@ writeTransaction root name pid =
 -- ahead of the cursor proves the turn completed, so recovery advances without
 -- invoking the agent again. A missing or older marker authorises no skip: the
 -- ordinary cursor path presents the uncemented mail again.
-recoverTransaction :: FilePath -> Name -> IO ()
+recoverTransaction :: FilePath -> Text -> IO ()
 recoverTransaction root name = do
   completed <- readTransaction root name
   case completed of
@@ -175,21 +174,21 @@ recoverTransaction root name = do
 -- | The record that 'humanName' is the human attached to 'humanRoot': one
 -- per-root marker file, @.human-NAME@.
 --
--- It is evidence and never authority. Delivery, READY, claim, DONE and
--- completion never read it, so a marker cannot change what any of them do;
+-- It is evidence and never authority. Delivery and status never read it, so a
+-- marker cannot change what either does;
 -- it exists so a reader can tell a person's name from a seat's. It owns no
 -- state the cursor does not already own: 'humanCursor' is the value read
 -- from @.cursor-NAME@ when the marker was written, never a second cursor.
 data Human = Human
   { humanRoot :: FilePath,
-    humanName :: Name,
+    humanName :: Text,
     humanAttachedAt :: UTCTime,
     humanCursor :: Natural
   }
   deriving (Eq, Show)
 
 -- | Path to the attached-human marker for a name.
-humanPath :: FilePath -> Name -> FilePath
+humanPath :: FilePath -> Text -> FilePath
 humanPath root name = root </> (".human-" <> T.unpack name)
 
 -- | The marker as one line of JSON: @root@, @name@, @attached_at@, @cursor@.
@@ -223,7 +222,7 @@ decodeHuman txt = case decodeJson (TE.encodeUtf8 txt) of
       [] -> Nothing
 
 -- | Read the attached-human marker for a name, if there is one.
-readHuman :: FilePath -> Name -> IO (Maybe Human)
+readHuman :: FilePath -> Text -> IO (Maybe Human)
 readHuman root name = do
   let path = humanPath root name
   exists <- doesFileExist path
@@ -235,7 +234,7 @@ writeHuman h =
   TIO.writeFile (humanPath (humanRoot h) (humanName h)) (encodeHuman h <> "\n")
 
 -- | Remove the attached-human marker; 'True' when there was one to remove.
-removeHuman :: FilePath -> Name -> IO Bool
+removeHuman :: FilePath -> Text -> IO Bool
 removeHuman root name = do
   let path = humanPath root name
   exists <- doesFileExist path
@@ -243,7 +242,7 @@ removeHuman root name = do
 
 -- | Every name attached to this root, sorted. A directory scan, so it is
 -- evidence of what is on disk right now, not of what was attached earlier.
-humanNames :: FilePath -> IO [Name]
+humanNames :: FilePath -> IO [Text]
 humanNames root = do
   entries <- listDirectory root
   pure (sort [T.pack (drop (length humanPrefix) e) | e <- entries, humanPrefix `isPrefixOf` e])
@@ -252,7 +251,7 @@ humanNames root = do
 
 -- | Stamp the marker for a name now, reading the cursor it records from the
 -- name's own cursor file.
-attachHuman :: FilePath -> Name -> IO Human
+attachHuman :: FilePath -> Text -> IO Human
 attachHuman root name = do
   cursor <- readCursor root name
   at <- getCurrentTime
@@ -282,7 +281,7 @@ tailLog ::
   -- | Path to @log.jsonl@.
   FilePath ->
   -- | Subscribed names.
-  [Name] ->
+  [Text] ->
   -- | Starting cursor.
   Natural ->
   -- | Callback for one drained batch; return 'Halt' to stop.

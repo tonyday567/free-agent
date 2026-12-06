@@ -56,7 +56,6 @@ library
     FreeAgent.Backend.Usage
     FreeAgent.Cli.Bus
     FreeAgent.Cli.Config
-    FreeAgent.Protocol
     FreeAgent.Protocol.Bus
     FreeAgent.Protocol.BusFile
     FreeAgent.Protocol.Heartbeat
@@ -102,7 +101,6 @@ executable free-agent-axioma
     Axioma.Backend.StdPorts
     Axioma.Backend.Usage
     Axioma.Cli.Bus
-    Axioma.Protocol
     Axioma.Protocol.Bus
     Axioma.Protocol.BusFile
     Axioma.Protocol.Heartbeat
