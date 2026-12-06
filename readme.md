@@ -126,7 +126,7 @@ Main modules:
 - `FreeAgent.Protocol.BusFile` — a single-drainer fsnotify loop that commits batches to an explicit Agent channel and returns its final state.
 - `FreeAgent.Protocol.Heartbeat` — live process probes and independent retirement state.
 - `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.
-- `FreeAgent.Protocol.Runtime` — the channel-owned Backend seat loop. `RuntimeConfig` selects loading, checkpoints, and reports; failures are `Either RuntimeError`. The default library runner is silent and non-persisting, while the executable chooses file checkpoints and terminal rendering.
+- `FreeAgent.Protocol.Runtime` — the channel-owned Backend seat loop. `SeatAgent` supplies prompt and completed-turn legs; callers supply an already-loaded bus snapshot and `RuntimeAgents` for checkpoints and reports. Pending posts publish through the stamper channel and failures are `Either RuntimeError`. The executable chooses file checkpoints and terminal rendering.
 - `FreeAgent.Protocol.Refresh` — live JSON policy, composable usage observation and typed refresh requests, plus session preservation for an accepted request.
 - `FreeAgent.Agent` — circuit bodies and pure meetings.
 

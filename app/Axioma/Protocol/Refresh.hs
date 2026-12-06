@@ -14,10 +14,10 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
-import FreeAgent.Agent (Agent, runAgent)
+import FreeAgent.Agent (Agent, actionAgent, runAgent)
 import FreeAgent.Protocol.BusState (defaultBusState, readCursorAll, writeCursor)
 import FreeAgent.Protocol.Refresh
-  ( RefreshConfig (..),
+  ( RefreshAgents (..),
     RefreshObservation (..),
     RefreshPolicy (..),
     RefreshRequest (..),
@@ -48,22 +48,22 @@ refreshTopic verbosity = do
           (K (\() -> pure ((), "main output")))
       observed selected tokens =
         runAgent
-          (refresh (RefreshConfig (pure (Right selected)) (pure tokens)) mainAgent)
+          (refresh (RefreshAgents (actionAgent (const (pure (Right selected)))) (actionAgent (const (pure tokens)))) mainAgent)
           (initialRefreshState (), (now, ()))
   (belowState, (belowOutput, belowObservation)) <- observed (Just policy) (Right 149999)
   (dueState, (_, dueObservation)) <- observed (Just policy) (Right 150000)
   (errorState, (_, errorObservation)) <- observed (Just policy) (Left "usage unavailable")
   (disabledState, (disabledOutput, disabledObservation)) <-
     runAgent
-      (refresh (RefreshConfig (pure (Right Nothing)) (fail "disabled policy measured usage")) mainAgent)
+      (refresh (RefreshAgents (actionAgent (const (pure (Right Nothing)))) (actionAgent (const (fail "disabled policy measured usage")))) mainAgent)
       (initialRefreshState (), (now, ()))
   (_, (_, policyErrorObservation)) <-
     runAgent
-      (refresh (RefreshConfig (pure (Left "bad json")) (fail "invalid policy measured usage")) mainAgent)
+      (refresh (RefreshAgents (actionAgent (const (pure (Left "bad json")))) (actionAgent (const (fail "invalid policy measured usage")))) mainAgent)
       (initialRefreshState (), (now, ()))
   (pendingState, (_, pendingObservation)) <-
     runAgent
-      (refresh (RefreshConfig (pure (Right (Just policy))) (pure (Right 200000))) mainAgent)
+      (refresh (RefreshAgents (actionAgent (const (pure (Right (Just policy))))) (actionAgent (const (pure (Right 200000))))) mainAgent)
       (dueState, (later, ()))
   let request = RefreshRequest now 150000 policy
   agentChecks <-

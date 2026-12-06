@@ -89,7 +89,7 @@ saveBusState root state = do
     Left err -> Left ("Could not save bus state " <> T.pack path <> ": " <> T.pack (show err))
     Right () -> Right ()
 
-registerNames :: Foldable f => f Text -> BusState -> BusState
+registerNames :: (Foldable f) => f Text -> BusState -> BusState
 registerNames names state = state {busNames = Set.union (Set.fromList (toList names)) (busNames state)}
 
 registerAgent :: Text -> Set Text -> BusState -> BusState

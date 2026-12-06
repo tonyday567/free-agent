@@ -3,7 +3,7 @@
 -- | Refresh observations around an ordinary Agent, JSON protocol state, and
 -- session preservation for the protocol that accepts a refresh request.
 module FreeAgent.Protocol.Refresh
-  ( RefreshConfig (..),
+  ( RefreshAgents (..),
     RefreshPolicy (..),
     RefreshRequest (..),
     RefreshState (..),
@@ -43,9 +43,9 @@ data RefreshPolicy = RefreshPolicy
   }
   deriving (Eq, Show)
 
-data RefreshConfig = RefreshConfig
-  { refreshPolicy :: IO (Either Text (Maybe RefreshPolicy)),
-    refreshMeasure :: IO (Either Text Int)
+data RefreshAgents = RefreshAgents
+  { refreshPolicy :: Agent (K IO) () () (Either Text (Maybe RefreshPolicy)),
+    refreshMeasure :: Agent (K IO) () () (Either Text Int)
   }
 
 data RefreshRequest = RefreshRequest
@@ -81,22 +81,22 @@ initialRefreshState state = RefreshState state Nothing [] Nothing Nothing Nothin
 -- stop, restart, write files, or apply restart cadence. The accepting protocol
 -- acknowledges the request into 'refreshHistory' and clears 'refreshPending'.
 refresh ::
-  RefreshConfig ->
+  RefreshAgents ->
   Agent (K IO) s i o ->
   Agent (K IO) (RefreshState s o) (UTCTime, i) (o, RefreshObservation)
-refresh config mainAgent =
+refresh agents mainAgent =
   Channel
     ( K $ \(state, (at, input)) -> do
         (mainState', output) <- runAgent mainAgent (refreshMainState state, input)
         (usage, pending, observation) <- case refreshPending state of
           Just request -> pure (refreshUsage state, Just request, RefreshRequested request)
           Nothing -> do
-            selected <- refreshPolicy config
+            selected <- snd <$> runAgent (refreshPolicy agents) ((), ())
             case selected of
               Left err -> pure (refreshUsage state, Nothing, RefreshPolicyUnavailable err)
               Right Nothing -> pure (refreshUsage state, Nothing, RefreshDisabled)
               Right (Just policy) -> do
-                measured <- refreshMeasure config
+                measured <- snd <$> runAgent (refreshMeasure agents) ((), ())
                 case measured of
                   Left err -> pure (Just (Left err), Nothing, RefreshUsageUnavailable err)
                   Right tokens

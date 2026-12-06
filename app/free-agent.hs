@@ -15,14 +15,16 @@
 --   free-agent status [ROOT]
 module Main (main) where
 
-import Circuit.Post (Post (..))
+import Circuit.Category (K (..))
+import Circuit.Channel (Channel (Channel))
+import Circuit.Post (PendingPost, Post (..))
 import Control.Monad (forM_)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time (UTCTime)
 import Data.Version (showVersion)
+import FreeAgent.Agent (actionAgent)
 import FreeAgent.Backend (BareConfig (..), acpBackend, commandBackend, defaultBareConfig, directHttpBackend, dshAcpBackend, dshBackend, gatewayBackend, hermesBackend, kimiBackend)
 import FreeAgent.Backend.Acp (AcpConfig (..), defaultAcpConfig)
 import FreeAgent.Backend.Gateway (GatewayConfig (..), defaultGatewayConfig)
@@ -50,13 +52,13 @@ import FreeAgent.Protocol.BusState (loadBusState, saveBusState)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
     RebootConfig (..),
-    RuntimeConfig (..),
+    RuntimeAgents (..),
     RuntimeError,
     RuntimeEvent (..),
     Seat (..),
     renderRuntimeError,
-    runRefreshedSeatWith,
-    runSeatWith,
+    runRefreshedSeat,
+    runSeat,
   )
 import Numeric.Natural (Natural)
 import Options.Applicative
@@ -248,15 +250,24 @@ runBackend (BackendGateway cfg) = runGateway cfg
 -- Shared seat configuration
 -- ---------------------------------------------------------------------------
 
-cliRuntimeConfig :: FilePath -> RuntimeConfig
-cliRuntimeConfig root =
-  RuntimeConfig
-    { runtimeLoad = loadBusState root,
-      runtimeCheckpoint = saveBusState root,
-      runtimeReport = \case
+cliRuntimeAgents :: FilePath -> RuntimeAgents
+cliRuntimeAgents root =
+  RuntimeAgents
+    { runtimeCheckpoint = actionAgent (saveBusState root),
+      runtimeReport = actionAgent $ \case
         RuntimeInfo line -> TIO.putStrLn line
         RuntimeWarning line -> TIO.hPutStrLn stderr line
     }
+
+runCliSeat :: FilePath -> Seat -> IO ()
+runCliSeat root seat = do
+  loaded <- loadBusState root
+  runSeat (cliRuntimeAgents root) loaded seat >>= finishRuntime
+
+runCliRefreshedSeat :: FilePath -> RebootConfig -> Seat -> IO ()
+runCliRefreshedSeat root rebootConfig seat = do
+  loaded <- loadBusState root
+  runRefreshedSeat (cliRuntimeAgents root) loaded rebootConfig seat >>= finishRuntime
 
 finishRuntime :: Either RuntimeError () -> IO ()
 finishRuntime = \case
@@ -270,14 +281,20 @@ agentNameOf (n : _) = n
 defaultSessionFile :: FilePath -> [Text] -> FilePath
 defaultSessionFile root names = root </> ".sessions" </> T.unpack (agentNameOf names) <> ".sid"
 
-decoratePost :: (UTCTime, Post Natural [] Text Text) -> (UTCTime, Post Natural [] Text Text)
-decoratePost (ts, Post identity authors routes edges content) =
-  (ts, Post identity authors routes edges decorated)
+decoratePost :: Post Natural [] Text Text -> Post Natural [] Text Text
+decoratePost (Post identity authors routes edges content) =
+  Post identity authors routes edges decorated
   where
     decorated = "[post " <> T.pack (show identity) <> "] " <> T.intercalate "," authors <> ": " <> content
 
-renderMail :: [(UTCTime, Post Natural [] Text Text)] -> Text
-renderMail = T.intercalate "\n\n" . map (post . snd . decoratePost)
+renderMail :: [Post Natural [] Text Text] -> Text
+renderMail = T.intercalate "\n\n" . map (post . decoratePost)
+
+mailCommit :: K IO (Maybe Text, [Post Natural [] Text Text]) Text
+mailCommit = K (pure . renderMail . snd)
+
+carryOnEmit :: K IO () (AfterTurn, [PendingPost Natural [] Text Text])
+carryOnEmit = K (const (pure (CarryOn, [])))
 
 runHermes :: HermesConfig -> IO ()
 runHermes = runHermesRefresh
@@ -285,7 +302,7 @@ runHermes = runHermesRefresh
 runHermesRefresh :: HermesConfig -> IO ()
 runHermesRefresh cfg = do
   (seat, sessionFile) <- hermesSeat cfg
-  runRefreshedSeatWith (cliRuntimeConfig (hcRoot cfg)) (RebootConfig sessionFile) seat >>= finishRuntime
+  runCliRefreshedSeat (hcRoot cfg) (RebootConfig sessionFile) seat
 
 hermesSeat :: HermesConfig -> IO (Seat, FilePath)
 hermesSeat cfg = do
@@ -295,11 +312,11 @@ hermesSeat cfg = do
       sessionFile = fromMaybe (defaultSessionFile root names) (hcSessionFile cfg)
       framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       backend = hermesBackend (hcModel cfg) (hcProvider cfg) (hcReasoning cfg) (hcYolo cfg) sessionFile
-      promptFor handoff storedBatch =
+      promptFor (handoff, storedBatch) =
         pure (framedPrompt <> fromMaybe "" handoff <> "\n\nUser messages:\n" <> renderMail storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  pure (Seat agentName names root backend promptFor (const (pure (CarryOn []))), sessionFile)
+  pure (Seat agentName names root backend (Channel (K promptFor) carryOnEmit), sessionFile)
 
 runKimi :: KimiConfig -> IO ()
 runKimi cfg = do
@@ -307,10 +324,10 @@ runKimi cfg = do
       agentName = agentNameOf names
       sessionFile = fromMaybe (defaultSessionFile (kcRoot cfg) names) (kcSessionFile cfg)
       backend = kimiBackend (kcModel cfg) (kcProvider cfg) sessionFile
-      promptFor _ = pure . ("\n\nUser messages:\n" <>) . renderMail
+      promptFor (_, storedBatch) = pure ("\n\nUser messages:\n" <> renderMail storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  runSeatWith (cliRuntimeConfig (kcRoot cfg)) (Seat agentName names (kcRoot cfg) backend promptFor (const (pure (CarryOn [])))) >>= finishRuntime
+  runCliSeat (kcRoot cfg) (Seat agentName names (kcRoot cfg) backend (Channel (K promptFor) carryOnEmit))
 
 runDsh :: DshConfig -> IO ()
 runDsh cfg = do
@@ -322,7 +339,7 @@ runDsh cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack (dcDshPatch cfg)
   forM_ (dcDshModelPatch cfg) $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeatWith (cliRuntimeConfig (dcRoot cfg)) (Seat agentName names (dcRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn [])))) >>= finishRuntime
+  runCliSeat (dcRoot cfg) (Seat agentName names (dcRoot cfg) backend (Channel mailCommit carryOnEmit))
 
 runDshAcp :: DshAcpConfig -> IO ()
 runDshAcp cfg = do
@@ -352,7 +369,7 @@ runDshAcp cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack basePatch
   forM_ modelPatch $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeatWith (cliRuntimeConfig root) (Seat agentName names root backend (const (pure . renderMail)) (const (pure (CarryOn [])))) >>= finishRuntime
+  runCliSeat root (Seat agentName names root backend (Channel mailCommit carryOnEmit))
 
 acpTurnMicros :: Int
 acpTurnMicros = 600_000_000
@@ -368,7 +385,7 @@ runAcp cfg = do
           acpTurnMicros
           framedPrompt
   TIO.putStrLn $ "   protocol: acp (" <> T.pack (acAcpCommand cfg) <> ")"
-  runSeatWith (cliRuntimeConfig (acRoot cfg)) (Seat agentName names (acRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn [])))) >>= finishRuntime
+  runCliSeat (acRoot cfg) (Seat agentName names (acRoot cfg) backend (Channel mailCommit carryOnEmit))
 
 runLlm :: LlmConfig -> IO ()
 runLlm cfg = do
@@ -390,7 +407,7 @@ runLlm cfg = do
           backend = directHttpBackend bareCfg ""
       TIO.putStrLn $ "   base: " <> baseUrl bareCfg
       TIO.putStrLn $ "   model: " <> model bareCfg
-      runSeatWith (cliRuntimeConfig (lcRoot cfg)) (Seat agentName names (lcRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn [])))) >>= finishRuntime
+      runCliSeat (lcRoot cfg) (Seat agentName names (lcRoot cfg) backend (Channel mailCommit carryOnEmit))
 
 runGateway :: GatewayCliConfig -> IO ()
 runGateway cfg = do
@@ -401,7 +418,7 @@ runGateway cfg = do
       gwCfg = defaultGatewayConfig {gwBaseUrl = gcwBaseUrl cfg, gwKeyEnv = gcwKeyEnv cfg, gwCwd = home </> "pit"}
       backend = gatewayBackend gwCfg framedPrompt
   TIO.putStrLn $ "   gateway: " <> gwBaseUrl gwCfg
-  runSeatWith (cliRuntimeConfig (gcwRoot cfg)) (Seat agentName names (gcwRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn [])))) >>= finishRuntime
+  runCliSeat (gcwRoot cfg) (Seat agentName names (gcwRoot cfg) backend (Channel mailCommit carryOnEmit))
 
 runCommand :: CommandConfig -> IO ()
 runCommand cfg = do
@@ -418,4 +435,4 @@ runCommand cfg = do
           <> " came after `--`, so it is the command's argv and the seat never saw "
           <> (if length shadowed == 1 then "it." else "them.")
           <> " Put the seat's own flags before --cmd: `--root bus/ --cmd /bin/sh -- -c ...`"
-  runSeatWith (cliRuntimeConfig (ccRoot cfg)) (Seat agentName names (ccRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn [])))) >>= finishRuntime
+  runCliSeat (ccRoot cfg) (Seat agentName names (ccRoot cfg) backend (Channel mailCommit carryOnEmit))

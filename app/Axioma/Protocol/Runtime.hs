@@ -7,18 +7,20 @@ where
 
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
+import Circuit.Category (K (..))
+import Circuit.Channel (Channel (Channel))
 import Control.Exception (bracket)
 import Control.Monad (when)
 import Data.Text qualified as T
+import FreeAgent.Agent (actionAgent)
 import FreeAgent.Backend (commandBackend)
 import FreeAgent.Protocol.Bus (readFileStrict)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
-    RuntimeConfig (..),
+    RuntimeAgents (..),
     RuntimeError (..),
     Seat (..),
-    defaultRuntimeConfig,
-    runSeatWith,
+    runSeat,
   )
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.Directory (removePathForcibly)
@@ -29,9 +31,13 @@ runtimeTopic :: Verbosity -> IO [Bool]
 runtimeTopic verbosity = do
   when (verbosity == Axioms) $ putStrLn "runtime error boundary"
   root <- tempRoot "free-agent-runtime-error"
-  let config = defaultRuntimeConfig {runtimeLoad = pure (Left "bad snapshot")}
-      seat = Seat "seat" ["seat"] root (commandBackend "/bin/echo" []) (\_ _ -> pure "") (const (pure (CarryOn [])))
-  (result, errorOutput) <- captureStderr root (runSeatWith config seat)
+  let agents =
+        RuntimeAgents
+          { runtimeCheckpoint = actionAgent (\_ -> ioError (userError "checkpoint called before startup")),
+            runtimeReport = actionAgent (\_ -> ioError (userError "report called before startup"))
+          }
+      seat = Seat "seat" ["seat"] root (commandBackend "/bin/echo" []) (Channel (K (\_ -> pure "")) (K (const (pure (CarryOn, [])))))
+  (result, errorOutput) <- captureStderr root (runSeat agents (Left "bad snapshot") seat)
   verdict <-
     checkV verbosity "a load failure is an Either with no library stderr" $
       result == Left (RuntimeLoadError "bad snapshot") && T.null errorOutput
