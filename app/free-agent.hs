@@ -15,7 +15,6 @@
 --   free-agent status [ROOT] [--threshold SECS]
 module Main (main) where
 
-import Circuit.Parser.Framing (TimedPost)
 import Circuit.Post (Post (..), pendingPost)
 import Control.Monad (forM_)
 import Data.IORef (newIORef, readIORef, writeIORef)
@@ -23,7 +22,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time (NominalDiffTime, getCurrentTime)
+import Data.Time (NominalDiffTime, UTCTime, getCurrentTime)
 import Data.Version (showVersion)
 import FreeAgent.Agent (Name)
 import FreeAgent.Backend (BareConfig (..), acpBackend, commandBackend, defaultBareConfig, directHttpBackend, dshAcpBackend, dshBackend, gatewayBackend, hermesBackend, kimiBackend)
@@ -53,6 +52,7 @@ import FreeAgent.Protocol (defaultProtocol, protocolSummary)
 import FreeAgent.Protocol.Mark (Mark (StandDown), markGlyph)
 import FreeAgent.Protocol.Refresh (preserveForRefresh, refreshCadence, refreshDue, refreshExitCode, refreshRequestPath, writeRefreshRequest)
 import FreeAgent.Protocol.Runtime (Seat (..), runSeat)
+import Numeric.Natural (Natural)
 import Options.Applicative
 import Paths_free_agent (version)
 import System.Directory (createDirectoryIfMissing, doesFileExist, getHomeDirectory, makeAbsolute)
@@ -304,13 +304,13 @@ agentNameOf (n : _) = n
 defaultSessionFile :: FilePath -> [Name] -> FilePath
 defaultSessionFile root names = root </> ".sessions" </> T.unpack (agentNameOf names) <> ".sid"
 
-decoratePost :: TimedPost -> TimedPost
+decoratePost :: (UTCTime, Post Natural [] Text Text) -> (UTCTime, Post Natural [] Text Text)
 decoratePost (ts, Post identity authors routes edges content) =
   (ts, Post identity authors routes edges decorated)
   where
     decorated = "[post " <> T.pack (show identity) <> "] " <> T.intercalate "," authors <> ": " <> content
 
-renderMail :: [TimedPost] -> Text
+renderMail :: [(UTCTime, Post Natural [] Text Text)] -> Text
 renderMail = T.intercalate "\n\n" . map (post . snd . decoratePost)
 
 runHermes :: Int -> HermesConfig -> IO ()

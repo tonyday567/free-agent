@@ -34,7 +34,7 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Body, Channel (..))
-import Circuit.Parser.Framing (RowError (..), TimedPost, decodeLog, encodeRow)
+import Circuit.Parser.Framing (RowError (..), decodeLog, encodeRow)
 import Circuit.Post (PendingPost, Post (..), deliversTo)
 import Circuit.Post.Graph (PostGraph, fromPosts, insertPost, nextStamp)
 import Control.Concurrent (threadDelay)
@@ -55,7 +55,7 @@ import System.IO.Unsafe (unsafePerformIO)
 
 -- | Append one post through a one-shot incremental channel. Long-lived runners
 -- should initialise once and use 'commitStamper' or 'stamperBody' instead.
-postLocal :: FilePath -> PendingPost Natural [] Text Text -> IO TimedPost
+postLocal :: FilePath -> PendingPost Natural [] Text Text -> IO (UTCTime, Post Natural [] Text Text)
 postLocal root make = do
   state <- initialiseStamper root
   snd <$> commitStamper root (state, make)
@@ -87,7 +87,7 @@ refreshStamper root state = withStamperLock root $ \path -> do
   refreshed <- syncLocked path state
   pure (refreshed, stamperGraph refreshed)
 
-commitStamper :: FilePath -> (Stamper, PendingPost Natural [] Text Text) -> IO (Stamper, TimedPost)
+commitStamper :: FilePath -> (Stamper, PendingPost Natural [] Text Text) -> IO (Stamper, (UTCTime, Post Natural [] Text Text))
 commitStamper root (state, make) = withStamperLock root $ \path -> do
   synced <- syncLocked path state
   now <- getCurrentTime
@@ -134,7 +134,7 @@ readTail path offset = withFile path ReadMode $ \h -> do
     ioError (userError "FreeAgent.Protocol.Bus: short incremental read")
   pure bytes
 
-decodeBytes :: FilePath -> BS.ByteString -> IO [TimedPost]
+decodeBytes :: FilePath -> BS.ByteString -> IO [(UTCTime, Post Natural [] Text Text)]
 decodeBytes path =
   either (ioError . userError . formatDecodeErrors path) pure . decodeLogStrict . TE.decodeUtf8
 
@@ -188,13 +188,13 @@ readFileStrict path = withBusFiles (TE.decodeUtf8 <$> BS.readFile path)
 
 -- | Strictly read and decode a stored log. Any malformed nonblank row fails
 -- the whole read and names its row, character offset and parser reason.
-readLogStrict :: FilePath -> IO [TimedPost]
+readLogStrict :: FilePath -> IO [(UTCTime, Post Natural [] Text Text)]
 readLogStrict path = do
   content <- readFileStrict path
   either (ioError . userError . formatDecodeErrors path) pure (decodeLogStrict content)
 
 -- | Decode a complete JSONL log through the canonical row codec.
-decodeLogStrict :: Text -> Either RowError [TimedPost]
+decodeLogStrict :: Text -> Either RowError [(UTCTime, Post Natural [] Text Text)]
 decodeLogStrict = decodeLog
 
 formatDecodeErrors :: FilePath -> RowError -> String
@@ -211,7 +211,7 @@ formatDecodeErrors path (RowError row offset reason) =
 -- | Select addressed posts with ids at or after the cursor. The cursor is the
 -- next unprocessed id. This is pure; file waiting and incremental reads belong
 -- to the watcher.
-readSince :: [TimedPost] -> [Name] -> Natural -> [TimedPost]
+readSince :: [(UTCTime, Post Natural [] Text Text)] -> [Name] -> Natural -> [(UTCTime, Post Natural [] Text Text)]
 readSince posts names since =
   [ stored
   | stored <- posts,

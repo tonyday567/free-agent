@@ -9,7 +9,6 @@ module FreeAgent.Protocol.Runtime
   )
 where
 
-import Circuit.Parser.Framing (TimedPost)
 import Circuit.Post (PendingPost, Post (..), pendingPost)
 import Control.Exception (IOException, bracket, onException, throwIO, try)
 import Control.Monad (forM)
@@ -59,7 +58,7 @@ data Seat = Seat
     seatNames :: [Name],
     seatRoot :: FilePath,
     seatBackend :: Backend,
-    seatPrompt :: [TimedPost] -> IO Text,
+    seatPrompt :: [(UTCTime, Post Natural [] Text Text)] -> IO Text,
     seatAfterCompleted :: IO [PendingPost Natural [] Text Text]
   }
 

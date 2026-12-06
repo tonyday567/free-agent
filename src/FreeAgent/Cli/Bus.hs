@@ -59,7 +59,7 @@ module FreeAgent.Cli.Bus
   )
 where
 
-import Circuit.Parser.Framing (TimedPost, decodePendingPost, encodeRow)
+import Circuit.Parser.Framing (decodePendingPost, encodeRow)
 import Circuit.Parser.Json (decodeJson)
 import Circuit.Post (PendingPost, Post (..), deliversTo, pendingPost)
 import Control.Exception (IOException, SomeException, displayException, try)
@@ -94,7 +94,7 @@ import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.Posix.Signals (nullSignal, signalProcess)
 import System.Posix.Types (CPid)
 
-wirePost :: TimedPost -> Post Natural [] Text Text
+wirePost :: (UTCTime, Post Natural [] Text Text) -> Post Natural [] Text Text
 wirePost = snd
 
 -- | Cascade depth: 0 is a census, 1 adds rows, 2 adds verbatim evidence.
@@ -355,7 +355,7 @@ resolveRoot root = do
     _ -> root
 
 -- | Post to a root, refusing loudly when there is no bus there.
-postChecked :: FilePath -> PendingPost Natural [] Text Text -> IO (TimedPost)
+postChecked :: FilePath -> PendingPost Natural [] Text Text -> IO ((UTCTime, Post Natural [] Text Text))
 postChecked root p = do
   requireBus root
   postLocal root p
@@ -446,7 +446,7 @@ runWatch root names = do
 -- | Strictly decode the complete log. A malformed row is an error, never an
 -- empty view; the diagnostic carries its 1-based row and 0-based character
 -- offset.
-loadPosts :: FilePath -> IO [TimedPost]
+loadPosts :: FilePath -> IO [(UTCTime, Post Natural [] Text Text)]
 loadPosts = readLogStrict
 
 -- | Read a thread (all posts sharing a root id with the given post), or
@@ -489,7 +489,7 @@ runInbox root name markRead depth = do
     writeCursor root' name (highestId shown + 1)
 
 -- | The highest id in a non-empty set of stored posts.
-highestId :: [TimedPost] -> Natural
+highestId :: [(UTCTime, Post Natural [] Text Text)] -> Natural
 highestId = maximum . map (stamp . snd)
 
 -- | Record NAME as the human attached to this root: write the per-root
@@ -589,7 +589,7 @@ runReady protocol root depth = do
 
 -- | Open TASK offers that have no claim, owner DONE, or unresolved blocker.
 -- A directed TASK is assigned at creation and is therefore not an open offer.
-readyPosts :: Protocol -> [TimedPost] -> [TimedPost]
+readyPosts :: Protocol -> [(UTCTime, Post Natural [] Text Text)] -> [(UTCTime, Post Natural [] Text Text)]
 readyPosts protocol posts = filter isReady [task | task <- posts, isRootTask protocol task, null (to (wirePost task))]
   where
     index = componentIndex posts
@@ -625,7 +625,7 @@ readyPosts protocol posts = filter isReady [task | task <- posts, isRootTask pro
 
 -- | Diagnose CLAIM and DONE posts that cannot settle any incomplete public
 -- offer because they lie outside every such offer's thread component.
-readyWarnings :: Protocol -> [TimedPost] -> [Text]
+readyWarnings :: Protocol -> [(UTCTime, Post Natural [] Text Text)] -> [Text]
 readyWarnings protocol posts =
   [ warning stray offer
   | stray <- posts,
@@ -685,7 +685,7 @@ idDistance a b
 
 -- | Choose the closest-looking offer without changing offer or component
 -- semantics: an explicit id wins, then shared body tokens, then id distance.
-resemblingOffer :: TimedPost -> [TimedPost] -> Maybe (TimedPost)
+resemblingOffer :: (UTCTime, Post Natural [] Text Text) -> [(UTCTime, Post Natural [] Text Text)] -> Maybe ((UTCTime, Post Natural [] Text Text))
 resemblingOffer stray offers =
   listToMaybe
     [ offer
@@ -710,7 +710,7 @@ resemblingOffer stray offers =
 -- | The thread component holding a post, looked up by post id from a
 -- partition built once by 'componentIndex'. The fallback to @[task]@ keeps
 -- the prior behaviour when a post belongs to no slice.
-componentOf :: Map.Map Natural [TimedPost] -> TimedPost -> [TimedPost]
+componentOf :: Map.Map Natural [(UTCTime, Post Natural [] Text Text)] -> (UTCTime, Post Natural [] Text Text) -> [(UTCTime, Post Natural [] Text Text)]
 componentOf index task =
   case Map.lookup (stamp (snd task)) index of
     Just vs -> sortOn (stamp . snd) vs
@@ -720,7 +720,7 @@ data ThreadRoot = ResolvedRoot Natural | UnresolvedParent Natural
   deriving (Eq, Ord)
 
 -- | Group posts by the existing least-resolved-parent thread rule.
-threadComponents :: [TimedPost] -> [[TimedPost]]
+threadComponents :: [(UTCTime, Post Natural [] Text Text)] -> [[(UTCTime, Post Natural [] Text Text)]]
 threadComponents posts = Map.elems groups
   where
     frameId = stamp . snd
@@ -741,26 +741,26 @@ threadComponents posts = Map.elems groups
     groups = Map.fromListWith (++) [(rootOf p, [p]) | p <- posts]
 
 -- | Post-id to thread-component index for READY.
-componentIndex :: [TimedPost] -> Map.Map Natural [TimedPost]
+componentIndex :: [(UTCTime, Post Natural [] Text Text)] -> Map.Map Natural [(UTCTime, Post Natural [] Text Text)]
 componentIndex posts =
   Map.fromList [(stamp (snd p), vs) | vs <- threadComponents posts, p <- vs]
 
-taskOwner :: Protocol -> TimedPost -> [TimedPost] -> Maybe Name
+taskOwner :: Protocol -> (UTCTime, Post Natural [] Text Text) -> [(UTCTime, Post Natural [] Text Text)] -> Maybe Name
 taskOwner protocol task component =
   case to (wirePost task) of
     [assignee] -> Just assignee
     [] -> listToMaybe [author | reply <- component, hasPostKind protocol Claim (post (wirePost reply)), author <- from (wirePost reply)]
     _ -> Nothing
 
-taskComplete :: Protocol -> Maybe Name -> [TimedPost] -> Bool
+taskComplete :: Protocol -> Maybe Name -> [(UTCTime, Post Natural [] Text Text)] -> Bool
 taskComplete protocol owner component =
   maybe False (\name -> any (\reply -> hasPostKind protocol Done (post (wirePost reply)) && name `elem` from (wirePost reply)) component) owner
 
-isRootTask :: Protocol -> TimedPost -> Bool
+isRootTask :: Protocol -> (UTCTime, Post Natural [] Text Text) -> Bool
 isRootTask protocol stored = null (edge (wirePost stored)) && hasPostKind protocol Task (post (wirePost stored))
 
 -- | Print the group selected by the least-resolved-parent thread rule.
-runThreadView :: [TimedPost] -> Natural -> Depth -> IO ()
+runThreadView :: [(UTCTime, Post Natural [] Text Text)] -> Natural -> Depth -> IO ()
 runThreadView posts tid depth =
   case [vs | vs <- threadComponents posts, any ((== tid) . stamp . snd) vs] of
     (vs : _) -> traverse_ (TIO.putStrLn . renderWirePost depth) (sortOn (stamp . snd) vs)
@@ -770,7 +770,7 @@ runThreadView posts tid depth =
 
 -- | Render a stored post at a cascade depth: the route, the line, the
 -- verbatim frame.
-renderWirePost :: Depth -> TimedPost -> Text
+renderWirePost :: Depth -> (UTCTime, Post Natural [] Text Text) -> Text
 renderWirePost = renderWirePostWith (const "")
 
 -- | 'renderWirePost' with a per-name label appended to the names of the head
@@ -779,7 +779,7 @@ renderWirePost = renderWirePostWith (const "")
 --
 -- The label annotates names the row already carries; it adds, removes and
 -- reorders nothing, so a view's rows are the same rows with or without it.
-renderWirePostWith :: (Name -> Text) -> Depth -> TimedPost -> Text
+renderWirePostWith :: (Name -> Text) -> Depth -> (UTCTime, Post Natural [] Text Text) -> Text
 renderWirePostWith label (Depth d) stored
   | d <= 0 = headLine
   | d == 1 = headLine <> " " <> excerpt
@@ -865,11 +865,11 @@ data StatusRow = StatusRow
     statusUnread :: Int,
     statusCursor :: Maybe Natural,
     statusHeartbeat :: Maybe Heartbeat,
-    statusLast :: Maybe (TimedPost)
+    statusLast :: Maybe ((UTCTime, Post Natural [] Text Text))
   }
 
 data StatusSnapshot = StatusSnapshot
-  { snapshotLast :: Maybe (TimedPost),
+  { snapshotLast :: Maybe ((UTCTime, Post Natural [] Text Text)),
     snapshotRows :: [StatusRow]
   }
 
@@ -933,7 +933,7 @@ renderStatus (Depth d) snapshot =
       | d <= 0 = []
       | otherwise = concatMap (renderStatusRow d) rows
 
-statusHeader :: Maybe (TimedPost) -> [StatusRow] -> Text
+statusHeader :: Maybe ((UTCTime, Post Natural [] Text Text)) -> [StatusRow] -> Text
 statusHeader mlast rows =
   T.intercalate " " (counts <> ["| " <> lastText])
   where

@@ -11,7 +11,7 @@ import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
-import Circuit.Parser.Framing (RowError (..), TimedPost)
+import Circuit.Parser.Framing (RowError (..))
 import Circuit.Post (Post (..), pendingPost)
 import Circuit.Post.Graph (nextStamp, toPosts)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
@@ -19,7 +19,9 @@ import Control.Exception (SomeException, displayException, try)
 import Control.Monad (when)
 import Data.List (sort)
 import Data.Text qualified as T
+import Data.Time (UTCTime)
 import FreeAgent.Protocol.Bus (decodeLogStrict, initialiseStamper, postLocal, readLogStrict, stamperBody, stamperGraph, withBusFiles)
+import Numeric.Natural (Natural)
 import System.Directory (removePathForcibly)
 import System.FilePath ((</>))
 import System.IO (IOMode (AppendMode), withFile)
@@ -101,7 +103,7 @@ busTopic verbosity = do
       case settled of
         Just (Right _) -> True
         _ -> False
-    (posts :: [TimedPost]) <- readLogStrict (root </> "log.jsonl")
+    (posts :: [(UTCTime, Post Natural [] T.Text T.Text)]) <- readLogStrict (root </> "log.jsonl")
     postsCheck <-
       checkV verbosity "both posts survive the excluded handle windows" $
         length posts == 2
@@ -136,7 +138,7 @@ busTopic verbosity = do
         idsCheck <-
           checkV verbosity "locked appends return every unique file id exactly once" $
             sort (concat collected) == [0 .. total - 1]
-        (posts :: [TimedPost]) <- readLogStrict (root </> "log.jsonl")
+        (posts :: [(UTCTime, Post Natural [] T.Text T.Text)]) <- readLogStrict (root </> "log.jsonl")
         postsCheck <-
           checkV verbosity "the file contains every locked append exactly once" $
             sort (map (stamp . snd) posts) == [0 .. total - 1]

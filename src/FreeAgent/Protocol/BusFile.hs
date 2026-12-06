@@ -30,9 +30,8 @@ module FreeAgent.Protocol.BusFile
   )
 where
 
-import Circuit.Parser.Framing (TimedPost)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
-import Circuit.Post (stamp)
+import Circuit.Post (Post, stamp)
 import Control.Concurrent.MVar (newMVar, withMVar)
 import Control.Concurrent.STM
   ( atomically,
@@ -287,7 +286,7 @@ tailLog ::
   -- | Starting cursor.
   Natural ->
   -- | Callback for one drained batch; return 'Halt' to stop.
-  ([TimedPost] -> IO Flow) ->
+  ([(UTCTime, Post Natural [] Text Text)] -> IO Flow) ->
   IO ()
 tailLog path names startCursor cb = do
   exists <- doesFileExist path
