@@ -63,9 +63,8 @@ data RefreshObservation
   | RefreshRequested RefreshRequest
   deriving (Eq, Show)
 
-data RefreshState s o = RefreshState
-  { refreshMainState :: s,
-    refreshUsage :: Maybe (Either Text Int),
+data RefreshState o = RefreshState
+  { refreshUsage :: Maybe (Either Text Int),
     refreshHistory :: [UTCTime],
     refreshPending :: Maybe RefreshRequest,
     refreshOutput :: Maybe o,
@@ -73,21 +72,21 @@ data RefreshState s o = RefreshState
   }
   deriving (Eq, Show)
 
-initialRefreshState :: s -> RefreshState s o
-initialRefreshState state = RefreshState state Nothing [] Nothing Nothing Nothing
+initialRefreshState :: RefreshState o
+initialRefreshState = RefreshState Nothing [] Nothing Nothing Nothing
 
--- | Run an ordinary Agent and reread its resolved policy after each step. A
+-- | Run a unit-state Agent and reread its resolved policy after each step. A
 -- due threshold creates a pending request carrying that policy; it does not
 -- stop, restart, write files, or apply restart cadence. The accepting protocol
 -- acknowledges the request into 'refreshHistory' and clears 'refreshPending'.
 refresh ::
   RefreshAgents ->
-  Agent (K IO) s i o ->
-  Agent (K IO) (RefreshState s o) (UTCTime, i) (o, RefreshObservation)
+  Agent (K IO) () i o ->
+  Agent (K IO) (RefreshState o) (UTCTime, i) (o, RefreshObservation)
 refresh agents mainAgent =
   Channel
     ( K $ \(state, (at, input)) -> do
-        (mainState', output) <- runAgent mainAgent (refreshMainState state, input)
+        (_, output) <- runAgent mainAgent ((), input)
         (usage, pending, observation) <- case refreshPending state of
           Just request -> pure (refreshUsage state, Just request, RefreshRequested request)
           Nothing -> do
@@ -106,8 +105,7 @@ refresh agents mainAgent =
                     | otherwise -> pure (Just (Right tokens), Nothing, RefreshObserved tokens)
         pure
           state
-            { refreshMainState = mainState',
-              refreshUsage = usage,
+            { refreshUsage = usage,
               refreshPending = pending,
               refreshOutput = Just output,
               refreshObservation = Just observation

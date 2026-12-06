@@ -49,18 +49,18 @@ refreshTopic verbosity = do
       observed selected tokens =
         runAgent
           (refresh (RefreshAgents (actionAgent (const (pure (Right selected)))) (actionAgent (const (pure tokens)))) mainAgent)
-          (initialRefreshState (), (now, ()))
+          (initialRefreshState, (now, ()))
   (belowState, (belowOutput, belowObservation)) <- observed (Just policy) (Right 149999)
   (dueState, (_, dueObservation)) <- observed (Just policy) (Right 150000)
   (errorState, (_, errorObservation)) <- observed (Just policy) (Left "usage unavailable")
   (disabledState, (disabledOutput, disabledObservation)) <-
     runAgent
       (refresh (RefreshAgents (actionAgent (const (pure (Right Nothing)))) (actionAgent (const (fail "disabled policy measured usage")))) mainAgent)
-      (initialRefreshState (), (now, ()))
+      (initialRefreshState, (now, ()))
   (_, (_, policyErrorObservation)) <-
     runAgent
       (refresh (RefreshAgents (actionAgent (const (pure (Left "bad json")))) (actionAgent (const (fail "invalid policy measured usage")))) mainAgent)
-      (initialRefreshState (), (now, ()))
+      (initialRefreshState, (now, ()))
   (pendingState, (_, pendingObservation)) <-
     runAgent
       (refresh (RefreshAgents (actionAgent (const (pure (Right (Just policy))))) (actionAgent (const (pure (Right 200000))))) mainAgent)

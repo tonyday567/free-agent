@@ -1,3 +1,4 @@
+{-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The live seat runtime over one Backend session. Bus bookkeeping moves
@@ -68,6 +69,7 @@ import FreeAgent.Protocol.Refresh
     refreshCadence,
     refreshPolicyPath,
   )
+import GHC.Generics (Generic)
 import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute)
 import System.Environment (setEnv)
@@ -86,28 +88,30 @@ type SeatAgent = Channel (,) (,) (Maybe Text) Text () AfterTurn (K IO) [Post Nat
 data Seat = Seat
   { seatName :: Text,
     seatNames :: [Text],
-    seatRoot :: FilePath,
-    seatBackend :: Backend,
-    seatAgent :: SeatAgent
+    seatRoot :: FilePath
   }
+  deriving (Eq, Show, Generic)
 
 data AfterTurn
   = CarryOn
   | StopAfter RefreshRequest
+  deriving (Eq, Show, Generic)
 
 type CompletedTurn = (AfterTurn, [PendingPost Natural [] Text Text])
 
 newtype RebootConfig = RebootConfig
   { rebootSessionFile :: FilePath
   }
+  deriving (Eq, Show, Generic)
 
 data RuntimeAgents = RuntimeAgents
-  { runtimeCheckpoint :: Agent (K IO) BusState BusState (Either Text ()),
-    runtimeReport :: Agent (K IO) RuntimeEvent RuntimeEvent ()
+  { runtimeCheckpoint :: Agent (K IO) BusState () (Either Text ()),
+    runtimeReport :: Agent (K IO) () RuntimeEvent ()
   }
+  deriving (Generic)
 
 data RuntimeEvent = RuntimeInfo Text | RuntimeWarning Text
-  deriving (Eq, Show)
+  deriving (Eq, Show, Generic)
 
 data RuntimeError
   = RuntimeLoadError Text
@@ -116,7 +120,7 @@ data RuntimeError
   | RuntimeBackendUnavailable Text
   | RuntimeBackendFailed Text
   | RuntimeRefreshCadence
-  deriving (Eq, Show)
+  deriving (Eq, Show, Generic)
 
 renderRuntimeError :: RuntimeError -> Text
 renderRuntimeError = \case
@@ -132,10 +136,11 @@ data BatchFootprint = BatchFootprint
     footprintTranscript :: [(Natural, Text)],
     footprintActive :: Bool
   }
+  deriving (Eq, Show, Generic)
 
 type RefreshMachine =
-  ( Agent (K IO) (RefreshState (Maybe CompletedTurn) CompletedTurn) (UTCTime, ()) (CompletedTurn, RefreshObservation),
-    RefreshState (Maybe CompletedTurn) CompletedTurn
+  ( Agent (K IO) (RefreshState CompletedTurn) (UTCTime, ()) (CompletedTurn, RefreshObservation),
+    RefreshState CompletedTurn
   )
 
 data RuntimeState = RuntimeState
@@ -148,40 +153,46 @@ data RuntimeState = RuntimeState
     runtimeError :: Maybe RuntimeError,
     runtimeHandoff :: Maybe Text,
     runtimeFirstDelivery :: Bool,
-    runtimeRefresh :: Maybe (RefreshState (Maybe CompletedTurn) CompletedTurn)
+    runtimeRefresh :: Maybe (RefreshState CompletedTurn)
   }
+  deriving (Generic)
 
-data SeatResult = SeatResult (Maybe RefreshRequest) (Maybe Text) BusState (Maybe (RefreshState (Maybe CompletedTurn) CompletedTurn))
+data SeatResult = SeatResult (Maybe RefreshRequest) (Maybe Text) BusState (Maybe (RefreshState CompletedTurn))
+  deriving (Generic)
 
 data RuntimeContext = RuntimeContext
   { contextAgents :: RuntimeAgents,
     contextRoot :: FilePath,
     contextSeat :: Seat,
+    contextSeatAgent :: SeatAgent,
     contextSession :: Session,
     contextRefreshMachine :: Maybe RefreshMachine
   }
+  deriving (Generic)
 
 data Batch = Batch
   { batchPosts :: [StoredPost],
     batchCursor :: Natural
   }
+  deriving (Eq, Show, Generic)
 
 data BatchSelection = SkipBatch Natural | DeliverBatch Batch
+  deriving (Eq, Show, Generic)
 
-runSeat :: RuntimeAgents -> Either Text BusState -> Seat -> IO (Either RuntimeError ())
-runSeat agents loaded seat = do
+runSeat :: RuntimeAgents -> Either Text BusState -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
+runSeat agents loaded seat backend agent = do
   root <- makeAbsolute (seatRoot seat)
   case loaded of
     Left why -> pure (Left (RuntimeLoadError why))
-    Right initial -> void <$> runSeatResult agents root seat Nothing initial Nothing
+    Right initial -> void <$> runSeatResult agents root seat backend agent Nothing initial Nothing
 
-runSeatResult :: RuntimeAgents -> FilePath -> Seat -> Maybe Text -> BusState -> Maybe RefreshMachine -> IO (Either RuntimeError SeatResult)
-runSeatResult agents root seat handoff initialBus refreshMachine = do
+runSeatResult :: RuntimeAgents -> FilePath -> Seat -> Backend -> SeatAgent -> Maybe Text -> BusState -> Maybe RefreshMachine -> IO (Either RuntimeError SeatResult)
+runSeatResult agents root seat backend agent handoff initialBus refreshMachine = do
   setEnv "FREE_AGENT_BUS_ROOT" root
-  bracket (openBackend (seatBackend seat)) closeSession $ \session ->
+  bracket (openBackend backend) closeSession $ \session ->
     case sessionStartupFailure session of
       Just outcome -> pure (Left (RuntimeBackendStartup outcome))
-      Nothing -> runSession (RuntimeContext agents root seat session refreshMachine) handoff initialBus
+      Nothing -> runSession (RuntimeContext agents root seat agent session refreshMachine) handoff initialBus
 
 runSession :: RuntimeContext -> Maybe Text -> BusState -> IO (Either RuntimeError SeatResult)
 runSession context handoff initialBus = do
@@ -253,10 +264,10 @@ seatResult retired = case runtimeError retired of
   Nothing -> Right (SeatResult (runtimeRequested retired) (runtimeNote retired) (runtimeBus retired) (runtimeRefresh retired))
 
 checkpoint :: RuntimeAgents -> RuntimeState -> IO RuntimeState
-checkpoint agents state = checkpointResult state . snd <$> runAgent (runtimeCheckpoint agents) (runtimeBus state, runtimeBus state)
+checkpoint agents state = checkpointResult state . snd <$> runAgent (runtimeCheckpoint agents) (runtimeBus state, ())
 
 report :: RuntimeContext -> RuntimeEvent -> IO ()
-report context event = void (runAgent (runtimeReport (contextAgents context)) (event, event))
+report context event = void (runAgent (runtimeReport (contextAgents context)) ((), event))
 
 checkpointResult :: RuntimeState -> Either Text () -> RuntimeState
 checkpointResult state saved = case (runtimeError state, saved) of
@@ -341,7 +352,7 @@ ambiguousBatch context batch current = do
       current
   pure next {runtimeFlow = Halt}
 
-completedAfter :: RuntimeContext -> RuntimeState -> UTCTime -> IO (CompletedTurn, Maybe (RefreshState (Maybe CompletedTurn) CompletedTurn))
+completedAfter :: RuntimeContext -> RuntimeState -> UTCTime -> IO (CompletedTurn, Maybe (RefreshState CompletedTurn))
 completedAfter context current ended = case (contextRefreshMachine context, runtimeRefresh current) of
   (Just (machine, _), Just machineState) -> do
     (next, (completed, observation)) <- runAgent machine (machineState, (ended, ()))
@@ -349,7 +360,7 @@ completedAfter context current ended = case (contextRefreshMachine context, runt
     traverse_ (report context) events
     pure (completed', Just next)
   _ -> do
-    completed <- runK (emit (seatAgent (contextSeat context))) ()
+    completed <- runK (emit (contextSeatAgent context)) ()
     pure (completed, Nothing)
 
 applyRefreshObservation :: Text -> CompletedTurn -> RefreshObservation -> (CompletedTurn, [RuntimeEvent])
@@ -373,7 +384,7 @@ attemptDelivery :: RuntimeContext -> Batch -> RuntimeState -> Int -> BackendSess
 attemptDelivery context batch current n sessionChoice = do
   prompt <-
     runK
-      (commit (seatAgent (contextSeat context)))
+      (commit (contextSeatAgent context))
       (if runtimeFirstDelivery current then runtimeHandoff current else Nothing, fmap snd (batchPosts batch))
   started <- getCurrentTime
   let agentName = seatName (contextSeat context)
@@ -526,29 +537,23 @@ terminalBatch context batch current kind why = do
         runtimeFlow = if seen >= maxConsecutiveSkips then Halt else Continue
       }
 
-runRefreshedSeat :: RuntimeAgents -> Either Text BusState -> RebootConfig -> Seat -> IO (Either RuntimeError ())
-runRefreshedSeat agents loaded rebootConfig seat = do
+runRefreshedSeat :: RuntimeAgents -> Either Text BusState -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
+runRefreshedSeat agents loaded rebootConfig seat backend agent = do
   root <- makeAbsolute (seatRoot seat)
   case loaded of
     Left why -> pure (Left (RuntimeLoadError why))
-    Right initial -> supervise root initial Nothing (initialRefreshState Nothing)
+    Right initial -> supervise root initial Nothing initialRefreshState
   where
     refreshAgents =
       RefreshAgents
         (actionAgent (const (readRefreshPolicy (refreshPolicyPath (seatRoot seat)) (seatName seat))))
         (actionAgent (const (fmap snd <$> readHermesUsage (rebootSessionFile rebootConfig))))
-    mainAgent :: Agent (K IO) (Maybe CompletedTurn) () CompletedTurn
-    mainAgent =
-      Channel
-        (K (const (Just <$> runK (emit (seatAgent seat)) ())))
-        ( K $ \case
-            Just completed -> pure (Nothing, completed)
-            Nothing -> error "FreeAgent.Protocol.Runtime.mainAgent: emit before commit"
-        )
+    mainAgent :: Agent (K IO) () () CompletedTurn
+    mainAgent = actionAgent (const (runK (emit agent) ()))
     refreshAgent = refresh refreshAgents mainAgent
 
     supervise root bus handoff initial = do
-      result <- runSeatResult agents root seat handoff bus (Just (refreshAgent, initial))
+      result <- runSeatResult agents root seat backend agent handoff bus (Just (refreshAgent, initial))
       case result of
         Left err -> pure (Left err)
         Right (SeatResult Nothing _ _ _) -> pure (Right ())
