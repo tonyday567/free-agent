@@ -99,6 +99,22 @@ free-agent cmd -r ROOT --name NAME --cmd CMD [ARG...] [--delivery-budget N]
 
 Seat operations use the installed command help: `free-agent --help`, `free-agent refresh --help`, and `free-agent bus status --help`.
 
+Refresh is live protocol state in `ROOT/refresh.json`, not launch configuration. Ordinary Hermes seats and the manual `free-agent refresh` entry run the same routine: after each completed turn, the seat rereads its resolved policy and, when over its limit, settles and publishes the turn, optionally asks the old session for a note, applies restart cadence, archives the session, and starts fresh. A missing file or null resolved limit disables refresh and skips the usage export.
+
+```json
+{
+  "tokens": 300000,
+  "prompts": "code",
+  "agents": {
+    "chisel": {"tokens": 200000},
+    "coder": {"tokens": null},
+    "max": {"prompts": {"pre_reboot": "Leave a reboot note", "post_reboot": null}}
+  }
+}
+```
+
+Top-level `tokens` and `prompts` apply to every agent; an agent entry overrides either. The limit is inclusive and measured from latest-prompt tokens. `"code"` selects the standard note-taking and fresh-start prompts, `"none"` selects neither, and an object chooses `pre_reboot` and `post_reboot` independently. A captured note and its archive facts follow the post-reboot instructions into the fresh session; with no prompts, refresh adds no startup content. JSON edits take effect without restarting the process. Requests and notes are protocol values; there are no `.refresh-*` files, private child exit code, or handoff files. Bus cursors, transactions, active-batch markers, transcripts, and heartbeats retain their existing durable recovery roles.
+
 ## Library
 
 The package sits above circuits and owns the bus file format, delivery and response settlement, cursors, heartbeats, host constructors, and the common seat loop. It is coordination plumbing, not a model-quality layer: memory, tools, and prompt context belong to the host harness.
@@ -110,7 +126,8 @@ Main modules:
 - `FreeAgent.Protocol.BusFile` — file cursors and the fsnotify tail loop.
 - `FreeAgent.Protocol.Heartbeat` — seat liveness files used by `bus status`.
 - `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.
-- `FreeAgent.Protocol.Runtime` — the live Backend seat loop: active-batch recovery, publication, transactions, cursors, heartbeats, transcripts, and stand-down.
+- `FreeAgent.Protocol.Runtime` — the live Backend seat loop: active-batch recovery, publication, transactions, cursors, heartbeats, transcripts, stand-down, and refresh interpretation.
+- `FreeAgent.Protocol.Refresh` — live JSON policy, composable usage observation and typed refresh requests, plus session preservation for an accepted request.
 - `FreeAgent.Agent` — circuit bodies and pure meetings.
 
 ## Development

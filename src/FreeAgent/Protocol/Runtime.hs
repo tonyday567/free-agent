@@ -7,13 +7,17 @@
 module FreeAgent.Protocol.Runtime
   ( Seat (..),
     AfterTurn (..),
+    RebootConfig (..),
     runSeat,
+    runRefreshedSeat,
   )
 where
 
+import Circuit.Category (K (..))
+import Circuit.Channel (Channel (Channel))
 import Circuit.Post (PendingPost, Post (..), pendingPost)
 import Control.Exception (IOException, bracket, onException, throwIO, try)
-import Control.Monad (forM)
+import Control.Monad (forM, forM_, void)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (nub)
 import Data.Maybe (fromMaybe)
@@ -21,8 +25,10 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
+import FreeAgent.Agent (Agent, runAgent)
 import FreeAgent.Backend
 import FreeAgent.Backend.Cli (TranscriptOutcome (..), TranscriptRecord (..), encodeTranscriptLine)
+import FreeAgent.Backend.Usage (readHermesUsage)
 import FreeAgent.Protocol.Bus (commitStamper, initialiseStamper, readFileStrict, readLogStrict)
 import FreeAgent.Protocol.BusFile
   ( Flow (..),
@@ -35,11 +41,26 @@ import FreeAgent.Protocol.BusFile
     writeTransaction,
   )
 import FreeAgent.Protocol.Heartbeat (HbState (..), writeHeartbeat)
+import FreeAgent.Protocol.Refresh
+  ( RefreshConfig (..),
+    RefreshObservation (..),
+    RefreshPolicy (..),
+    RefreshRequest (..),
+    RefreshState (..),
+    initialRefreshState,
+    preserveForRefresh,
+    readRefreshPolicy,
+    rebootHandoff,
+    refresh,
+    refreshCadence,
+    refreshPolicyPath,
+  )
 import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, removeFile)
 import System.Environment (setEnv)
+import System.Exit (exitFailure)
 import System.FilePath (takeDirectory, (</>))
-import System.IO (BufferMode (LineBuffering), hSetBuffering, stderr, stdout)
+import System.IO (BufferMode (LineBuffering), hPutStrLn, hSetBuffering, stderr, stdout)
 import System.IO.Error (isAlreadyExistsError)
 import System.Posix.IO (OpenMode (WriteOnly), closeFd, creat, defaultFileFlags, exclusive, openFd)
 import System.Posix.Process (getProcessID)
@@ -57,16 +78,20 @@ data Seat = Seat
     seatNames :: [Text],
     seatRoot :: FilePath,
     seatBackend :: Backend,
-    seatPrompt :: [(UTCTime, Post Natural [] Text Text)] -> IO Text,
-    seatAfterCompleted :: IO AfterTurn
+    seatPrompt :: Maybe Text -> [(UTCTime, Post Natural [] Text Text)] -> IO Text,
+    seatAfterCompleted :: UTCTime -> IO AfterTurn
   }
 
 -- | What a seat asks for once a turn has settled: posts to publish, and
--- whether the seat stops after publishing them. The decision is typed, so no
--- word in a published payload can stop a seat.
+-- whether the seat stops with a refresh request after publishing them. The
+-- decision is typed, so no word in a published payload can stop a seat.
 data AfterTurn
   = CarryOn [PendingPost Natural [] Text Text]
-  | StopAfter [PendingPost Natural [] Text Text]
+  | StopAfter [PendingPost Natural [] Text Text] RefreshRequest
+
+newtype RebootConfig = RebootConfig
+  { rebootSessionFile :: FilePath
+  }
 
 -- | What disk already knows about an input batch. An active marker or a
 -- settled-turn row makes automatic crash recovery ambiguous: exactly-once
@@ -82,7 +107,10 @@ data BatchFootprint = BatchFootprint
   }
 
 runSeat :: Seat -> IO ()
-runSeat seat = do
+runSeat = void . runSeatResult
+
+runSeatResult :: Seat -> IO (Maybe RefreshRequest, Maybe Text)
+runSeatResult seat = do
   hSetBuffering stdout LineBuffering
   absoluteRoot <- makeAbsolute (seatRoot seat)
   setEnv "FREE_AGENT_BUS_ROOT" absoluteRoot
@@ -104,6 +132,8 @@ runSeat seat = do
       budget <- newIORef (max 0 (seatBudget seat))
       skips <- newIORef (0 :: Int)
       stamper <- initialiseStamper root >>= newIORef
+      requested <- newIORef Nothing
+      rebootNote <- newIORef Nothing
 
       let appendPost pending = do
             state <- readIORef stamper
@@ -157,7 +187,7 @@ runSeat seat = do
                     pure Halt
                   else do
                     writeIORef budget (remaining - 1)
-                    prompt <- seatPrompt seat storedBatch
+                    prompt <- seatPrompt seat Nothing storedBatch
                     started <- getCurrentTime
                     claimed <- claimActiveBatch root agentName batchIds
                     if not claimed
@@ -184,14 +214,19 @@ runSeat seat = do
                       _ -> clearActive
                     case outcome of
                       Completed _ -> do
-                        after <- seatAfterCompleted seat
-                        let (extra, verdict) = case after of
-                              CarryOn posts -> (posts, Continue)
-                              StopAfter posts -> (posts, Halt)
+                        after <- seatAfterCompleted seat ended
+                        let (extra, stopRequest, verdict) = case after of
+                              CarryOn posts -> (posts, Nothing, Continue)
+                              StopAfter posts request -> (posts, Just request, Halt)
+                        maybe (pure ()) (writeIORef requested . Just) stopRequest
                         _ <- publish extra
                         writeTransaction root agentName nextCursor
                         writeCursor root agentName nextCursor
                         writeIORef skips 0
+                        forM_ stopRequest $ \request ->
+                          forM_ (policyPreReboot (requestPolicy request)) $ \prompt -> do
+                            note <- leaveNote prompt
+                            writeIORef rebootNote note
                         pure verdict
                       Cancelled _ -> pure Halt
                       Stale why _
@@ -210,6 +245,33 @@ runSeat seat = do
 
               recordTranscript n outcome started ended =
                 appendBackendTranscript transcript (stamp (snd (last storedBatch))) started ended (Just n) outcome
+
+              leaveNote prompt = do
+                started <- getCurrentTime
+                accepted <- sendSession session (BackendRequest prompt AutomaticSession)
+                case accepted of
+                  Left err -> do
+                    hPutStrLn stderr ("pre-reboot prompt refused: " <> show err <> "; restarting without a note")
+                    pure Nothing
+                  Right () -> drainNote started []
+                where
+                  drainNote started chunks = do
+                    event <- nextEvent session
+                    case event of
+                      Output output -> do
+                        _ <- appendPost (pendingPost [agentName] [] (outputText output))
+                        let chunks' = case outputChannel output of
+                              ReplyOutput -> outputText output : chunks
+                              _ -> chunks
+                        drainNote started chunks'
+                      Settled outcome -> do
+                        ended <- getCurrentTime
+                        recordTranscript 1 outcome started ended
+                        case outcome of
+                          Completed _ -> pure (Just (T.intercalate "\n" (reverse chunks)))
+                          _ -> do
+                            hPutStrLn stderr ("pre-reboot prompt did not complete: " <> take 200 (show outcome) <> "; restarting without a note")
+                            pure Nothing
 
               environmentFailed why = do
                 TIO.hPutStrLn stderr $ "🔴 " <> agentName <> " backend unavailable on posts " <> ids <> ": " <> T.take 400 why
@@ -252,6 +314,69 @@ runSeat seat = do
               pure result
       follow `onException` writeHeartbeat root agentName Dead
       writeHeartbeat root agentName Dead
+      (,) <$> readIORef requested <*> readIORef rebootNote
+
+-- | Interpret local refresh requests only after their turns have settled. The
+-- resolved JSON policy is reread after every turn, so edits take effect without
+-- restarting the seat. Its optional pre-reboot turn can leave a note; the next
+-- run receives only the selected post-reboot instruction and any note.
+runRefreshedSeat :: RebootConfig -> Seat -> IO ()
+runRefreshedSeat rebootConfig seat = supervise Nothing (initialRefreshState Nothing)
+  where
+    agentConfig =
+      RefreshConfig
+        (readRefreshPolicy (refreshPolicyPath (seatRoot seat)) (seatName seat))
+        (fmap snd <$> readHermesUsage (rebootSessionFile rebootConfig))
+    mainAgent :: Agent (K IO) (Maybe AfterTurn) UTCTime AfterTurn
+    mainAgent =
+      Channel
+        (K (\(_, at) -> Just <$> seatAfterCompleted seat at))
+        ( K $ \case
+            Just after -> pure (Nothing, after)
+            Nothing -> error "FreeAgent.Protocol.Runtime.mainAgent: emit before commit"
+        )
+    refreshAgent = refresh agentConfig mainAgent
+
+    supervise handoff initial = do
+      state <- newIORef initial
+      firstDelivery <- newIORef True
+      let prompt storedBatch = do
+            isFirst <- readIORef firstDelivery
+            writeIORef firstDelivery False
+            seatPrompt seat (if isFirst then handoff else Nothing) storedBatch
+          afterCompleted at = do
+            current <- readIORef state
+            (next, (after, observation)) <- runAgent refreshAgent (current, (at, at))
+            writeIORef state next
+            case observation of
+              RefreshDisabled -> pure after
+              RefreshPolicyUnavailable err -> do
+                hPutStrLn stderr ("refresh policy unavailable: " <> T.unpack err)
+                pure after
+              RefreshUsageUnavailable err -> do
+                hPutStrLn stderr ("refresh usage unavailable: " <> T.unpack err)
+                pure after
+              RefreshObserved _ -> pure after
+              RefreshRequested request -> do
+                let notice =
+                      pendingPost [seatName seat] [] $
+                        "🔵 automatic refresh at "
+                          <> T.pack (show (requestTokens request))
+                          <> " prompt tokens"
+                pure $ case after of
+                  CarryOn posts -> StopAfter (posts <> [notice]) request
+                  StopAfter {} -> after
+      (requested, note) <- runSeatResult (seat {seatPrompt = const prompt, seatAfterCompleted = afterCompleted})
+      next <- readIORef state
+      case requested of
+        Nothing -> pure ()
+        Just request -> do
+          let (current, limited) = refreshCadence (requestedAt request) (refreshHistory next)
+          if limited
+            then hPutStrLn stderr "refresh supervisor stopped: more than 10 refreshes within 60 seconds" >> exitFailure
+            else do
+              archive <- preserveForRefresh (seatRoot seat) (seatName seat) (rebootSessionFile rebootConfig) request
+              supervise (rebootHandoff (policyPostReboot (requestPolicy request)) note archive) next {refreshHistory = current, refreshPending = Nothing}
 
 -- | Append one backend-neutral transcript row. Evidence absent from the
 -- backend stays absent; only the historical integer exit field needs a

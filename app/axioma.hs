@@ -25,7 +25,7 @@ topics =
     ("heartbeat", "heartbeat files and legacy decoding", heartbeatTopic),
     ("cli", "backend interruption and tool-iteration ceiling classifiers", cliTopic),
     ("gateway", "gateway SSE frame decoding", gatewayTopic),
-    ("refresh", "automatic same-name session refresh and durable handoff", refreshTopic),
+    ("refresh", "live JSON policy, composable requests, and session preservation", refreshTopic),
     ("acp", "ACP scripted protocol and body witnesses", acpTopic),
     ("activity", "independent activity sampling", activityTopic),
     ("usage", "Hermes latest-prompt usage anchor", usageTopic)

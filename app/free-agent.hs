@@ -15,14 +15,13 @@
 --   free-agent status [ROOT] [--threshold SECS]
 module Main (main) where
 
-import Circuit.Post (Post (..), pendingPost)
+import Circuit.Post (Post (..))
 import Control.Monad (forM_)
-import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time (NominalDiffTime, UTCTime, getCurrentTime)
+import Data.Time (NominalDiffTime, UTCTime)
 import Data.Version (showVersion)
 import FreeAgent.Backend (BareConfig (..), acpBackend, commandBackend, defaultBareConfig, directHttpBackend, dshAcpBackend, dshBackend, gatewayBackend, hermesBackend, kimiBackend)
 import FreeAgent.Backend.Acp (AcpConfig (..), defaultAcpConfig)
@@ -47,17 +46,15 @@ import FreeAgent.Cli.Config
     parseLlmConfig,
     swallowedSeatOption,
   )
-import FreeAgent.Protocol.Refresh (preserveForRefresh, refreshCadence, refreshDue, refreshExitCode, refreshRequestPath, writeRefreshRequest)
-import FreeAgent.Protocol.Runtime (AfterTurn (..), Seat (..), runSeat)
+import FreeAgent.Protocol.Runtime (AfterTurn (..), RebootConfig (..), Seat (..), runRefreshedSeat, runSeat)
 import Numeric.Natural (Natural)
 import Options.Applicative
 import Paths_free_agent (version)
-import System.Directory (createDirectoryIfMissing, doesFileExist, getHomeDirectory, makeAbsolute)
-import System.Environment (getExecutablePath, lookupEnv)
-import System.Exit (ExitCode (..), exitFailure, exitWith)
+import System.Directory (createDirectoryIfMissing, getHomeDirectory, makeAbsolute)
+import System.Environment (lookupEnv)
+import System.Exit (exitFailure)
 import System.FilePath (takeDirectory, (</>))
-import System.IO (hPutStrLn, stderr)
-import System.Process (spawnProcess, waitForProcess)
+import System.IO (stderr)
 
 -- ---------------------------------------------------------------------------
 -- Top-level command type
@@ -68,8 +65,7 @@ data Command
   | BusCmd BusCommand
   | StatusCmd FilePath (Maybe NominalDiffTime) Depth
   | UsageCmd HermesUsageSource
-  | RefreshCmd Int Int HermesConfig
-  | RefreshChildCmd Int Int (Maybe FilePath) HermesConfig
+  | RefreshCmd Int HermesConfig
   deriving (Show)
 
 data HermesUsageSource
@@ -131,28 +127,6 @@ deliveryBudgetOpt =
         <> help "Maximum backend deliveries before this seat stands down"
     )
 
-refreshTokensOpt :: Parser Int
-refreshTokensOpt =
-  option
-    auto
-    ( long "refresh-tokens"
-        <> metavar "N"
-        <> value 150_000
-        <> showDefault
-        <> help "Refresh after a settled turn at or above N latest-prompt tokens"
-    )
-
-rebootNoteOpt :: Parser (Maybe FilePath)
-rebootNoteOpt =
-  optional
-    ( strOption
-        ( long "reboot-note"
-            <> metavar "FILE"
-            <> internal
-            <> help "One-time reboot note injected by the refresh supervisor"
-        )
-    )
-
 defaultAgentParser :: Parser Command
 defaultAgentParser =
   AgentCmd
@@ -192,14 +166,8 @@ commandParser =
         <> command
           "refresh"
           ( info
-              (RefreshCmd <$> deliveryBudgetOpt <*> refreshTokensOpt <*> parseHermesConfig <**> helper)
-              (progDesc "Supervise a Hermes seat with automatic same-name session refresh")
-          )
-        <> command
-          "refresh-child"
-          ( info
-              (RefreshChildCmd <$> deliveryBudgetOpt <*> refreshTokensOpt <*> rebootNoteOpt <*> parseHermesConfig <**> helper)
-              (progDesc "Internal refresh-supervised Hermes child")
+              (RefreshCmd <$> deliveryBudgetOpt <*> parseHermesConfig <**> helper)
+              (progDesc "Run a Hermes seat with live refresh.json policy")
           )
     )
     <|> defaultAgentParser
@@ -277,8 +245,7 @@ main = do
         readUsageIdentity usageFile >>= \case
           Left err -> TIO.putStrLn ("🔴 " <> err) >> exitFailure
           Right identity -> TIO.putStr (renderUsageIdentity identity)
-    RefreshCmd budget threshold cfg -> runRefreshSupervisor budget threshold cfg
-    RefreshChildCmd budget threshold note cfg -> runHermesAuto (Just threshold) note budget cfg
+    RefreshCmd budget cfg -> runHermesRefresh budget cfg
 
 runBackend :: Int -> BackendConfig -> IO ()
 runBackend budget (BackendHermes cfg) = runHermes budget cfg
@@ -311,79 +278,26 @@ renderMail :: [(UTCTime, Post Natural [] Text Text)] -> Text
 renderMail = T.intercalate "\n\n" . map (post . snd . decoratePost)
 
 runHermes :: Int -> HermesConfig -> IO ()
-runHermes = runHermesAuto Nothing Nothing
+runHermes = runHermesRefresh
 
-runHermesAuto :: Maybe Int -> Maybe FilePath -> Int -> HermesConfig -> IO ()
-runHermesAuto threshold rebootFile budget cfg = do
-  rebootNote <- maybe (pure "") TIO.readFile rebootFile
-  firstDelivery <- newIORef True
+runHermesRefresh :: Int -> HermesConfig -> IO ()
+runHermesRefresh budget cfg = do
+  (seat, sessionFile) <- hermesSeat budget cfg
+  runRefreshedSeat (RebootConfig sessionFile) seat
+
+hermesSeat :: Int -> HermesConfig -> IO (Seat, FilePath)
+hermesSeat budget cfg = do
   let names = hcNames cfg
       agentName = agentNameOf names
       root = hcRoot cfg
       sessionFile = fromMaybe (defaultSessionFile root names) (hcSessionFile cfg)
       framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       backend = hermesBackend (hcModel cfg) (hcProvider cfg) (hcReasoning cfg) (hcYolo cfg) sessionFile
-      automaticRefresh =
-        case threshold of
-          Nothing -> pure (CarryOn [])
-          Just limit ->
-            readHermesUsage sessionFile >>= \case
-              Left err -> do
-                hPutStrLn stderr ("refresh usage unavailable: " <> T.unpack err)
-                pure (CarryOn [])
-              Right (_, tokens)
-                | not (refreshDue limit tokens) -> pure (CarryOn [])
-                | otherwise -> do
-                    writeRefreshRequest root agentName tokens
-                    pure $
-                      StopAfter
-                        [ pendingPost
-                            [agentName]
-                            []
-                            ("🔵 automatic refresh at " <> T.pack (show tokens) <> " prompt tokens")
-                        ]
-      promptFor storedBatch = do
-        isFirst <- readIORef firstDelivery
-        writeIORef firstDelivery False
-        let note = if isFirst then rebootNote else ""
-        pure (framedPrompt <> note <> "\n\nUser messages:\n" <> renderMail storedBatch)
+      promptFor handoff storedBatch =
+        pure (framedPrompt <> fromMaybe "" handoff <> "\n\nUser messages:\n" <> renderMail storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  runSeat (Seat budget agentName names root backend promptFor automaticRefresh)
-  requested <- doesFileExist (refreshRequestPath root agentName)
-  if isJust threshold && requested then exitWith (ExitFailure refreshExitCode) else pure ()
-
-runRefreshSupervisor :: Int -> Int -> HermesConfig -> IO ()
-runRefreshSupervisor budget threshold cfg = supervise Nothing []
-  where
-    names = hcNames cfg
-    agentName = agentNameOf names
-    sessionFile = fromMaybe (defaultSessionFile (hcRoot cfg) names) (hcSessionFile cfg)
-    childArgs rebootFile =
-      ["refresh-child", "--delivery-budget", show budget, "--refresh-tokens", show threshold]
-        <> maybe [] (\path -> ["--reboot-note", path]) rebootFile
-        <> ["--root", hcRoot cfg]
-        <> concatMap (\name -> ["--name", T.unpack name]) names
-        <> maybe [] (\path -> ["--session", path]) (hcSessionFile cfg)
-        <> maybe [] (\model -> ["--model", T.unpack model]) (hcModel cfg)
-        <> maybe [] (\provider -> ["--provider", T.unpack provider]) (hcProvider cfg)
-        <> ["--no-yolo" | not (hcYolo cfg)]
-    supervise rebootFile recent = do
-      executable <- getExecutablePath
-      child <- spawnProcess executable (childArgs rebootFile)
-      code <- waitForProcess child
-      case code of
-        ExitFailure n
-          | n == refreshExitCode -> do
-              now <- getCurrentTime
-              let (current, limited) = refreshCadence now recent
-              if limited
-                then hPutStrLn stderr "refresh supervisor stopped: more than 10 refreshes within 60 seconds" >> exitFailure
-                else do
-                  notePath <- preserveForRefresh (hcRoot cfg) agentName sessionFile
-                  supervise (Just notePath) current
-        ExitSuccess -> pure ()
-        ExitFailure _ -> exitWith code
+  pure (Seat budget agentName names root backend promptFor (const (pure (CarryOn []))), sessionFile)
 
 runKimi :: Int -> KimiConfig -> IO ()
 runKimi budget cfg = do
@@ -391,10 +305,10 @@ runKimi budget cfg = do
       agentName = agentNameOf names
       sessionFile = fromMaybe (defaultSessionFile (kcRoot cfg) names) (kcSessionFile cfg)
       backend = kimiBackend (kcModel cfg) (kcProvider cfg) sessionFile
-      promptFor = pure . ("\n\nUser messages:\n" <>) . renderMail
+      promptFor _ = pure . ("\n\nUser messages:\n" <>) . renderMail
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  runSeat (Seat budget agentName names (kcRoot cfg) backend promptFor (pure (CarryOn [])))
+  runSeat (Seat budget agentName names (kcRoot cfg) backend promptFor (const (pure (CarryOn []))))
 
 runDsh :: Int -> DshConfig -> IO ()
 runDsh budget cfg = do
@@ -406,7 +320,7 @@ runDsh budget cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack (dcDshPatch cfg)
   forM_ (dcDshModelPatch cfg) $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeat (Seat budget agentName names (dcRoot cfg) backend (pure . renderMail) (pure (CarryOn [])))
+  runSeat (Seat budget agentName names (dcRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
 
 runDshAcp :: Int -> DshAcpConfig -> IO ()
 runDshAcp budget cfg = do
@@ -436,7 +350,7 @@ runDshAcp budget cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack basePatch
   forM_ modelPatch $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runSeat (Seat budget agentName names root backend (pure . renderMail) (pure (CarryOn [])))
+  runSeat (Seat budget agentName names root backend (const (pure . renderMail)) (const (pure (CarryOn []))))
 
 acpTurnMicros :: Int
 acpTurnMicros = 600_000_000
@@ -452,7 +366,7 @@ runAcp budget cfg = do
           acpTurnMicros
           framedPrompt
   TIO.putStrLn $ "   protocol: acp (" <> T.pack (acAcpCommand cfg) <> ")"
-  runSeat (Seat budget agentName names (acRoot cfg) backend (pure . renderMail) (pure (CarryOn [])))
+  runSeat (Seat budget agentName names (acRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
 
 runLlm :: Int -> LlmConfig -> IO ()
 runLlm budget cfg = do
@@ -474,7 +388,7 @@ runLlm budget cfg = do
           backend = directHttpBackend bareCfg ""
       TIO.putStrLn $ "   base: " <> baseUrl bareCfg
       TIO.putStrLn $ "   model: " <> model bareCfg
-      runSeat (Seat budget agentName names (lcRoot cfg) backend (pure . renderMail) (pure (CarryOn [])))
+      runSeat (Seat budget agentName names (lcRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
 
 runGateway :: Int -> GatewayCliConfig -> IO ()
 runGateway budget cfg = do
@@ -485,7 +399,7 @@ runGateway budget cfg = do
       gwCfg = defaultGatewayConfig {gwBaseUrl = gcwBaseUrl cfg, gwKeyEnv = gcwKeyEnv cfg, gwCwd = home </> "pit"}
       backend = gatewayBackend gwCfg framedPrompt
   TIO.putStrLn $ "   gateway: " <> gwBaseUrl gwCfg
-  runSeat (Seat budget agentName names (gcwRoot cfg) backend (pure . renderMail) (pure (CarryOn [])))
+  runSeat (Seat budget agentName names (gcwRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
 
 runCommand :: Int -> CommandConfig -> IO ()
 runCommand budget cfg = do
@@ -502,4 +416,4 @@ runCommand budget cfg = do
           <> " came after `--`, so it is the command's argv and the seat never saw "
           <> (if length shadowed == 1 then "it." else "them.")
           <> " Put the seat's own flags before --cmd: `--delivery-budget 2 --cmd /bin/sh -- -c ...`"
-  runSeat (Seat budget agentName names (ccRoot cfg) backend (pure . renderMail) (pure (CarryOn [])))
+  runSeat (Seat budget agentName names (ccRoot cfg) backend (const (pure . renderMail)) (const (pure (CarryOn []))))
