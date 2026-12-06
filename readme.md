@@ -121,7 +121,7 @@ Main modules:
 
 - `FreeAgent.Protocol.Bus` — append-only JSONL bus, file locking, cursors, and the in-process bus image.
 - `FreeAgent.Cli.Bus` — the `free-agent bus` command surface and thread grouping.
-- `FreeAgent.Protocol.BusFile` — file cursors and the fsnotify tail loop.
+- `FreeAgent.Protocol.BusFile` — file cursor adapters, pure transaction recovery, and a single-drainer fsnotify loop that commits batches to an explicit Agent channel.
 - `FreeAgent.Protocol.Heartbeat` — pid records, live process probes, and independent retirement markers.
 - `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.
 - `FreeAgent.Protocol.Runtime` — the live Backend seat loop: active-batch recovery, publication, transactions, cursors, pid and retirement records, transcripts, stand-down, and refresh interpretation.

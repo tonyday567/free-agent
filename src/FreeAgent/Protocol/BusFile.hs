@@ -30,22 +30,17 @@ module FreeAgent.Protocol.BusFile
   )
 where
 
+import Circuit.Category (K)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Circuit.Post (Post, stamp)
-import Control.Concurrent.MVar (newMVar, withMVar)
 import Control.Concurrent.STM
   ( atomically,
     newEmptyTMVarIO,
-    newTVarIO,
-    readTVarIO,
     takeTMVar,
     tryPutTMVar,
-    writeTVar,
   )
-import Control.Exception (onException)
-import Control.Monad (unless, when)
+import Control.Monad (unless)
 import Data.ByteString qualified as BS
-import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf, sort)
 import Data.Scientific (floatingOrInteger)
 import Data.Text (Text)
@@ -54,6 +49,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
+import FreeAgent.Agent (Agent, runAgent)
 import FreeAgent.Protocol.Bus (decodeLogStrict, readFileStrict, readLogStrict, readSince, touchLog, withLogRead)
 import Numeric.Natural (Natural)
 import System.Directory (doesFileExist, listDirectory, removeFile)
@@ -66,10 +62,8 @@ import System.IO
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
--- | Flow control returned by a 'tailLog' callback: keep listening, or halt
--- the loop after this post. This is decided quiet at the seat level: a
--- callback that returns 'Halt' ends the exchange by content, not by
--- timeout.
+-- | Flow emitted by a 'tailLog' Agent: keep listening, or halt after the
+-- complete drained batch has been committed.
 data Flow = Continue | Halt
   deriving (Eq, Show)
 
@@ -155,17 +149,16 @@ writeTransaction root name pid =
 
 -- | Finish the cursor half of a completed transaction after a crash. A marker
 -- ahead of the cursor proves the turn completed, so recovery advances without
--- invoking the agent again. A missing or older marker authorises no skip: the
--- ordinary cursor path presents the uncemented mail again.
-recoverTransaction :: FilePath -> Text -> IO ()
-recoverTransaction root name = do
-  completed <- readTransaction root name
-  case completed of
-    Nothing -> pure ()
-    Just pid -> do
-      hasCursor <- doesFileExist (cursorPath root name)
-      current <- if hasCursor then readCursorAll root name else pure 0
-      when (not hasCursor || pid > current) $ writeCursor root name pid
+-- invoking the agent again. A missing or older marker authorises no skip. The
+-- caller owns file reads and the optional write.
+recoverTransaction :: Maybe Natural -> Maybe Natural -> Maybe Natural
+recoverTransaction completed current = do
+  pid <- completed
+  case current of
+    Nothing -> Just pid
+    Just cursor
+      | pid > cursor -> Just pid
+      | otherwise -> Nothing
 
 -- ---------------------------------------------------------------------------
 -- Attached-human markers
@@ -259,24 +252,20 @@ attachHuman root name = do
   writeHuman h
   pure h
 
--- | Event-tail a log file and invoke the callback with each drained batch of
--- stored posts addressed to any of the subscribed names.
+-- | Event-tail a log file and commit each drained batch of stored posts to the
+-- supplied Agent, emitting its 'Flow'. The runner threads the Agent channel;
+-- the usage site chooses what that channel and its effects mean.
 --
 -- On startup the file is scanned from the beginning; addressed posts with
--- 'stamp' greater than or equal to the supplied cursor are delivered together,
+-- 'stamp' greater than or equal to the supplied cursor are committed together,
 -- oldest first. After catch-up, every fsnotify or poll drain likewise presents
--- its complete addressed batch in one callback. A live singleton is therefore
--- a batch of one, not a separate delivery path.
+-- its complete addressed batch in one commit. A live singleton is therefore a
+-- batch of one, not a separate delivery path.
 --
--- Reading is offset-based: each drain opens the file, reads the complete
--- lines appended since the last offset, and closes the handle /before/
--- invoking callbacks. A partial trailing line (writer mid-append) is left
--- for the next drain. The handle must be closed before callbacks run
--- because callbacks may append to the log in-process, and GHC locks files
--- per process — a held read handle makes the append fail with
--- "resource busy (file is locked)".
---
--- The loop also exits when a callback returns 'Halt'.
+-- Only the poll loop drains. The fsnotify watcher merely signals, so offset and
+-- Agent state advance in one thread without a separate lock or mutable cell.
+-- Each drain closes the read handle before committing the Agent, whose effects
+-- may append to the same log. A partial trailing line waits for the next drain.
 tailLog ::
   -- | Path to @log.jsonl@.
   FilePath ->
@@ -284,81 +273,48 @@ tailLog ::
   [Text] ->
   -- | Starting cursor.
   Natural ->
-  -- | Callback for one drained batch; return 'Halt' to stop.
-  ([(UTCTime, Post Natural [] Text Text)] -> IO Flow) ->
+  -- | Agent committed for one drained batch; emitting 'Halt' stops the runner.
+  Agent (K IO) s [(UTCTime, Post Natural [] Text Text)] Flow ->
+  -- | Initial Agent channel.
+  s ->
   IO ()
-tailLog path names startCursor cb = do
+tailLog path names startCursor agent initial = do
   exists <- doesFileExist path
-  unless exists $ do
-    -- Touch an empty log so the scribe has a file to append to.
-    touchLog path
-  (off0, halted0) <- drainFrom 0 startCursor (\_ -> pure ())
-  offRef <- newIORef off0
-  halted <- newTVarIO halted0
-  lock <- newMVar ()
-  let logName = takeFileName path
-      dir = takeDirectory path
-  withManager $ \mgr -> do
-    signal <- newEmptyTMVarIO
-    _ <- watchDir mgr dir (\ev -> takeFileName (eventPath ev) == logName) $ \_ev -> do
-      _ <- drainLocked lock offRef halted
-      atomically $ do
-        _ <- tryPutTMVar signal ()
-        pure ()
-    -- Registration gap: a post appended before the watch was registered
-    -- fired no event; read it by offset.
-    _ <- drainLocked lock offRef halted
-    pollLoop lock offRef signal halted
+  unless exists $ touchLog path
+  (off0, state0, halted0) <- drainFrom 0 initial startCursor
+  if halted0
+    then pure ()
+    else do
+      let logName = takeFileName path
+          dir = takeDirectory path
+      withManager $ \mgr -> do
+        signal <- newEmptyTMVarIO
+        _ <- watchDir mgr dir (\ev -> takeFileName (eventPath ev) == logName) $ \_ -> do
+          _ <- atomically (tryPutTMVar signal ())
+          pure ()
+        -- Close the registration gap by offset; the watcher only signals.
+        (off1, state1, halted1) <- drainFrom off0 state0 0
+        pollLoop off1 state1 halted1 signal
   where
-    -- Wait on fsnotify with a 1 s timeout, then manually re-drain.
-    -- FSEvents on macOS does not reliably fire on
-    -- append, so the timeout fallback ensures delivery within ~1 s.
-    pollLoop lock offRef signal halted = do
-      h <- readTVarIO halted
-      if h
+    -- FSEvents on macOS does not reliably fire on append, so the timeout
+    -- fallback ensures delivery within ~1 s.
+    pollLoop off state halted signal =
+      if halted
         then pure ()
         else do
-          -- An event or the poll fallback: both are one drain. A decided
-          -- halt is written by the drain that decided it, under the lock.
           _ <- timeout 1_000_000 (atomically (takeTMVar signal))
-          _ <- drainLocked lock offRef halted
-          pollLoop lock offRef signal halted
-    -- Deliveries are serialized: the offset is read, the log drained,
-    -- and the offset advanced under one lock, so the fsnotify watcher
-    -- and the poll fallback cannot both deliver a post when a callback
-    -- runs longer than the poll interval.
-    --
-    -- The halt decision is read and written under that same lock. A callback
-    -- that returns 'Halt' closes the exchange before the lock is released, so
-    -- a drain already waiting on it sees the decision and delivers nothing:
-    -- no batch drained behind a decided halt reaches the handler, and its
-    -- cursor stays where it was for the next seat. Measured without this gate
-    -- on ~/net, 6 Nov 2026: seats @moss@ and @reed@ ran 103s and 768s of work
-    -- after their loops had already decided to stop.
-    -- The byte offset is a read watermark, not settlement. Advance it after
-    -- complete rows decode and the handler either returns or throws. A failure
-    -- notice may wake the watcher, but cannot make it present the same input
-    -- again; the separate settlement cursor stays unmoved for explicit retry.
-    -- A decode failure happens before either commit and keeps its suffix.
-    drainLocked lock offRef halted = withMVar lock $ \_ -> do
-      haltedNow <- readTVarIO halted
-      if haltedNow
-        then pure True
-        else do
-          off <- readIORef offRef
-          (_, h) <- drainFrom off 0 (writeIORef offRef)
-          when h (atomically (writeTVar halted True))
-          pure h
-    drainFrom off since commitOffset = do
+          (off', state', halted') <- drainFrom off state 0
+          pollLoop off' state' halted' signal
+
+    drainFrom off state since = do
       (ls, off') <- readCompleteLines off
       posts <-
         either
           (ioError . userError . malformedSuffix off)
           pure
           (decodeLogStrict (T.unlines ls))
-      halted <- deliver (readSince posts names since) `onException` commitOffset off'
-      commitOffset off'
-      pure (off', halted)
+      (next, halted) <- deliver state (readSince posts names since)
+      pure (off', next, halted)
 
     malformedSuffix off errors =
       "FreeAgent.Protocol.BusFile: "
@@ -369,9 +325,11 @@ tailLog path names startCursor cb = do
         <> show off
 
     -- Present each complete drained batch oldest first. An empty drain does
-    -- not invoke the callback.
-    deliver [] = pure False
-    deliver ps = (== Halt) <$> cb ps
+    -- not commit the Agent.
+    deliver state [] = pure (state, False)
+    deliver state ps = do
+      (next, flow) <- runAgent agent (state, ps)
+      pure (next, flow == Halt)
 
     readCompleteLines off = withLogRead path $ \h -> do
       hSeek h AbsoluteSeek off

@@ -71,6 +71,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
+import FreeAgent.Agent (actionAgent)
 import FreeAgent.Cli.Config (rootOpt)
 import FreeAgent.Protocol.Bus (postLocal, readLogStrict, readSince)
 import FreeAgent.Protocol.BusFile (Flow (Continue), Human (..), attachHuman, humanNames, readCursor, readCursorAll, readHuman, removeHuman, tailLog, writeCursor)
@@ -404,10 +405,12 @@ runWatch root names = do
   let start = case posts of
         [] -> 0
         _ -> highestId posts + 1
-  tailLog path names start $ \batch -> do
-    traverse_ (TIO.putStrLn . encodeRow) batch
-    hFlush stdout
-    pure Continue
+  tailLog path names start (actionAgent watchBatch) []
+  where
+    watchBatch batch = do
+      traverse_ (TIO.putStrLn . encodeRow) batch
+      hFlush stdout
+      pure Continue
 
 -- | Strictly decode the complete log. A malformed row is an error, never an
 -- empty view; the diagnostic carries its 1-based row and 0-based character

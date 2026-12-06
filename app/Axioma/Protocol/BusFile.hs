@@ -8,6 +8,8 @@ where
 
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
+import Circuit.Category (K (..))
+import Circuit.Channel (Channel (..))
 import Circuit.Parser.Framing (encodeRow)
 import Circuit.Post (Post (..))
 import Control.Concurrent (forkIO, killThread, modifyMVar_, newMVar, readMVar, threadDelay)
@@ -16,7 +18,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
-import FreeAgent.Protocol.BusFile (Flow (..), tailLog)
+import FreeAgent.Protocol.BusFile (Flow (..), recoverTransaction, tailLog)
 import System.FilePath ((</>))
 
 parseTimeText :: Text -> Maybe UTCTime
@@ -25,7 +27,7 @@ parseTimeText = parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S" . T.unpack
 busFileTopic :: Verbosity -> IO [Bool]
 busFileTopic verbosity = do
   -- tailLog reads complete lines only; a writer mid-append is left for the
-  -- next drain. A callback that returns 'Halt' stops after the whole drained
+  -- next drain. An Agent that emits 'Halt' stops after the whole drained
   -- batch; control-within-batch belongs to Protocol.Runtime, not this file tail.
   when (verbosity == Axioms) $ putStrLn "tailLog"
   root <- tempRoot "free-agent-tail-axioma"
@@ -41,16 +43,18 @@ busFileTopic verbosity = do
         <> frame 1 "2026-08-05T00:00:01" "human" ["test"] "two"
     )
   collected <- newMVar []
-  tid <-
-    forkIO $
-      tailLog path ["test"] 0 $ \storedBatch -> do
-        modifyMVar_ collected (pure . (storedBatch :))
-        pure (if any ((== "halt") . post . snd) storedBatch then Halt else Continue)
+  let batchAgent = Channel (K commitBatch) (K emitBatch)
+      commitBatch ((n, _), storedBatch) = do
+        modifyMVar_ collected (pure . ((n, storedBatch) :))
+        pure (n + 1, storedBatch)
+      emitBatch (n, storedBatch) =
+        pure ((n, storedBatch), if any ((== "halt") . post . snd) storedBatch then Halt else Continue)
+  tid <- forkIO $ tailLog path ["test"] 0 batchAgent (0 :: Int, [])
   threadDelay 200000
   initial <- readMVar collected
   initialCheck <-
     checkV verbosity "offset drain: the complete line is delivered, the partial line is not" $
-      map (post . snd) (concat (reverse initial)) == ["one"]
+      map (post . snd) (concatMap snd (reverse initial)) == ["one"]
   TIO.appendFile
     path
     ( "\n"
@@ -62,12 +66,28 @@ busFileTopic verbosity = do
   threadDelay 1000000
   killThread tid
   final <- readMVar collected
-  let bodies = map (post . snd) (concat (reverse final))
+  let bodies = map (post . snd) (concatMap snd (reverse final))
   finalChecks <-
     sequence
       [ checkV verbosity "partial trailing line is delivered once it is completed" $
           bodies == ["one", "two", "halt", "four"],
         checkV verbosity "a batch halt presents the complete drained batch before stopping" $
-          "four" `elem` bodies
+          "four" `elem` bodies,
+        checkV verbosity "the runner threads the Agent channel across drained batches" $
+          map fst (reverse final) == [0, 1]
       ]
-  pure (initialCheck : finalChecks)
+  when (verbosity == Axioms) $ putStrLn "transaction recovery"
+  recoveryChecks <-
+    sequence
+      [ checkV verbosity "no completed transaction authorises no recovery" $
+          recoverTransaction Nothing Nothing == Nothing,
+        checkV verbosity "a completed transaction restores a missing cursor" $
+          recoverTransaction (Just 4) Nothing == Just 4,
+        checkV verbosity "a later transaction advances an older cursor" $
+          recoverTransaction (Just 4) (Just 3) == Just 4,
+        checkV verbosity "an equal transaction leaves the cursor alone" $
+          recoverTransaction (Just 4) (Just 4) == Nothing,
+        checkV verbosity "an older transaction cannot rewind a newer cursor" $
+          recoverTransaction (Just 3) (Just 4) == Nothing
+      ]
+  pure ((initialCheck : finalChecks) <> recoveryChecks)

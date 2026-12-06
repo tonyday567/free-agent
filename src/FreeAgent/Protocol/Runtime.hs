@@ -25,7 +25,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
-import FreeAgent.Agent (Agent, runAgent)
+import FreeAgent.Agent (Agent, actionAgent, runAgent)
 import FreeAgent.Backend
 import FreeAgent.Backend.Cli (TranscriptOutcome (..), TranscriptRecord (..), encodeTranscriptLine)
 import FreeAgent.Backend.Usage (readHermesUsage)
@@ -34,6 +34,7 @@ import FreeAgent.Protocol.BusFile
   ( Flow (..),
     cursorPath,
     readCursor,
+    readCursorAll,
     readTransaction,
     recoverTransaction,
     tailLog,
@@ -292,13 +293,16 @@ runSeatResult seat = do
                 writeIORef skips (seen + 1)
                 pure $ if seen + 1 >= maxConsecutiveSkips then Halt else Continue
 
-      recoverTransaction root agentName
+      completed <- readTransaction root agentName
+      hasCursor <- doesFileExist (cursorPath root agentName)
+      currentCursor <- if hasCursor then Just <$> readCursorAll root agentName else pure Nothing
+      forM_ (recoverTransaction completed currentCursor) (writeCursor root agentName)
       recoverCommittedActive root agentName
       cursor <- readCursor root agentName
       TIO.putStrLn $ "   cursor: " <> T.pack (cursorPath root agentName) <> " @ " <> T.pack (show cursor)
       writePid root agentName
       clearRetirement root agentName
-      tailLog path names cursor runBatch
+      tailLog path names cursor (actionAgent runBatch) []
       writeRetirement root agentName
       (,) <$> readIORef requested <*> readIORef rebootNote
 
