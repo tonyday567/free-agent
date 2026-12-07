@@ -113,10 +113,10 @@ Main modules:
 - `FreeAgent.Protocol.BusState` — pure address names, agent subscriptions, cursors, completed turns, active batches, pids, retirement, and refresh policy.
 - `FreeAgent.Protocol.BusSnapshot` — the canonical `BusState` JSON codec and whole-snapshot load/save runner.
 - `FreeAgent.Cli.Bus` — the `free-agent bus` command surface and thread grouping.
-- `FreeAgent.Protocol.BusFile` — a single-drainer fsnotify loop that commits batches to an explicit Agent channel and returns its final state.
+- `FreeAgent.Protocol.BusFile` — pure `drainLog` complete-line decoding and addressed selection, plus a single-drainer fsnotify loop that commits batches to an explicit Agent channel and returns its final state.
 - `FreeAgent.Protocol.Heartbeat` — live process probes and independent retirement state.
 - `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.
-- `FreeAgent.Protocol.Runtime` — the channel-owned Backend seat loop. `Seat` is showable name, subscription, and root configuration; callers supply the `Backend`, `SeatAgent`, an already-loaded bus snapshot, and `RuntimeAgents` explicitly. `SeatAgent` supplies prompt and completed-turn legs, pending posts publish through the stamper channel, and failures are `Either RuntimeError`. The executable chooses file checkpoints and terminal rendering.
+- `FreeAgent.Protocol.Runtime` — the channel-owned Backend seat loop. Pure startup and settlement `Step`s expose bus and runtime state transitions; publication and completion use effectful `Step`s, while backend draining and refresh supervision remain runners. `Seat` is showable name, subscription, and root configuration; callers supply the `Backend`, `SeatAgent`, an already-loaded bus snapshot, and `RuntimeAgents` explicitly. `SeatAgent` supplies prompt and completed-turn legs, pending posts publish through the stamper channel, and failures are `Either RuntimeError`. The executable chooses file checkpoints and terminal rendering.
 - `FreeAgent.Protocol.Refresh` — composable usage observation and typed refresh requests over `BusState` policy, plus session preservation for an accepted request.
 - `FreeAgent.Agent` — circuit bodies and pure meetings.
 
