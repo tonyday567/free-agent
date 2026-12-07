@@ -16,7 +16,7 @@ module FreeAgent.Protocol.Refresh
 where
 
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (Channel))
+import Circuit.Channel (Step (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -39,55 +39,46 @@ data RefreshObservation
   | RefreshRequested RefreshRequest
   deriving (Eq, Show)
 
-data RefreshState o = RefreshState
+data RefreshState = RefreshState
   { refreshUsage :: Maybe (Either Text Int),
-    refreshPending :: Maybe RefreshRequest,
-    refreshOutput :: Maybe o,
-    refreshObservation :: Maybe RefreshObservation
+    refreshPending :: Maybe RefreshRequest
   }
   deriving (Eq, Show)
 
-initialRefreshState :: RefreshState o
-initialRefreshState = RefreshState Nothing Nothing Nothing Nothing
+initialRefreshState :: RefreshState
+initialRefreshState = RefreshState Nothing Nothing
 
--- | Run a unit-state Agent with its selected policy after each step. A due
--- threshold creates a pending request carrying that policy; it does not
+-- | Run a unit-state Agent with its selected policy in one fused transition.
+-- A due threshold creates a pending request carrying that policy; it does not
 -- stop, restart, or write files. The accepting protocol clears 'refreshPending'
 -- after accepting the request.
 refresh ::
   Agent (K IO) () () (Either Text Int) ->
   Agent (K IO) () i o ->
-  Agent (K IO) (RefreshState o) (UTCTime, Maybe RefreshPolicy, i) (o, RefreshObservation)
+  Step (,) (,) RefreshState RefreshState (K IO) (UTCTime, Maybe RefreshPolicy, i) (o, RefreshObservation)
 refresh measure mainAgent =
-  Channel
-    ( K $ \(state, (at, selected, input)) -> do
-        (_, output) <- runAgent mainAgent ((), input)
-        (usage, pending, observation) <- case refreshPending state of
-          Just request -> pure (refreshUsage state, Just request, RefreshRequested request)
-          Nothing -> case selected of
-            Nothing -> pure (refreshUsage state, Nothing, RefreshDisabled)
-            Just policy -> do
-              measured <- snd <$> runAgent measure ((), ())
-              case measured of
-                Left err -> pure (Just (Left err), Nothing, RefreshUsageUnavailable err)
-                Right tokens
-                  | policyTokens policy <= tokens -> do
-                      let request = RefreshRequest at tokens policy
-                      pure (Just (Right tokens), Just request, RefreshRequested request)
-                  | otherwise -> pure (Just (Right tokens), Nothing, RefreshObserved tokens)
-        pure
-          state
-            { refreshUsage = usage,
-              refreshPending = pending,
-              refreshOutput = Just output,
-              refreshObservation = Just observation
-            }
-    )
-    ( K $ \state ->
-        case (refreshOutput state, refreshObservation state) of
-          (Just output, Just observation) -> pure (state, (output, observation))
-          _ -> error "FreeAgent.Protocol.Refresh.refresh: emit before commit"
-    )
+  Step $ K $ \(state, (at, selected, input)) -> do
+    (_, output) <- runAgent mainAgent ((), input)
+    (usage, pending, observation) <- case refreshPending state of
+      Just request -> pure (refreshUsage state, Just request, RefreshRequested request)
+      Nothing -> case selected of
+        Nothing -> pure (refreshUsage state, Nothing, RefreshDisabled)
+        Just policy -> do
+          measured <- snd <$> runAgent measure ((), ())
+          case measured of
+            Left err -> pure (Just (Left err), Nothing, RefreshUsageUnavailable err)
+            Right tokens
+              | policyTokens policy <= tokens -> do
+                  let request = RefreshRequest at tokens policy
+                  pure (Just (Right tokens), Just request, RefreshRequested request)
+              | otherwise -> pure (Just (Right tokens), Nothing, RefreshObserved tokens)
+    pure
+      ( state
+          { refreshUsage = usage,
+            refreshPending = pending
+          },
+        (output, observation)
+      )
 
 -- | Compose only the fresh-session content the operator and previous session
 -- actually supplied. Archive facts accompany a note; they are not an implicit

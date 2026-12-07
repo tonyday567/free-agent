@@ -20,7 +20,7 @@ module FreeAgent.Protocol.Runtime
 where
 
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (Channel, commit, emit))
+import Circuit.Channel (Channel (Channel, commit, emit), Step (..))
 import Circuit.Post (PendingPost, Post (..), pendingPost)
 import Circuit.Post.Graph (nextStamp)
 import Control.Exception (bracket)
@@ -135,8 +135,8 @@ data BatchFootprint = BatchFootprint
   deriving (Eq, Show, Generic)
 
 type RefreshMachine =
-  ( Agent (K IO) (RefreshState CompletedTurn) (UTCTime, Maybe RefreshPolicy, ()) (CompletedTurn, RefreshObservation),
-    RefreshState CompletedTurn
+  ( Step (,) (,) RefreshState RefreshState (K IO) (UTCTime, Maybe RefreshPolicy, ()) (CompletedTurn, RefreshObservation),
+    RefreshState
   )
 
 data RuntimeState = RuntimeState
@@ -149,11 +149,11 @@ data RuntimeState = RuntimeState
     runtimeError :: Maybe RuntimeError,
     runtimeHandoff :: Maybe Text,
     runtimeFirstDelivery :: Bool,
-    runtimeRefresh :: Maybe (RefreshState CompletedTurn)
+    runtimeRefresh :: Maybe RefreshState
   }
   deriving (Generic)
 
-data SeatResult = SeatResult (Maybe RefreshRequest) (Maybe Text) BusState (Maybe (RefreshState CompletedTurn))
+data SeatResult = SeatResult (Maybe RefreshRequest) (Maybe Text) BusState (Maybe RefreshState)
   deriving (Generic)
 
 data RuntimeContext = RuntimeContext
@@ -348,10 +348,10 @@ ambiguousBatch context batch current = do
       current
   pure next {runtimeFlow = Halt}
 
-completedAfter :: RuntimeContext -> RuntimeState -> UTCTime -> IO (CompletedTurn, Maybe (RefreshState CompletedTurn))
+completedAfter :: RuntimeContext -> RuntimeState -> UTCTime -> IO (CompletedTurn, Maybe RefreshState)
 completedAfter context current ended = case (contextRefreshMachine context, runtimeRefresh current) of
   (Just (machine, _), Just machineState) -> do
-    (next, (completed, observation)) <- runAgent machine (machineState, (ended, readRefreshPolicy (seatName (contextSeat context)) (runtimeBus current), ()))
+    (next, (completed, observation)) <- runK (step machine) (machineState, (ended, readRefreshPolicy (seatName (contextSeat context)) (runtimeBus current), ()))
     let (completed', events) = applyRefreshObservation (seatName (contextSeat context)) completed observation
     traverse_ (report context) events
     pure (completed', Just next)

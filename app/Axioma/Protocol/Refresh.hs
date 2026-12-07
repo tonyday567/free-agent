@@ -8,13 +8,13 @@ where
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (Channel))
+import Circuit.Channel (Channel (Channel), Step (..))
 import Control.Monad (when)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
-import FreeAgent.Agent (Agent, actionAgent, runAgent)
+import FreeAgent.Agent (Agent, actionAgent)
 import FreeAgent.Protocol.BusState (defaultBusState, readCursorAll, writeCursor)
 import FreeAgent.Protocol.Refresh
   ( RefreshObservation (..),
@@ -31,7 +31,7 @@ import System.FilePath ((</>))
 
 refreshTopic :: Verbosity -> IO [Bool]
 refreshTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "Composable refresh Agent"
+  when (verbosity == Axioms) $ putStrLn "Fused refresh Step"
   let now = UTCTime (fromGregorian 2026 1 1) 0
       later = addUTCTime 1 now
       policy = standardCodePolicy 150000
@@ -40,19 +40,20 @@ refreshTopic verbosity = do
         Channel
           (K (\((), ()) -> pure ()))
           (K (\() -> pure ((), "main output")))
+      runRefresh machine = runK (step machine)
       observed selected tokens =
-        runAgent
+        runRefresh
           (refresh (actionAgent (const (pure tokens))) mainAgent)
           (initialRefreshState, (now, selected, ()))
   (belowState, (belowOutput, belowObservation)) <- observed (Just policy) (Right 149999)
   (dueState, (_, dueObservation)) <- observed (Just policy) (Right 150000)
   (errorState, (_, errorObservation)) <- observed (Just policy) (Left "usage unavailable")
   (disabledState, (disabledOutput, disabledObservation)) <-
-    runAgent
+    runRefresh
       (refresh (actionAgent (const (fail "disabled policy measured usage"))) mainAgent)
       (initialRefreshState, (now, Nothing, ()))
   (pendingState, (_, pendingObservation)) <-
-    runAgent
+    runRefresh
       (refresh (actionAgent (const (pure (Right 200000)))) mainAgent)
       (dueState, (later, Just policy, ()))
   let request = RefreshRequest now 150000 policy
