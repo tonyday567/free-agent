@@ -103,7 +103,7 @@ newtype RebootConfig = RebootConfig
   deriving (Eq, Show, Generic)
 
 data RuntimeAgents = RuntimeAgents
-  { runtimeCheckpoint :: Agent (K IO) BusState () (Either Text ()),
+  { runtimeCheckpoint :: Step (,) (,) () () (K IO) BusState (Either Text ()),
     runtimeReport :: Agent (K IO) () RuntimeEvent ()
   }
   deriving (Generic)
@@ -153,6 +153,16 @@ data RuntimeState = RuntimeState
   }
   deriving (Generic)
 
+data StartupInput = StartupInput
+  { startupSeat :: Seat,
+    startupRoot :: FilePath,
+    startupPid :: CPid,
+    startupStamper :: Stamper,
+    startupHandoff :: Maybe Text,
+    startupRefreshState :: Maybe RefreshState
+  }
+  deriving (Eq, Show, Generic)
+
 data SeatResult = SeatResult (Maybe RefreshRequest) (Maybe Text) BusState (Maybe RefreshState)
   deriving (Generic)
 
@@ -198,18 +208,36 @@ runSession context handoff initialBus = do
     Just err -> pure (Left err)
     Nothing -> do
       final <- tailLog (contextRoot context </> "log.jsonl") (seatNames (contextSeat context)) cursor (batchAgent context) checked
-      retireRuntime context final
+      retired <- checkpoint (contextAgents context) (retireRuntime (contextSeat context) final)
+      pure (seatResult retired)
 
 initialiseRuntime :: RuntimeContext -> Maybe Text -> BusState -> IO (Natural, RuntimeState)
 initialiseRuntime context handoff initialBus = do
   pid <- getProcessID
   stamper <- initialiseStamper (contextRoot context)
-  let agentName = seatName (contextSeat context)
+  let input =
+        StartupInput
+          { startupSeat = contextSeat context,
+            startupRoot = contextRoot context,
+            startupPid = pid,
+            startupStamper = stamper,
+            startupHandoff = handoff,
+            startupRefreshState = fmap snd (contextRefreshMachine context)
+          }
+      (initial, (cursor, events)) = step startup (initialBus, input)
+  traverse_ (report context) events
+  pure (cursor, initial)
+
+startup :: Step (,) (,) BusState RuntimeState (->) StartupInput (Natural, [RuntimeEvent])
+startup = Step $ \(initialBus, input) ->
+  let seat = startupSeat input
+      agentName = seatName seat
+      stamper = startupStamper input
       recovered = recoverBus agentName initialBus
       cursor = readCursor (nextStamp (stamperGraph stamper)) recovered agentName
-      bus = startupBus agentName (seatNames (contextSeat context)) pid cursor recovered
-  traverse_ (report context) (startupEvents context pid cursor)
-  pure (cursor, initialRuntimeState handoff (contextRefreshMachine context) bus stamper)
+      bus = startupBus agentName (seatNames seat) (startupPid input) cursor recovered
+      state = initialRuntimeState (startupHandoff input) (startupRefreshState input) bus stamper
+   in (state, (cursor, startupEvents (startupRoot input) (seatNames seat) (startupPid input) cursor))
 
 recoverBus :: Text -> BusState -> BusState
 recoverBus agentName initialBus =
@@ -224,8 +252,8 @@ startupBus agentName names pid cursor =
     . writeCursor agentName cursor
     . registerAgent agentName (Set.fromList names)
 
-initialRuntimeState :: Maybe Text -> Maybe RefreshMachine -> BusState -> Stamper -> RuntimeState
-initialRuntimeState handoff refreshMachine bus stamper =
+initialRuntimeState :: Maybe Text -> Maybe RefreshState -> BusState -> Stamper -> RuntimeState
+initialRuntimeState handoff refreshState bus stamper =
   RuntimeState
     { runtimeBus = bus,
       runtimeStamper = stamper,
@@ -236,23 +264,19 @@ initialRuntimeState handoff refreshMachine bus stamper =
       runtimeError = Nothing,
       runtimeHandoff = handoff,
       runtimeFirstDelivery = True,
-      runtimeRefresh = fmap snd refreshMachine
+      runtimeRefresh = refreshState
     }
 
-startupEvents :: RuntimeContext -> CPid -> Natural -> [RuntimeEvent]
-startupEvents context pid cursor =
+startupEvents :: FilePath -> [Text] -> CPid -> Natural -> [RuntimeEvent]
+startupEvents root names pid cursor =
   [ RuntimeInfo $ "🟢 free-agent seat starting: " <> T.intercalate "," names <> " (pid=" <> T.pack (show pid) <> ")",
-    RuntimeInfo ("   root: " <> T.pack (contextRoot context)),
+    RuntimeInfo ("   root: " <> T.pack root),
     RuntimeInfo ("   cursor: " <> T.pack (show cursor))
   ]
-  where
-    names = seatNames (contextSeat context)
 
-retireRuntime :: RuntimeContext -> RuntimeState -> IO (Either RuntimeError SeatResult)
-retireRuntime context final = do
-  let agentName = seatName (contextSeat context)
-  retired <- checkpoint (contextAgents context) final {runtimeBus = writeRetirement agentName (runtimeBus final)}
-  pure (seatResult retired)
+retireRuntime :: Seat -> RuntimeState -> RuntimeState
+retireRuntime seat final =
+  final {runtimeBus = writeRetirement (seatName seat) (runtimeBus final)}
 
 seatResult :: RuntimeState -> Either RuntimeError SeatResult
 seatResult retired = case runtimeError retired of
@@ -260,7 +284,7 @@ seatResult retired = case runtimeError retired of
   Nothing -> Right (SeatResult (runtimeRequested retired) (runtimeNote retired) (runtimeBus retired) (runtimeRefresh retired))
 
 checkpoint :: RuntimeAgents -> RuntimeState -> IO RuntimeState
-checkpoint agents state = checkpointResult state . snd <$> runAgent (runtimeCheckpoint agents) (runtimeBus state, ())
+checkpoint agents state = checkpointResult state . snd <$> runK (step (runtimeCheckpoint agents)) ((), runtimeBus state)
 
 report :: RuntimeContext -> RuntimeEvent -> IO ()
 report context event = void (runAgent (runtimeReport (contextAgents context)) ((), event))

@@ -16,7 +16,7 @@
 module Main (main) where
 
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (Channel))
+import Circuit.Channel (Channel (Channel), Step (..))
 import Circuit.Post (PendingPost, Post (..))
 import Control.Monad (forM_)
 import Data.Maybe (fromMaybe)
@@ -253,10 +253,7 @@ runBackend (BackendGateway cfg) = runGateway cfg
 cliRuntimeAgents :: FilePath -> RuntimeAgents
 cliRuntimeAgents root =
   RuntimeAgents
-    { runtimeCheckpoint =
-        Channel
-          (K (pure . fst))
-          (K (\bus -> (bus,) <$> saveBusState root bus)),
+    { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> saveBusState root bus)),
       runtimeReport =
         Channel
           ( K $ \((), event) -> case event of

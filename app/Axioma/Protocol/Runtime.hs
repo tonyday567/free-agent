@@ -8,7 +8,7 @@ where
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (Channel))
+import Circuit.Channel (Channel (Channel), Step (..))
 import Circuit.Post (pendingPost, post)
 import Control.Concurrent (newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, withAsync)
@@ -42,9 +42,7 @@ runtimeTopic verbosity = do
   let agents =
         RuntimeAgents
           { runtimeCheckpoint =
-              Channel
-                (K (pure . fst))
-                (K (\bus -> (bus,) <$> ioError (userError "checkpoint called before startup"))),
+              Step (K (\((), _) -> ((),) <$> ioError (userError "checkpoint called before startup"))),
             runtimeReport =
               Channel
                 (K (\((), _) -> ioError (userError "report called before startup")))
@@ -64,12 +62,11 @@ runtimeTopic verbosity = do
   let deliveryAgents =
         RuntimeAgents
           { runtimeCheckpoint =
-              Channel
-                (K (pure . fst))
-                ( K $ \bus -> do
+              Step
+                ( K $ \((), bus) -> do
                     saved <- saveBusState deliveryRoot bus
                     writeChan checkpoints bus
-                    pure (bus, saved)
+                    pure ((), saved)
                 ),
             runtimeReport =
               Channel
