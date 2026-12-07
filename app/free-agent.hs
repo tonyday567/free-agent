@@ -47,7 +47,7 @@ import FreeAgent.Cli.Config
     parseLlmConfig,
     swallowedSeatOption,
   )
-import FreeAgent.Protocol.BusState (loadBusState, saveBusState)
+import FreeAgent.Protocol.BusSnapshot (loadBusState, saveBusState)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
     RebootConfig (..),
@@ -168,7 +168,7 @@ commandParser =
           "refresh"
           ( info
               (RefreshCmd <$> parseHermesConfig <**> helper)
-              (progDesc "Run a Hermes seat with live refresh.json policy")
+              (progDesc "Run a Hermes seat with BusState refresh policy")
           )
     )
     <|> defaultAgentParser

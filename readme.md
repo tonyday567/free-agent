@@ -98,21 +98,9 @@ free-agent cmd -r ROOT --name NAME --cmd CMD [ARG...]
 
 Seat operations use the installed command help: `free-agent --help`, `free-agent refresh --help`, and `free-agent bus status --help`.
 
-Refresh is live protocol state in `ROOT/refresh.json`, not launch configuration. Ordinary Hermes seats and the manual `free-agent refresh` entry run the same routine: after each completed turn, the seat rereads its resolved policy and, when over its limit, settles and publishes the turn, optionally asks the old session for a note, applies restart cadence, archives the session, and starts fresh. A missing file or null resolved limit disables refresh and skips the usage export.
+Refresh policy is typed `BusState`, with a default policy and per-agent overrides persisted by the ordinary `state.json` codec. After each completed turn, the seat reads its resolved policy from its current bus state. A missing or null resolved policy disables refresh and skips usage measurement. When over its token limit, the seat settles and publishes the turn, optionally asks the old session for a note, archives the session, and starts fresh.
 
-```json
-{
-  "tokens": 300000,
-  "prompts": "code",
-  "agents": {
-    "chisel": {"tokens": 200000},
-    "coder": {"tokens": null},
-    "max": {"prompts": {"pre_reboot": "Leave a reboot note", "post_reboot": null}}
-  }
-}
-```
-
-Top-level `tokens` and `prompts` apply to every agent; an agent entry overrides either. The limit is inclusive and measured from latest-prompt tokens. `"code"` selects the standard note-taking and fresh-start prompts, `"none"` selects neither, and an object chooses `pre_reboot` and `post_reboot` independently. A captured note and its archive facts follow the post-reboot instructions into the fresh session; with no prompts, refresh adds no startup content. JSON edits take effect without restarting the process. Requests and notes are protocol values; there are no `.refresh-*` files, private child exit code, or handoff files. The same bus-state channel continues across refresh; transcripts and backend session archives remain files.
+The `refresh` snapshot member holds a default policy and per-agent overrides. Each policy carries an inclusive latest-prompt token limit and independent `pre_reboot` and `post_reboot` prompts. A captured note and its archive facts follow the post-reboot instructions into the fresh session; with no prompts, refresh adds no startup content. Requests and notes are protocol values; there are no `.refresh-*` files, private child exit code, or handoff files. The same bus-state channel continues across refresh; transcripts and backend session archives remain files.
 
 ## Library
 
@@ -120,14 +108,16 @@ The package sits above circuits and owns the bus file format, delivery and respo
 
 Main modules:
 
-- `FreeAgent.Protocol.Bus` — append-only JSONL bus, file locking, and the incremental in-process log image.
-- `FreeAgent.Protocol.BusState` — pure address names, agent subscriptions, cursors, completed turns, active batches, pids, retirement, and an optional whole-state codec/load/save boundary.
+- `FreeAgent.Protocol.Bus` — pure JSONL decoding, addressed selection, graph reconciliation, and stamping over the incremental log image.
+- `FreeAgent.Protocol.BusLog` — concrete file locking, clock, read, and append effects for the pure log computations.
+- `FreeAgent.Protocol.BusState` — pure address names, agent subscriptions, cursors, completed turns, active batches, pids, retirement, and refresh policy.
+- `FreeAgent.Protocol.BusSnapshot` — the canonical `BusState` JSON codec and whole-snapshot load/save runner.
 - `FreeAgent.Cli.Bus` — the `free-agent bus` command surface and thread grouping.
 - `FreeAgent.Protocol.BusFile` — a single-drainer fsnotify loop that commits batches to an explicit Agent channel and returns its final state.
 - `FreeAgent.Protocol.Heartbeat` — live process probes and independent retirement state.
 - `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.
 - `FreeAgent.Protocol.Runtime` — the channel-owned Backend seat loop. `Seat` is showable name, subscription, and root configuration; callers supply the `Backend`, `SeatAgent`, an already-loaded bus snapshot, and `RuntimeAgents` explicitly. `SeatAgent` supplies prompt and completed-turn legs, pending posts publish through the stamper channel, and failures are `Either RuntimeError`. The executable chooses file checkpoints and terminal rendering.
-- `FreeAgent.Protocol.Refresh` — live JSON policy, composable usage observation and typed refresh requests, plus session preservation for an accepted request.
+- `FreeAgent.Protocol.Refresh` — composable usage observation and typed refresh requests over `BusState` policy, plus session preservation for an accepted request.
 - `FreeAgent.Agent` — circuit bodies and pure meetings.
 
 ## Development

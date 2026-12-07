@@ -17,19 +17,13 @@ import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
 import FreeAgent.Agent (Agent, actionAgent, runAgent)
 import FreeAgent.Protocol.BusState (defaultBusState, readCursorAll, writeCursor)
 import FreeAgent.Protocol.Refresh
-  ( RefreshAgents (..),
-    RefreshObservation (..),
-    RefreshPolicy (..),
+  ( RefreshObservation (..),
     RefreshRequest (..),
     RefreshState (..),
-    decodeRefreshPolicy,
     initialRefreshState,
     preserveForRefresh,
-    readRefreshPolicy,
     rebootHandoff,
     refresh,
-    refreshCadence,
-    refreshPolicyPath,
     standardCodePolicy,
   )
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removePathForcibly)
@@ -48,23 +42,19 @@ refreshTopic verbosity = do
           (K (\() -> pure ((), "main output")))
       observed selected tokens =
         runAgent
-          (refresh (RefreshAgents (actionAgent (const (pure (Right selected)))) (actionAgent (const (pure tokens)))) mainAgent)
-          (initialRefreshState, (now, ()))
+          (refresh (actionAgent (const (pure tokens))) mainAgent)
+          (initialRefreshState, (now, selected, ()))
   (belowState, (belowOutput, belowObservation)) <- observed (Just policy) (Right 149999)
   (dueState, (_, dueObservation)) <- observed (Just policy) (Right 150000)
   (errorState, (_, errorObservation)) <- observed (Just policy) (Left "usage unavailable")
   (disabledState, (disabledOutput, disabledObservation)) <-
     runAgent
-      (refresh (RefreshAgents (actionAgent (const (pure (Right Nothing)))) (actionAgent (const (fail "disabled policy measured usage")))) mainAgent)
-      (initialRefreshState, (now, ()))
-  (_, (_, policyErrorObservation)) <-
-    runAgent
-      (refresh (RefreshAgents (actionAgent (const (pure (Left "bad json")))) (actionAgent (const (fail "invalid policy measured usage")))) mainAgent)
-      (initialRefreshState, (now, ()))
+      (refresh (actionAgent (const (fail "disabled policy measured usage"))) mainAgent)
+      (initialRefreshState, (now, Nothing, ()))
   (pendingState, (_, pendingObservation)) <-
     runAgent
-      (refresh (RefreshAgents (actionAgent (const (pure (Right (Just policy))))) (actionAgent (const (pure (Right 200000))))) mainAgent)
-      (dueState, (later, ()))
+      (refresh (actionAgent (const (pure (Right 200000)))) mainAgent)
+      (dueState, (later, Just policy, ()))
   let request = RefreshRequest now 150000 policy
   agentChecks <-
     sequence
@@ -75,8 +65,7 @@ refreshTopic verbosity = do
             && refreshPending belowState == Nothing,
         checkV verbosity "threshold emits a typed request carrying the selected policy" $
           dueObservation == RefreshRequested request
-            && refreshPending dueState == Just request
-            && refreshHistory dueState == [],
+            && refreshPending dueState == Just request,
         checkV verbosity "pending request is stable until the protocol acknowledges it" $
           pendingObservation == RefreshRequested request
             && refreshUsage pendingState == Just (Right 150000)
@@ -88,9 +77,7 @@ refreshTopic verbosity = do
         checkV verbosity "disabled refresh does not measure usage" $
           disabledOutput == "main output"
             && disabledObservation == RefreshDisabled
-            && refreshUsage disabledState == Nothing,
-        checkV verbosity "invalid JSON is a policy fact and does not measure usage" $
-          policyErrorObservation == RefreshPolicyUnavailable "bad json"
+            && refreshUsage disabledState == Nothing
       ]
   promptChecks <-
     sequence
@@ -105,49 +92,7 @@ refreshTopic verbosity = do
           rebootHandoff (Just "you left a note") (Just "remember this") "archive facts"
             == Just "you left a note\n\narchive facts\n# note from the previous session\nremember this"
       ]
-  let liveJson =
-        "{\"tokens\":300000,\"prompts\":\"code\",\"agents\":{"
-          <> "\"chisel\":{\"tokens\":200000},"
-          <> "\"coder\":{\"tokens\":null},"
-          <> "\"max\":{\"prompts\":{\"pre_reboot\":\"leave a note\"}}}}"
-  policyChecks <-
-    sequence
-      [ checkV verbosity "default JSON policy applies standard code prompts to any agent" $
-          decodeRefreshPolicy "other" liveJson == Right (Just (standardCodePolicy 300000)),
-        checkV verbosity "agent limit overrides default and inherits code prompts" $
-          decodeRefreshPolicy "chisel" liveJson == Right (Just (standardCodePolicy 200000)),
-        checkV verbosity "null agent limit disables refresh" $
-          decodeRefreshPolicy "coder" liveJson == Right Nothing,
-        checkV verbosity "custom prompt object independently selects pre and post prompts" $
-          decodeRefreshPolicy "max" liveJson == Right (Just (RefreshPolicy 300000 (Just "leave a note") Nothing)),
-        checkV verbosity "malformed token state fails closed" $
-          case decodeRefreshPolicy "seat" "{\"tokens\":true}" of
-            Left _ -> True
-            Right _ -> False
-      ]
-  let (ten, stopTen) = refreshCadence now (replicate 9 (addUTCTime (-1) now))
-      (_, stopEleven) = refreshCadence now (replicate 10 (addUTCTime (-1) now))
-      (pruned, stopPruned) = refreshCadence now (replicate 10 (addUTCTime (-61) now))
-  cadenceChecks <-
-    sequence
-      [ checkV verbosity "ten refreshes inside a minute remain restartable" $ length ten == 10 && not stopTen,
-        checkV verbosity "the eleventh refresh inside a minute is refused" stopEleven,
-        checkV verbosity "refresh history outside the minute does not trip the limit" $ length pruned == 1 && not stopPruned
-      ]
   root <- tempRoot "free-agent-refresh"
-  let policyFile = refreshPolicyPath root
-  missingPolicy <- readRefreshPolicy policyFile "seat"
-  TIO.writeFile policyFile "{\"tokens\":300000,\"prompts\":\"none\"}"
-  firstPolicy <- readRefreshPolicy policyFile "seat"
-  TIO.writeFile policyFile "{\"tokens\":200000,\"prompts\":\"none\"}"
-  editedPolicy <- readRefreshPolicy policyFile "seat"
-  liveFileChecks <-
-    sequence
-      [ checkV verbosity "missing JSON file disables refresh" $ missingPolicy == Right Nothing,
-        checkV verbosity "rereading JSON observes a manual limit edit" $
-          firstPolicy == Right (Just (RefreshPolicy 300000 Nothing Nothing))
-            && editedPolicy == Right (Just (RefreshPolicy 200000 Nothing Nothing))
-      ]
   let sessionFile = root </> ".sessions" </> "seat.sid"
   createDirectoryIfMissing True (root </> ".sessions")
   TIO.writeFile sessionFile "old-session\n"
@@ -173,4 +118,4 @@ refreshTopic verbosity = do
         checkV verbosity "handoff names no objectives" $ not ("JEV" `T.isInfixOf` note)
       ]
   removePathForcibly root
-  pure (concat [agentChecks, promptChecks, policyChecks, cadenceChecks, liveFileChecks, preservationChecks])
+  pure (concat [agentChecks, promptChecks, preservationChecks])

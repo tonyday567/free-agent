@@ -65,16 +65,16 @@ import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime)
 import FreeAgent.Agent (actionAgent)
 import FreeAgent.Cli.Config (rootOpt)
-import FreeAgent.Protocol.Bus (postLocal, readLogStrict, readSince)
+import FreeAgent.Protocol.Bus (readSince)
 import FreeAgent.Protocol.BusFile (Flow (Continue), tailLog)
+import FreeAgent.Protocol.BusLog (postLocal, readLogStrict)
+import FreeAgent.Protocol.BusSnapshot (loadBusState, saveBusState)
 import FreeAgent.Protocol.BusState
   ( BusState (..),
-    loadBusState,
     readCursor,
     readCursorAll,
     readCursorMaybe,
     registerNames,
-    saveBusState,
     writeCursor,
   )
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)

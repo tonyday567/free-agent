@@ -20,8 +20,9 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
 import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyEdgeFlag, busParser, checkEdgeId, runBusCommand, runStatus, seatCircle, threadComponents)
-import FreeAgent.Protocol.Bus (postLocal, readFileStrict, readLogStrict)
-import FreeAgent.Protocol.BusState (BusState (..), defaultBusState, loadBusState, readCursorAll, saveBusState, writeCursor)
+import FreeAgent.Protocol.BusLog (postLocal, readFileStrict, readLogStrict)
+import FreeAgent.Protocol.BusSnapshot (loadBusState, saveBusState)
+import FreeAgent.Protocol.BusState (BusState (..), defaultBusState, readCursorAll, writeCursor)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, recordPid, writeRetirement)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Numeric.Natural (Natural)

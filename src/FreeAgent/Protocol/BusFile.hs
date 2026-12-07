@@ -23,7 +23,8 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime)
 import FreeAgent.Agent (Agent, runAgent)
-import FreeAgent.Protocol.Bus (decodeLogStrict, readSince, touchLog, withLogRead)
+import FreeAgent.Protocol.Bus (decodeLogStrict, readSince)
+import FreeAgent.Protocol.BusLog (touchLog, withLogRead)
 import Numeric.Natural (Natural)
 import System.Directory (doesFileExist)
 import System.FSNotify (Event (..), watchDir, withManager)

@@ -58,6 +58,8 @@ library
     FreeAgent.Cli.Config
     FreeAgent.Protocol.Bus
     FreeAgent.Protocol.BusFile
+    FreeAgent.Protocol.BusLog
+    FreeAgent.Protocol.BusSnapshot
     FreeAgent.Protocol.BusState
     FreeAgent.Protocol.Heartbeat
     FreeAgent.Protocol.Refresh

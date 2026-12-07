@@ -22,22 +22,24 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
 import FreeAgent.Protocol.BusFile (Flow (..), tailLog)
+import FreeAgent.Protocol.BusSnapshot (decodeBusState, encodeBusState, loadBusState, saveBusState)
 import FreeAgent.Protocol.BusState
   ( BusState (..),
+    RefreshPolicy (..),
     claimActiveBatch,
-    decodeBusState,
+    clearRefreshOverride,
     defaultBusState,
-    encodeBusState,
-    loadBusState,
     readActiveBatch,
     readCursor,
     readCursorAll,
+    readRefreshPolicy,
     recoverCommittedActive,
     recoverTransaction,
     registerAgent,
     registerNames,
-    saveBusState,
     writeCursor,
+    writeRefreshOverride,
+    writeRefreshPolicy,
     writeTransaction,
   )
 import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
@@ -124,7 +126,11 @@ busFileTopic verbosity = do
       state5 = recoverCommittedActive "seat" state4
       state6 = registerAgent "agent-1" (Set.fromList ["a-topic", "b-topic"]) state5
       state7 = registerNames ["direct"] state6
-      snapshot = writeRetirement "retired" (recordPid "seat" 123 state7)
+      policy = RefreshPolicy 150000 (Just "pre") (Just "post")
+      state8 = writeRefreshPolicy (Just policy) state7
+      state9 = writeRefreshOverride "custom" (Just policy {policyTokens = 200000}) state8
+      state10 = writeRefreshOverride "disabled" Nothing state9
+      snapshot = writeRetirement "retired" (recordPid "seat" 123 state10)
   saved <- saveBusState root snapshot
   loaded <- loadBusState root
   entries <- sort <$> listDirectory root
@@ -140,8 +146,15 @@ busFileTopic verbosity = do
             && Map.lookup "agent-1" (busAgents state7) == Just (Set.fromList ["a-topic", "b-topic"])
             && Map.notMember "a-topic" (busAgents state7)
             && Set.notMember "agent-1" (busNames state6),
+        checkV verbosity "refresh policy selects defaults, overrides, disablement, and inheritance" $
+          readRefreshPolicy "other" snapshot == Just policy
+            && readRefreshPolicy "custom" snapshot == Just policy {policyTokens = 200000}
+            && readRefreshPolicy "disabled" snapshot == Nothing
+            && readRefreshPolicy "disabled" (clearRefreshOverride "disabled" snapshot) == Just policy,
         checkV verbosity "the complete state codec round-trips every field" $
           decodeBusState (encodeBusState snapshot) == Right snapshot,
+        checkV verbosity "a snapshot without refresh state keeps refresh disabled" $
+          decodeBusState "{\"names\":[],\"agents\":{},\"cursors\":{},\"transactions\":{},\"pids\":{},\"retired\":[],\"active\":{}}" == Right defaultBusState,
         checkV verbosity "one whole snapshot loads on a later runner" $
           saved == Right () && loaded == Right snapshot && entries == ["log.jsonl", "state.json"]
       ]

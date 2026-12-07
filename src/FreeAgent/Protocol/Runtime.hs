@@ -37,8 +37,9 @@ import FreeAgent.Agent (Agent, actionAgent, runAgent)
 import FreeAgent.Backend
 import FreeAgent.Backend.Cli (TranscriptOutcome (..), TranscriptRecord (..), encodeTranscriptLine)
 import FreeAgent.Backend.Usage (readHermesUsage)
-import FreeAgent.Protocol.Bus (Stamper, initialiseStamper, readFileStrict, readLogStrict, stamperBody, stamperGraph)
+import FreeAgent.Protocol.Bus (Stamper, stamperGraph)
 import FreeAgent.Protocol.BusFile (Flow (..), tailLog)
+import FreeAgent.Protocol.BusLog (initialiseStamper, readFileStrict, readLogStrict, stamperBody)
 import FreeAgent.Protocol.BusState
   ( BusState,
     claimActiveBatch,
@@ -47,6 +48,7 @@ import FreeAgent.Protocol.BusState
     readCursor,
     readCursorAll,
     readCursorMaybe,
+    readRefreshPolicy,
     readTransaction,
     recoverCommittedActive,
     recoverTransaction,
@@ -56,18 +58,14 @@ import FreeAgent.Protocol.BusState
   )
 import FreeAgent.Protocol.Heartbeat (clearRetirement, recordPid, writeRetirement)
 import FreeAgent.Protocol.Refresh
-  ( RefreshAgents (..),
-    RefreshObservation (..),
+  ( RefreshObservation (..),
     RefreshPolicy (..),
     RefreshRequest (..),
     RefreshState (..),
     initialRefreshState,
     preserveForRefresh,
-    readRefreshPolicy,
     rebootHandoff,
     refresh,
-    refreshCadence,
-    refreshPolicyPath,
   )
 import GHC.Generics (Generic)
 import Numeric.Natural (Natural)
@@ -119,7 +117,6 @@ data RuntimeError
   | RuntimeBackendStartup BackendOutcome
   | RuntimeBackendUnavailable Text
   | RuntimeBackendFailed Text
-  | RuntimeRefreshCadence
   deriving (Eq, Show, Generic)
 
 renderRuntimeError :: RuntimeError -> Text
@@ -129,7 +126,6 @@ renderRuntimeError = \case
   RuntimeBackendStartup outcome -> "backend startup failed: " <> T.pack (show outcome)
   RuntimeBackendUnavailable why -> "backend unavailable: " <> why <> "; input left unsettled"
   RuntimeBackendFailed why -> "backend failed: " <> why <> "; input left unsettled"
-  RuntimeRefreshCadence -> "refresh supervisor stopped: more than 10 refreshes within 60 seconds"
 
 data BatchFootprint = BatchFootprint
   { footprintPublished :: [Natural],
@@ -139,7 +135,7 @@ data BatchFootprint = BatchFootprint
   deriving (Eq, Show, Generic)
 
 type RefreshMachine =
-  ( Agent (K IO) (RefreshState CompletedTurn) (UTCTime, ()) (CompletedTurn, RefreshObservation),
+  ( Agent (K IO) (RefreshState CompletedTurn) (UTCTime, Maybe RefreshPolicy, ()) (CompletedTurn, RefreshObservation),
     RefreshState CompletedTurn
   )
 
@@ -355,7 +351,7 @@ ambiguousBatch context batch current = do
 completedAfter :: RuntimeContext -> RuntimeState -> UTCTime -> IO (CompletedTurn, Maybe (RefreshState CompletedTurn))
 completedAfter context current ended = case (contextRefreshMachine context, runtimeRefresh current) of
   (Just (machine, _), Just machineState) -> do
-    (next, (completed, observation)) <- runAgent machine (machineState, (ended, ()))
+    (next, (completed, observation)) <- runAgent machine (machineState, (ended, readRefreshPolicy (seatName (contextSeat context)) (runtimeBus current), ()))
     let (completed', events) = applyRefreshObservation (seatName (contextSeat context)) completed observation
     traverse_ (report context) events
     pure (completed', Just next)
@@ -366,7 +362,6 @@ completedAfter context current ended = case (contextRefreshMachine context, runt
 applyRefreshObservation :: Text -> CompletedTurn -> RefreshObservation -> (CompletedTurn, [RuntimeEvent])
 applyRefreshObservation agentName completed@(after, posts) = \case
   RefreshDisabled -> (completed, [])
-  RefreshPolicyUnavailable err -> (completed, [RuntimeWarning ("refresh policy unavailable: " <> err)])
   RefreshUsageUnavailable err -> (completed, [RuntimeWarning ("refresh usage unavailable: " <> err)])
   RefreshObserved _ -> (completed, [])
   RefreshRequested request ->
@@ -544,13 +539,10 @@ runRefreshedSeat agents loaded rebootConfig seat backend agent = do
     Left why -> pure (Left (RuntimeLoadError why))
     Right initial -> supervise root initial Nothing initialRefreshState
   where
-    refreshAgents =
-      RefreshAgents
-        (actionAgent (const (readRefreshPolicy (refreshPolicyPath (seatRoot seat)) (seatName seat))))
-        (actionAgent (const (fmap snd <$> readHermesUsage (rebootSessionFile rebootConfig))))
+    measure = actionAgent (const (fmap snd <$> readHermesUsage (rebootSessionFile rebootConfig)))
     mainAgent :: Agent (K IO) () () CompletedTurn
     mainAgent = actionAgent (const (runK (emit agent) ()))
-    refreshAgent = refresh refreshAgents mainAgent
+    refreshAgent = refresh measure mainAgent
 
     supervise root bus handoff initial = do
       result <- runSeatResult agents root seat backend agent handoff bus (Just (refreshAgent, initial))
@@ -559,16 +551,12 @@ runRefreshedSeat agents loaded rebootConfig seat backend agent = do
         Right (SeatResult Nothing _ _ _) -> pure (Right ())
         Right (SeatResult (Just request) note nextBus nextState) -> do
           let next = fromMaybe initial nextState
-              (current, limited) = refreshCadence (requestedAt request) (refreshHistory next)
-          if limited
-            then pure (Left RuntimeRefreshCadence)
-            else do
-              archive <- preserveForRefresh nextBus (seatName seat) (rebootSessionFile rebootConfig) request
-              supervise
-                root
-                nextBus
-                (rebootHandoff (policyPostReboot (requestPolicy request)) note archive)
-                next {refreshHistory = current, refreshPending = Nothing}
+          archive <- preserveForRefresh nextBus (seatName seat) (rebootSessionFile rebootConfig) request
+          supervise
+            root
+            nextBus
+            (rebootHandoff (policyPostReboot (requestPolicy request)) note archive)
+            next {refreshPending = Nothing}
 
 appendBackendTranscript :: FilePath -> Natural -> UTCTime -> UTCTime -> Maybe Int -> BackendOutcome -> IO ()
 appendBackendTranscript path postId started ended attempt outcome = do

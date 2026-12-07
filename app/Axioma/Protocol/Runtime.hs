@@ -17,8 +17,9 @@ import Control.Monad (when)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import FreeAgent.Backend (commandBackend)
-import FreeAgent.Protocol.Bus (postLocal, readFileStrict, readLogStrict)
-import FreeAgent.Protocol.BusState (defaultBusState, readActiveBatch, readCursorAll, readTransaction, saveBusState)
+import FreeAgent.Protocol.BusLog (postLocal, readFileStrict, readLogStrict)
+import FreeAgent.Protocol.BusSnapshot (saveBusState)
+import FreeAgent.Protocol.BusState (defaultBusState, readActiveBatch, readCursorAll, readTransaction)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
     RebootConfig (..),
