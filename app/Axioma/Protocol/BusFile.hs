@@ -14,14 +14,16 @@ import Circuit.Parser.Framing (encodeRow)
 import Circuit.Post (Post (..))
 import Control.Concurrent (forkIO, killThread, modifyMVar_, newMVar, readMVar, threadDelay)
 import Control.Monad (void, when)
+import Data.ByteString qualified as BS
 import Data.List (sort)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
-import FreeAgent.Protocol.BusFile (Flow (..), tailLog)
+import FreeAgent.Protocol.BusFile (Flow (..), drainLog, tailLog)
 import FreeAgent.Protocol.BusSnapshot (decodeBusState, encodeBusState, loadBusState, saveBusState)
 import FreeAgent.Protocol.BusState
   ( BusState (..),
@@ -61,12 +63,21 @@ busFileTopic verbosity = do
         Just ts' -> (ts', Post i [f] t [] b)
         Nothing -> error $ "bad timestamp: " <> show ts
       frame i ts f t b = encodeRow (mkWirePost i ts f t b)
-  TIO.writeFile
-    path
-    ( frame 0 "2026-08-05T00:00:00" "human" ["test"] "one"
-        <> "\n"
-        <> frame 1 "2026-08-05T00:00:01" "human" ["test"] "two"
-    )
+      firstLine = frame 0 "2026-08-05T00:00:00" "human" ["test"] "one" <> "\n"
+      partialRow = frame 1 "2026-08-05T00:00:01" "human" ["test"] "two"
+      firstOffset = fromIntegral (BS.length (TE.encodeUtf8 firstLine))
+  pureChecks <-
+    sequence
+      [ checkV verbosity "pure drain selects complete rows and retains a partial suffix" $
+          case drainLog 0 ["test"] 0 (TE.encodeUtf8 (firstLine <> partialRow)) of
+            Right (posts, off) -> map (post . snd) posts == ["one"] && off == firstOffset
+            Left _ -> False,
+        checkV verbosity "pure drain advances past rows outside the subscription" $
+          case drainLog 0 ["other"] 0 (TE.encodeUtf8 firstLine) of
+            Right (posts, off) -> null posts && off == firstOffset
+            Left _ -> False
+      ]
+  TIO.writeFile path (firstLine <> partialRow)
   collected <- newMVar []
   let batchAgent = Channel (K commitBatch) (K emitBatch)
       commitBatch ((n, _), storedBatch) = do
@@ -159,4 +170,4 @@ busFileTopic verbosity = do
           saved == Right () && loaded == Right snapshot && entries == ["log.jsonl", "state.json"]
       ]
   removePathForcibly root
-  pure ((initialCheck : finalChecks) <> recoveryChecks <> stateChecks)
+  pure (pureChecks <> (initialCheck : finalChecks) <> recoveryChecks <> stateChecks)

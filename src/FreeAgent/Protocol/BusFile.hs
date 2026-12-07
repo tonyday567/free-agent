@@ -4,11 +4,13 @@
 -- owns file offsets and the supplied Agent channel.
 module FreeAgent.Protocol.BusFile
   ( Flow (..),
+    drainLog,
     tailLog,
   )
 where
 
 import Circuit.Category (K)
+import Circuit.Parser.Framing (RowError)
 import Circuit.Post (Post)
 import Control.Concurrent.STM
   ( atomically,
@@ -39,6 +41,24 @@ import System.Timeout (timeout)
 -- complete drained batch has been committed.
 data Flow = Continue | Halt
   deriving (Eq, Show)
+
+-- | Decode complete JSONL lines from a byte suffix, select addressed posts at
+-- or after a cursor, and return the offset after the last complete line. A
+-- partial trailing line is left for a later drain.
+drainLog :: Integer -> [Text] -> Natural -> BS.ByteString -> Either RowError ([(UTCTime, Post Natural [] Text Text)], Integer)
+drainLog off names since bs = do
+  let (ls, off') = completeLines off bs
+  posts <- decodeLogStrict (T.unlines ls)
+  pure (readSince posts names since, off')
+
+completeLines :: Integer -> BS.ByteString -> ([Text], Integer)
+completeLines off bs =
+  case BS.elemIndexEnd 0x0A bs of
+    Nothing -> ([], off)
+    Just i ->
+      ( T.lines (TE.decodeUtf8 (BS.take (i + 1) bs)),
+        off + fromIntegral i + 1
+      )
 
 -- | Event-tail a log file and commit each drained batch of stored posts to the
 -- supplied Agent, emitting its 'Flow'. The runner threads the Agent channel
@@ -96,13 +116,13 @@ tailLog path names startCursor agent initial = do
           pollLoop off' state' halted' signal
 
     drainFrom off state since = do
-      (ls, off') <- readCompleteLines off
-      posts <-
+      bs <- readSuffix off
+      (posts, off') <-
         either
           (ioError . userError . malformedSuffix off)
           pure
-          (decodeLogStrict (T.unlines ls))
-      (next, halted) <- deliver state (readSince posts names since)
+          (drainLog off names since bs)
+      (next, halted) <- deliver state posts
       pure (off', next, halted)
 
     malformedSuffix off errors =
@@ -120,18 +140,6 @@ tailLog path names startCursor agent initial = do
       (next, flow) <- runAgent agent (state, ps)
       pure (next, flow == Halt)
 
-    readCompleteLines off = withLogRead path $ \h -> do
+    readSuffix off = withLogRead path $ \h -> do
       hSeek h AbsoluteSeek off
-      bs <- BS.hGetContents h
-      pure (completeLines off bs)
-
-    -- Lines up to the last newline are complete; the byte offset advances
-    -- past it. Anything after the last newline is a writer mid-append and
-    -- waits for the next drain.
-    completeLines off bs =
-      case BS.elemIndexEnd 0x0A bs of
-        Nothing -> ([], off)
-        Just i ->
-          ( T.lines (TE.decodeUtf8 (BS.take (i + 1) bs)),
-            off + fromIntegral i + 1
-          )
+      BS.hGetContents h
