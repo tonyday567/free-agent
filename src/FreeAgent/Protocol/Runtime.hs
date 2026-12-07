@@ -185,6 +185,16 @@ data Batch = Batch
 data BatchSelection = SkipBatch Natural | DeliverBatch Batch
   deriving (Eq, Show, Generic)
 
+data Settlement
+  = SettlementCompleted
+  | SettlementCancelled
+  | SettlementRetry Text
+  | SettlementFailed Text
+  | SettlementTerminal Text Text
+  | SettlementInterrupted Text
+  | SettlementUnavailable Text
+  deriving (Eq, Show, Generic)
+
 runSeat :: RuntimeAgents -> Either Text BusState -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
 runSeat agents loaded seat backend agent = do
   root <- makeAbsolute (seatRoot seat)
@@ -399,6 +409,25 @@ applyRefreshObservation agentName completed@(after, posts) = \case
         pendingPost [agentName] [] $
           "🔵 automatic refresh at " <> T.pack (show (requestTokens request)) <> " prompt tokens"
 
+claimDelivery :: RuntimeContext -> Batch -> RuntimeState -> (Bool, RuntimeState)
+claimDelivery context batch current =
+  let agentName = seatName (contextSeat context)
+      (claimed, claimedBus) = claimActiveBatch agentName (batchIds batch) (runtimeBus current)
+   in (claimed, current {runtimeBus = claimedBus, runtimeFirstDelivery = False})
+
+classifySettlement :: BackendSession -> BackendOutcome -> Settlement
+classifySettlement sessionChoice = \case
+  Completed _ -> SettlementCompleted
+  Cancelled _ -> SettlementCancelled
+  Stale why _
+    | sessionChoice == AutomaticSession -> SettlementRetry why
+    | otherwise -> SettlementFailed ("stale fresh session: " <> why)
+  Failed kind why _ -> SettlementFailed (outcomeDetail kind why)
+  Ceiling why _ -> SettlementTerminal "tool-iteration ceiling" why
+  Exhausted why _ -> SettlementTerminal "context exhaustion" why
+  Interrupted why _ -> SettlementInterrupted why
+  Unavailable why -> SettlementUnavailable why
+
 attemptDelivery :: RuntimeContext -> Batch -> RuntimeState -> Int -> BackendSession -> IO RuntimeState
 attemptDelivery context batch current n sessionChoice = do
   prompt <-
@@ -406,9 +435,7 @@ attemptDelivery context batch current n sessionChoice = do
       (commit (contextSeatAgent context))
       (if runtimeFirstDelivery current then runtimeHandoff current else Nothing, fmap snd (batchPosts batch))
   started <- getCurrentTime
-  let agentName = seatName (contextSeat context)
-      (claimed, claimedBus) = claimActiveBatch agentName (batchIds batch) (runtimeBus current)
-      claimedState = current {runtimeBus = claimedBus, runtimeFirstDelivery = False}
+  let (claimed, claimedState) = claimDelivery context batch current
   if not claimed
     then ambiguousBatch context batch current
     else do
@@ -437,24 +464,18 @@ settleDelivery context batch current n sessionChoice started outcome = do
   ended <- getCurrentTime
   recordTranscript context batch n outcome started ended
   let agentName = seatName (contextSeat context)
-      cleared = case outcome of
-        Ceiling {} -> current
-        Exhausted {} -> current
-        _ -> clearActive context current
-  case outcome of
-    Completed _ -> completeDelivery context batch current cleared ended
-    Cancelled _ -> pure cleared {runtimeFlow = Halt}
-    Stale why _
-      | sessionChoice == AutomaticSession -> do
-          report context . RuntimeWarning $
-            "🟡 " <> agentName <> " stale session on posts " <> batchIdText batch <> "; one explicit fresh attempt: " <> T.take 200 why
-          attemptDelivery context batch cleared (n + 1) FreshSession
-      | otherwise -> failedBatch context batch cleared ("stale fresh session: " <> why)
-    Failed kind why _ -> failedBatch context batch cleared (outcomeDetail kind why)
-    Ceiling why _ -> terminalBatch context batch cleared "tool-iteration ceiling" why
-    Exhausted why _ -> terminalBatch context batch cleared "context exhaustion" why
-    Interrupted why _ -> interruptedBatch context batch cleared why
-    Unavailable why -> environmentFailed context batch cleared why
+      cleared = clearAfterOutcome context outcome current
+  case classifySettlement sessionChoice outcome of
+    SettlementCompleted -> completeDelivery context batch cleared ended
+    SettlementCancelled -> pure cleared {runtimeFlow = Halt}
+    SettlementRetry why -> do
+      report context . RuntimeWarning $
+        "🟡 " <> agentName <> " stale session on posts " <> batchIdText batch <> "; one explicit fresh attempt: " <> T.take 200 why
+      attemptDelivery context batch cleared (n + 1) FreshSession
+    SettlementFailed why -> failedBatch context batch cleared why
+    SettlementTerminal kind why -> terminalBatch context batch cleared kind why
+    SettlementInterrupted why -> interruptedBatch context batch cleared why
+    SettlementUnavailable why -> environmentFailed context batch cleared why
 
 recordTranscript :: RuntimeContext -> Batch -> Int -> BackendOutcome -> UTCTime -> UTCTime -> IO ()
 recordTranscript context batch n outcome started ended =
@@ -468,25 +489,34 @@ clearActive :: RuntimeContext -> RuntimeState -> RuntimeState
 clearActive context current =
   current {runtimeBus = clearActiveBatch (seatName (contextSeat context)) (runtimeBus current)}
 
-completeDelivery :: RuntimeContext -> Batch -> RuntimeState -> RuntimeState -> UTCTime -> IO RuntimeState
-completeDelivery context batch current cleared ended = do
+clearAfterOutcome :: RuntimeContext -> BackendOutcome -> RuntimeState -> RuntimeState
+clearAfterOutcome context outcome current = case outcome of
+  Ceiling {} -> current
+  Exhausted {} -> current
+  _ -> clearActive context current
+
+completeDelivery :: RuntimeContext -> Batch -> RuntimeState -> UTCTime -> IO RuntimeState
+completeDelivery context batch current ended = do
   (completedState, (after, extra)) <- runK (step (completedAfter context)) (current, ended)
-  let agentName = seatName (contextSeat context)
-      (stopRequest, verdict) = case after of
-        CarryOn -> (Nothing, Continue)
-        StopAfter request -> (Just request, Halt)
-      settled =
-        cleared
-          { runtimeBus = writeCursor agentName (batchCursor batch) . writeTransaction agentName (batchCursor batch) $ runtimeBus cleared,
-            runtimeSkips = 0,
-            runtimeRequested = stopRequest,
-            runtimeFlow = verdict,
-            runtimeRefresh = runtimeRefresh completedState
-          }
+  let (settled, stopRequest) = step (settleCompleted (seatName (contextSeat context)) batch) (completedState, after)
   (published, ()) <- runK (step (publish (contextRoot context))) (settled, extra)
   case stopRequest >>= policyPreReboot . requestPolicy of
     Nothing -> pure published
     Just prompt -> preRebootNote context batch published prompt
+
+settleCompleted :: Text -> Batch -> Step (,) (,) RuntimeState RuntimeState (->) AfterTurn (Maybe RefreshRequest)
+settleCompleted agentName batch = Step $ \(current, after) ->
+  let (stopRequest, verdict) = case after of
+        CarryOn -> (Nothing, Continue)
+        StopAfter request -> (Just request, Halt)
+      settled =
+        current
+          { runtimeBus = writeCursor agentName (batchCursor batch) . writeTransaction agentName (batchCursor batch) $ runtimeBus current,
+            runtimeSkips = 0,
+            runtimeRequested = stopRequest,
+            runtimeFlow = verdict
+          }
+   in (settled, stopRequest)
 
 preRebootNote :: RuntimeContext -> Batch -> RuntimeState -> Text -> IO RuntimeState
 preRebootNote context batch published prompt = do
@@ -548,13 +578,16 @@ terminalBatch context batch current kind why = do
   report context . RuntimeWarning $
     "🔴 " <> agentName <> " " <> kind <> " on posts " <> batchIdText batch <> "; committed without replay: " <> T.take 400 why
   next <- notice context batch ("🔴 " <> kind <> " on posts " <> batchIdText batch <> "; batch closed as a terminal decision without replay") current
-  let seen = runtimeSkips next + 1
-  pure
-    next
-      { runtimeBus = clearActiveBatch agentName . writeCursor agentName (batchCursor batch) . writeTransaction agentName (batchCursor batch) $ runtimeBus next,
-        runtimeSkips = seen,
-        runtimeFlow = if seen >= maxConsecutiveSkips then Halt else Continue
-      }
+  pure (settleTerminal agentName batch next)
+
+settleTerminal :: Text -> Batch -> RuntimeState -> RuntimeState
+settleTerminal agentName batch current =
+  let seen = runtimeSkips current + 1
+   in current
+        { runtimeBus = clearActiveBatch agentName . writeCursor agentName (batchCursor batch) . writeTransaction agentName (batchCursor batch) $ runtimeBus current,
+          runtimeSkips = seen,
+          runtimeFlow = if seen >= maxConsecutiveSkips then Halt else Continue
+        }
 
 runRefreshedSeat :: RuntimeAgents -> Either Text BusState -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
 runRefreshedSeat agents loaded rebootConfig seat backend agent = do
