@@ -120,6 +120,48 @@ Main modules:
 - `FreeAgent.Protocol.Refresh` — composable usage observation and typed refresh requests over `BusState` policy, plus session preservation for an accepted request.
 - `FreeAgent.Agent` — circuit bodies and pure meetings.
 
+### Runtime composition
+
+`RuntimeState` threads through the batch, delivery, publication, and checkpoint transitions. `tailLog` owns file offsets and batch scheduling; backend and refresh supervision remain runners around the protocol machines.
+
+```mermaid
+flowchart LR
+  Loaded["loaded BusState"] --> Startup["startup · pure Step"]
+  Inputs["pid · Stamper · handoff · RefreshState"] --> Startup
+  Startup --> Runtime["RuntimeState"]
+  Startup --> Tail["tailLog · watcher + drainLog"]
+  Startup --> Checkpoint["checkpoint · Step"]
+
+  Runtime --> Batch["batchAgent · Body"]
+  Tail -->|"StoredPost batch"| Batch
+  Batch -->|"fresh RuntimeState + Flow"| Tail
+  Batch --> Delivery["delivery + pure settlement"]
+  Delivery --> Publication["publish · Step"]
+  Publication --> Batch
+
+  Delivery -->|"posts + handoff"| Seat["SeatAgent · commit/emit"]
+  Seat -->|"prompt"| Backend["Backend Session"]
+  Backend -->|"events + outcome"| Delivery
+  Delivery --> Completion["completedAfter · Step"]
+  Seat -->|"AfterTurn + pending posts"| Completion
+  Refresh["refresh · Step"] --> Completion
+  Completion --> Publication
+
+  Publication <--> Stamper["stamperBody · Stamper"]
+  Stamper --> Log["log.jsonl"]
+  Batch --> Checkpoint
+  Tail --> Retire["retire + final checkpoint"]
+  Retire --> Checkpoint
+  Retire --> Result["SeatResult"]
+  Checkpoint --> Snapshot["state.json"]
+
+  Startup --> Report["report agent"]
+  Delivery --> Report
+  Completion --> Report
+  Result --> Supervisor["runRefreshedSeat"]
+  Supervisor -->|"next BusState · RefreshState · handoff"| Startup
+```
+
 ## Development
 
 Run `fare gate --docspec` for build, ormolu, hlint, and doctests for

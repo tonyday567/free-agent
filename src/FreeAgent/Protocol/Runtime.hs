@@ -1,9 +1,34 @@
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The live seat runtime over one Backend session. Bus bookkeeping moves
--- through an explicit channel; persistence, reports, and fatal-error handling
--- are selected by the caller.
+-- | The live seat runtime over one Backend session, decomposed into protocol
+-- machines and the runners that supply their effects.
+--
+-- @RuntimeState@ is the explicit product of durable @BusState@, the incremental
+-- log-image @Stamper@, optional @RefreshState@, and delivery and reboot control.
+-- @RuntimeContext@ is immutable runner environment: seat configuration, caller
+-- agents, the postal channel, an open backend session, and the refresh machine.
+-- The one-shot handoff is startup input, not another bus channel.
+--
+-- Pure @Step@s perform startup and completed settlement. Effectful @Step@s
+-- publish pending posts through @stamperBody@, append backend output, and compose
+-- after-turn completion with refresh. @batchAgent@ remains a @Body@ because its
+-- @Flow@ observes the fresh runtime channel. @SeatAgent@ has independent prompt
+-- and completion legs; its optional handoff and addressed posts commit to a
+-- backend prompt, and its emit returns @AfterTurn@ with pending posts.
+--
+-- 'runSeat' and 'runRefreshedSeat' are effectful runners. They acquire process
+-- and log state, open and close the backend, drain backend events, watch the
+-- log, write transcripts, and supervise refresh. Callers supply an already
+-- loaded snapshot and 'RuntimeAgents': checkpoint persistence is a fused @Step@,
+-- while reporting is an @Agent@. The executable chooses snapshot files and
+-- terminal rendering; fatal failures remain typed 'RuntimeError' values.
+--
+-- An ordinary session runs startup, checkpoint, addressed batches, retirement,
+-- and a final checkpoint. A delivered batch commits its prompt and active claim,
+-- streams output through the stamper, completes and settles the turn, publishes
+-- pending posts, and checkpoints the resulting channel. Refresh supervision
+-- carries the resulting bus and refresh state into the next session.
 module FreeAgent.Protocol.Runtime
   ( Seat (..),
     StoredPost,
