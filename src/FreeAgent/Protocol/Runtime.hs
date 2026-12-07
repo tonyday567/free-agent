@@ -101,9 +101,6 @@ import System.Posix.Process (getProcessID)
 import System.Posix.Types (CPid)
 import Text.Read (readMaybe)
 
-maxConsecutiveSkips :: Int
-maxConsecutiveSkips = 3
-
 type StoredPost = (UTCTime, Post Natural [] Text Text)
 
 type SeatAgent = Channel (,) (,) (Maybe Text) Text () AfterTurn (K IO) [Post Natural [] Text Text] [PendingPost Natural [] Text Text]
@@ -167,7 +164,6 @@ type RefreshMachine =
 data RuntimeState = RuntimeState
   { runtimeBus :: BusState,
     runtimeStamper :: Stamper,
-    runtimeSkips :: Int,
     runtimeRequested :: Maybe RefreshRequest,
     runtimeNote :: Maybe Text,
     runtimeFlow :: Flow,
@@ -292,7 +288,6 @@ initialRuntimeState handoff refreshState bus stamper =
   RuntimeState
     { runtimeBus = bus,
       runtimeStamper = stamper,
-      runtimeSkips = 0,
       runtimeRequested = Nothing,
       runtimeNote = Nothing,
       runtimeFlow = Continue,
@@ -537,7 +532,6 @@ settleCompleted agentName batch = Step $ \(current, after) ->
       settled =
         current
           { runtimeBus = writeCursor agentName (batchCursor batch) . writeTransaction agentName (batchCursor batch) $ runtimeBus current,
-            runtimeSkips = 0,
             runtimeRequested = stopRequest,
             runtimeFlow = verdict
           }
@@ -607,12 +601,10 @@ terminalBatch context batch current kind why = do
 
 settleTerminal :: Text -> Batch -> RuntimeState -> RuntimeState
 settleTerminal agentName batch current =
-  let seen = runtimeSkips current + 1
-   in current
-        { runtimeBus = clearActiveBatch agentName . writeCursor agentName (batchCursor batch) . writeTransaction agentName (batchCursor batch) $ runtimeBus current,
-          runtimeSkips = seen,
-          runtimeFlow = if seen >= maxConsecutiveSkips then Halt else Continue
-        }
+  current
+    { runtimeBus = clearActiveBatch agentName . writeCursor agentName (batchCursor batch) . writeTransaction agentName (batchCursor batch) $ runtimeBus current,
+      runtimeFlow = Continue
+    }
 
 runRefreshedSeat :: RuntimeAgents -> Either Text BusState -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
 runRefreshedSeat agents loaded rebootConfig seat backend agent = do
