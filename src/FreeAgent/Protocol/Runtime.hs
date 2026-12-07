@@ -46,8 +46,7 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel, commit, emit), Step (..))
-import Circuit.Post (PendingPost, Post (..), pendingPost)
-import Circuit.Post.Graph (nextStamp)
+import Circuit.Post (PendingPost, Post (..), nextStamp, pendingPost)
 import Control.Exception (bracket)
 import Control.Monad (foldM, void)
 import Data.Foldable (traverse_)

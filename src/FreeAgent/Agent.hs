@@ -85,15 +85,15 @@ data MeetingState a = MeetingState
 -- | Stream an oldest-first meeting log. Generated posts appear in roster and
 -- emission order; the stream ends when every inbox is empty.
 meeting :: MeetingAgent a -> [Post Natural [] Text a] -> [Post Natural [] Text a]
-meeting roster seed = seed <> drain (initialStates seed) (nextStamp seed)
+meeting roster seed = seed <> drain (initialStates seed) (nextInputStamp seed)
   where
     initialStates posts =
       [ (name, MeetingState [] (filter (\p -> deliversTo p [name]) posts))
       | (name, _) <- roster
       ]
 
-    nextStamp [] = 0
-    nextStamp posts = succ (maximum (map stamp posts))
+    nextInputStamp [] = 0
+    nextInputStamp posts = succ (maximum (map stamp posts))
 
     drain states next
       | all (null . meetingInbox . snd) states = []

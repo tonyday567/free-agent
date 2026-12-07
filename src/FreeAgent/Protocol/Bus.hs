@@ -17,8 +17,7 @@ module FreeAgent.Protocol.Bus
 where
 
 import Circuit.Parser.Framing (RowError (..), decodeLog, encodeRow)
-import Circuit.Post (PendingPost, Post (..), deliversTo)
-import Circuit.Post.Graph (PostGraph, fromPosts, insertPost, nextStamp)
+import Circuit.Post (PendingPost, Post (..), PostGraph, deliversTo, fromPosts, insertPost, nextStamp)
 import Control.Monad (foldM)
 import Data.Bifunctor (first)
 import Data.ByteString qualified as BS
