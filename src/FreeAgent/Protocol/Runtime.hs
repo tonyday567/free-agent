@@ -301,13 +301,15 @@ batchAgent context =
     (K (\(state, posts) -> runBatch context state posts >>= checkpoint (contextAgents context)))
     (K (\state -> pure (state, runtimeFlow state)))
 
-appendPost :: FilePath -> PendingPost Natural [] Text Text -> RuntimeState -> IO RuntimeState
-appendPost root pending state = do
+appendPost :: FilePath -> Step (,) (,) RuntimeState RuntimeState (K IO) (PendingPost Natural [] Text Text) ()
+appendPost root = Step $ K $ \(state, pending) -> do
   newStamper <- runK (commit (stamperBody root)) (runtimeStamper state, pending)
-  pure state {runtimeStamper = newStamper}
+  pure (state {runtimeStamper = newStamper}, ())
 
-publish :: FilePath -> [PendingPost Natural [] Text Text] -> RuntimeState -> IO RuntimeState
-publish root posts state = foldM (\current pending -> appendPost root pending current) state posts
+publish :: FilePath -> Step (,) (,) RuntimeState RuntimeState (K IO) [PendingPost Natural [] Text Text] ()
+publish root = Step $ K $ \(state, posts) -> do
+  next <- foldM (\current pending -> fst <$> runK (step (appendPost root)) (current, pending)) state posts
+  pure (next, ())
 
 runBatch :: RuntimeContext -> RuntimeState -> [StoredPost] -> IO RuntimeState
 runBatch _ state [] = pure state {runtimeFlow = Continue}
@@ -348,16 +350,14 @@ notice :: RuntimeContext -> Batch -> Text -> RuntimeState -> IO RuntimeState
 notice context batch line current = do
   let agentName = seatName (contextSeat context)
   footprint <- readBatchFootprint (contextRoot context) (runtimeBus current) agentName (batchIds batch)
-  appendPost
-    (contextRoot context)
-    ( pendingPost [agentName] [] $
-        line
-          <> batchSenderNote agentName batch
-          <> "; "
-          <> renderFootprint footprint
-          <> "; unaddressed on purpose — answering this would spend a turn on it"
-    )
-    current
+  let pending =
+        pendingPost [agentName] [] $
+          line
+            <> batchSenderNote agentName batch
+            <> "; "
+            <> renderFootprint footprint
+            <> "; unaddressed on purpose — answering this would spend a turn on it"
+  fst <$> runK (step (appendPost (contextRoot context))) (current, pending)
 
 ambiguousBatch :: RuntimeContext -> Batch -> RuntimeState -> IO RuntimeState
 ambiguousBatch context batch current = do
@@ -372,16 +372,16 @@ ambiguousBatch context batch current = do
       current
   pure next {runtimeFlow = Halt}
 
-completedAfter :: RuntimeContext -> RuntimeState -> UTCTime -> IO (CompletedTurn, Maybe RefreshState)
-completedAfter context current ended = case (contextRefreshMachine context, runtimeRefresh current) of
+completedAfter :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) UTCTime CompletedTurn
+completedAfter context = Step $ K $ \(current, ended) -> case (contextRefreshMachine context, runtimeRefresh current) of
   (Just (machine, _), Just machineState) -> do
     (next, (completed, observation)) <- runK (step machine) (machineState, (ended, readRefreshPolicy (seatName (contextSeat context)) (runtimeBus current), ()))
     let (completed', events) = applyRefreshObservation (seatName (contextSeat context)) completed observation
     traverse_ (report context) events
-    pure (completed', Just next)
+    pure (current {runtimeRefresh = Just next}, completed')
   _ -> do
     completed <- runK (emit (contextSeatAgent context)) ()
-    pure (completed, Nothing)
+    pure (current {runtimeRefresh = Nothing}, completed)
 
 applyRefreshObservation :: Text -> CompletedTurn -> RefreshObservation -> (CompletedTurn, [RuntimeEvent])
 applyRefreshObservation agentName completed@(after, posts) = \case
@@ -422,15 +422,15 @@ drainDelivery context batch current n sessionChoice started = do
   event <- nextEvent (contextSession context)
   case event of
     Output output -> do
-      next <- appendOutput context current output
+      next <- fst <$> runK (step (appendOutput context)) (current, output)
       drainDelivery context batch next n sessionChoice started
     Settled (Unavailable why) -> environmentFailed context batch (clearActive context current) why
     Settled outcome -> settleDelivery context batch current n sessionChoice started outcome
 
-appendOutput :: RuntimeContext -> RuntimeState -> BackendOutput -> IO RuntimeState
-appendOutput context current output = do
+appendOutput :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) BackendOutput ()
+appendOutput context = Step $ K $ \(current, output) ->
   let agentName = seatName (contextSeat context)
-  appendPost (contextRoot context) (pendingPost [agentName] [] (outputText output)) current
+   in runK (step (appendPost (contextRoot context))) (current, pendingPost [agentName] [] (outputText output))
 
 settleDelivery :: RuntimeContext -> Batch -> RuntimeState -> Int -> BackendSession -> UTCTime -> BackendOutcome -> IO RuntimeState
 settleDelivery context batch current n sessionChoice started outcome = do
@@ -470,7 +470,7 @@ clearActive context current =
 
 completeDelivery :: RuntimeContext -> Batch -> RuntimeState -> RuntimeState -> UTCTime -> IO RuntimeState
 completeDelivery context batch current cleared ended = do
-  ((after, extra), nextRefresh) <- completedAfter context current ended
+  (completedState, (after, extra)) <- runK (step (completedAfter context)) (current, ended)
   let agentName = seatName (contextSeat context)
       (stopRequest, verdict) = case after of
         CarryOn -> (Nothing, Continue)
@@ -481,9 +481,9 @@ completeDelivery context batch current cleared ended = do
             runtimeSkips = 0,
             runtimeRequested = stopRequest,
             runtimeFlow = verdict,
-            runtimeRefresh = nextRefresh
+            runtimeRefresh = runtimeRefresh completedState
           }
-  published <- publish (contextRoot context) extra settled
+  (published, ()) <- runK (step (publish (contextRoot context))) (settled, extra)
   case stopRequest >>= policyPreReboot . requestPolicy of
     Nothing -> pure published
     Just prompt -> preRebootNote context batch published prompt
@@ -509,7 +509,7 @@ drainNote context batch noteState started chunks = do
   event <- nextEvent (contextSession context)
   case event of
     Output output -> do
-      next <- appendOutput context noteState output
+      next <- fst <$> runK (step (appendOutput context)) (noteState, output)
       let chunks' = case outputChannel output of
             ReplyOutput -> outputText output : chunks
             _ -> chunks
