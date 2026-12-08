@@ -14,16 +14,25 @@ import Circuit.Post.Bus (BusPost)
 import Control.Concurrent (newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Exception (bracket)
-import Control.Monad (when)
+import Control.Monad (foldM, when)
 import Data.Foldable (traverse_)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import FreeAgent.Backend (BackendAgent, BackendEvent (..), BackendEvidence (..), BackendOutcome (..), BackendOutput (..), OutputChannel (..), SendError (..), commandBackend)
-import FreeAgent.Protocol.BusLog (postLocal, readFileStrict, readLogStrict)
+import FreeAgent.Backend (BackendAgent, BackendEvent (..), BackendEvidence (..), BackendOutcome (..), BackendOutput (..), BackendSession (..), FailureKind (..), OutputChannel (..), SendError (..), commandBackend)
+import FreeAgent.Protocol.BusLog (initialiseStamper, postLocal, readFileStrict, readLogStrict, stamperBody)
 import FreeAgent.Protocol.BusSnapshot (saveBusState)
-import FreeAgent.Protocol.BusState (RefreshPolicy (..), defaultBusState, readActiveBatch, readCursorAll, readTransaction, writeRefreshPolicy)
+import FreeAgent.Protocol.BusState (RefreshPolicy (..), claimActiveBatch, defaultBusState, readActiveBatch, readCursorAll, readTransaction, writeRefreshPolicy)
 import FreeAgent.Protocol.Conversion (busConversion, entryPosts)
-import FreeAgent.Protocol.Pipeline (PurePipeline (..), runPureTurn)
+import FreeAgent.Protocol.Pipeline
+  ( Batch (..),
+    Pipeline (..),
+    Settlement (..),
+    TurnAdapter (..),
+    TurnError (..),
+    TurnResult (..),
+    runPureTurn,
+    runTurn,
+  )
 import FreeAgent.Protocol.Refresh (rebootHandoff)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
@@ -62,6 +71,12 @@ scriptedAgent =
           event : rest -> (session {scriptedEvents = rest}, event)
     )
 
+scriptedAgentIO :: BackendAgent (K IO) ScriptedSession
+scriptedAgentIO =
+  Channel
+    (K (pure . commit scriptedAgent))
+    (K (pure . emit scriptedAgent))
+
 runtimeTopic :: Verbosity -> IO [Bool]
 runtimeTopic verbosity = do
   let conversion = busConversion "seat"
@@ -94,23 +109,88 @@ runtimeTopic verbosity = do
             Output (BackendOutput ThoughtOutput "note"),
             Settled outcome
           ]
-      pureResult = runPureTurn "seat" "generated" scriptedAgent (PurePipeline seedEntries session) seedEntries
+      pureResult = runPureTurn "seat" "generated" scriptedAgent (Pipeline seedEntries defaultBusState session) seedEntries
   pipelineCheck <-
     checkV verbosity "a pure backend pipeline records prompts and appends ordered posts with metadata" $
       case pureResult of
-        Right (PurePipeline entries finished, observed) ->
+        (Pipeline entries bus finished, Right (TurnResult observed SettlementCompleted (Just ()))) ->
           observed == outcome
             && map (node . snd) entries == [0, 1, 2]
             && map (post . snd) entries == ["question", "answer", "note"]
             && map fst entries == ["seed", "generated", "generated"]
             && scriptedPrompts finished == ["[post 0] probe: question"]
             && scriptedEvents finished == []
+            && readCursorAll bus "seat" == 1
+            && readTransaction bus "seat" == Just 1
+            && readActiveBatch bus "seat" == Nothing
         _ -> False
   refusalCheck <-
-    checkV verbosity "a pure backend refuses an exhausted script" $
-      case runPureTurn "seat" "generated" scriptedAgent (PurePipeline seedEntries (ScriptedSession [] [])) seedEntries of
-        Left SendClosed -> True
+    checkV verbosity "a refused send clears its claim without settling the batch" $
+      case runPureTurn "seat" "generated" scriptedAgent (Pipeline seedEntries defaultBusState (ScriptedSession [] [])) seedEntries of
+        (Pipeline _ bus _, Left (TurnRefused SendClosed)) ->
+          readCursorAll bus "seat" == 0
+            && readTransaction bus "seat" == Nothing
+            && readActiveBatch bus "seat" == Nothing
         _ -> False
+  let evidence = BackendEvidence Nothing Nothing "" Nothing Nothing Nothing
+      settlementCases =
+        [ (Cancelled evidence, SettlementCancelled, False),
+          (Stale "old" evidence, SettlementRetry "old", False),
+          (Failed SpawnFailure "bad" evidence, SettlementFailed "SpawnFailure: bad", False),
+          (Ceiling "loop" evidence, SettlementTerminal "tool-iteration ceiling" "loop", True),
+          (Exhausted "full" evidence, SettlementTerminal "context exhaustion" "full", True),
+          (Interrupted "stop" evidence, SettlementInterrupted "stop", False),
+          (Unavailable "offline", SettlementUnavailable "offline", False)
+        ]
+      checkSettlement (terminal, expected, settled) =
+        case runPureTurn "seat" "generated" scriptedAgent (Pipeline seedEntries defaultBusState (ScriptedSession [] [Settled terminal])) seedEntries of
+          (Pipeline _ bus _, Right (TurnResult _ actual _)) ->
+            actual == expected
+              && readCursorAll bus "seat" == (if settled then 1 else 0)
+              && readTransaction bus "seat" == (if settled then Just 1 else Nothing)
+              && readActiveBatch bus "seat" == Nothing
+          _ -> False
+  settlementCheck <-
+    checkV verbosity "all terminal outcomes share classification and settlement" $
+      all checkSettlement settlementCases
+  let (claimed, occupiedBus) = claimActiveBatch "seat" [0] defaultBusState
+      occupiedSession = ScriptedSession [] [Settled outcome]
+  occupiedCheck <-
+    checkV verbosity "an occupied batch is refused before backend commit" $
+      case runPureTurn "seat" "generated" scriptedAgent (Pipeline seedEntries occupiedBus occupiedSession) seedEntries of
+        (Pipeline _ bus finished, Left TurnAmbiguous) ->
+          claimed && bus == occupiedBus && scriptedPrompts finished == [] && scriptedEvents finished == [Settled outcome]
+        _ -> False
+
+  equivalenceRoot <- tempRoot "free-agent-pipeline-equivalence"
+  TIO.writeFile (equivalenceRoot </> "log.jsonl") ""
+  _ <- postLocal equivalenceRoot (OPost ["probe"] ["seat"] [] "question")
+  initialStamper <- initialiseStamper equivalenceRoot
+  let batch = Batch seedEntries 1
+      prompt = commit conversion ((), entryPosts seedEntries)
+      ioAdapter =
+        TurnAdapter
+          { turnBackend = scriptedAgentIO,
+            turnPublish = \(stamper, posts) ->
+              foldM (curry (runK (commit (stamperBody equivalenceRoot)))) stamper posts,
+            turnObserve = const (pure ()),
+            turnFinish = \_ settlement state ->
+              pure (state, if settlement == SettlementCompleted then Just () else Nothing, [])
+          }
+  (Pipeline _ ioBus ioSession, ioResult) <-
+    runTurn "seat" AutomaticSession batch prompt ioAdapter (Pipeline initialStamper defaultBusState session)
+  storedEquivalence <- readLogStrict (equivalenceRoot </> "log.jsonl")
+  equivalenceCheck <-
+    checkV verbosity "pure and JSONL adapters observe the same canonical turn" $
+      case (pureResult, ioResult) of
+        ((Pipeline entries pureBus pureSession, Right pureCompleted), Right ioCompleted) ->
+          pureCompleted == ioCompleted
+            && map snd entries == map snd storedEquivalence
+            && pureBus == ioBus
+            && scriptedPrompts pureSession == scriptedPrompts ioSession
+            && scriptedEvents pureSession == scriptedEvents ioSession
+        _ -> False
+  removePathForcibly equivalenceRoot
 
   when (verbosity == Axioms) $ putStrLn "runtime error boundary"
   root <- tempRoot "free-agent-runtime-error"
@@ -242,7 +322,7 @@ runtimeTopic verbosity = do
               _ -> False
         Nothing -> False
   removePathForcibly refreshRoot
-  pure [promptCheck, metadataCheck, outputCheck, settledCheck, pipelineCheck, refusalCheck, verdict, deliveryVerdict, refreshVerdict]
+  pure [promptCheck, metadataCheck, outputCheck, settledCheck, pipelineCheck, refusalCheck, settlementCheck, occupiedCheck, equivalenceCheck, verdict, deliveryVerdict, refreshVerdict]
 
 captureStderr :: FilePath -> IO a -> IO (a, T.Text)
 captureStderr root action = do
