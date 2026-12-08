@@ -9,7 +9,7 @@ import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel), Step (..))
-import Circuit.Post (pendingPost, post)
+import Circuit.Post (OPost (..), post)
 import Control.Concurrent (newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Exception (bracket)
@@ -86,9 +86,9 @@ runtimeTopic verbosity = do
   observed <- timeout 5_000_000 $ withAsync runDelivery $ \running -> do
     link running
     _ <- awaitCursor 0
-    _ <- postLocal deliveryRoot (pendingPost ["probe"] ["seat"] "one")
+    _ <- postLocal deliveryRoot (OPost ["probe"] ["seat"] [] "one")
     first <- awaitCursor 1
-    _ <- postLocal deliveryRoot (pendingPost ["probe"] ["seat"] "two")
+    _ <- postLocal deliveryRoot (OPost ["probe"] ["seat"] [] "two")
     second <- awaitCursor 3
     stored <- readLogStrict (deliveryRoot </> "log.jsonl")
     pure (first, second, stored)

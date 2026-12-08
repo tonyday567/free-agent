@@ -18,7 +18,7 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Body, Channel (..))
 import Circuit.Parser.Framing (RowError (..))
-import Circuit.Post (PendingPost)
+import Circuit.Post.Bus (BPost', OBusPost)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Monad (unless, when)
@@ -28,24 +28,23 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime (..), getCurrentTime)
 import FreeAgent.Protocol.Bus
-import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
 import System.FilePath ((<.>), (</>))
 import System.IO (Handle, IOMode (AppendMode, ReadMode), SeekMode (AbsoluteSeek), hFileSize, hSeek, withFile)
 import System.IO.Unsafe (unsafePerformIO)
 
-postLocal :: FilePath -> PendingPost Natural [] Text Text -> IO StoredPost
-postLocal root make = do
+postLocal :: FilePath -> OBusPost -> IO BPost'
+postLocal root open = do
   state <- initialiseStamper root
-  snd <$> commitFile root (state, make)
+  snd <$> commitFile root (state, open)
 
 initialiseStamper :: FilePath -> IO Stamper
 initialiseStamper root = withStamperLock root $ \path -> do
   bytes <- BS.readFile path
   either (stamperError path) pure (loadStamper bytes)
 
-stamperBody :: FilePath -> Body (,) (,) Stamper Stamper (K IO) (PendingPost Natural [] Text Text) WireGraph
+stamperBody :: FilePath -> Body (,) (,) Stamper Stamper (K IO) OBusPost WireGraph
 stamperBody root = Channel (K (fmap fst . commitFile root)) (K (refreshStamper root))
 
 refreshStamper :: FilePath -> Stamper -> IO (Stamper, WireGraph)
@@ -53,12 +52,12 @@ refreshStamper root state = withStamperLock root $ \path -> do
   refreshed <- syncLocked path state
   pure (refreshed, stamperGraph refreshed)
 
-commitFile :: FilePath -> (Stamper, PendingPost Natural [] Text Text) -> IO (Stamper, StoredPost)
-commitFile root (state, make) = withStamperLock root $ \path -> do
+commitFile :: FilePath -> (Stamper, OBusPost) -> IO (Stamper, BPost')
+commitFile root (state, open) = withStamperLock root $ \path -> do
   synced <- syncLocked path state
   now <- getCurrentTime
   let ts = UTCTime (utctDay now) (fromIntegral (floor (utctDayTime now) :: Integer))
-  case commitStamper ts (synced, make) of
+  case commitStamper ts (synced, open) of
     Left err -> stamperError path err
     Right (next, stored, bytes) -> do
       withFile path AppendMode $ \h -> BS.hPut h bytes
@@ -96,7 +95,7 @@ stamperError path = ioError . userError . render
     render = \case
       BadLog err -> formatDecodeErrors path err
       DuplicateStamp identity -> "FreeAgent.Protocol.BusLog: duplicate post stamp " <> show identity <> " in " <> path
-      InvalidCommit _ -> "FreeAgent.Protocol.BusLog: invalid commit stamp or forward provenance"
+      InvalidCommit _ -> "FreeAgent.Protocol.BusLog: invalid forward provenance"
 
 withLogLock :: FilePath -> IO a -> IO a
 withLogLock lockPath act = withBusFiles (go (20_000 :: Int))
@@ -128,7 +127,7 @@ touchLog path = withBusFiles $ withFile path AppendMode (\_ -> pure ())
 readFileStrict :: FilePath -> IO Text
 readFileStrict path = withBusFiles (TE.decodeUtf8 <$> BS.readFile path)
 
-readLogStrict :: FilePath -> IO [StoredPost]
+readLogStrict :: FilePath -> IO [BPost']
 readLogStrict path = do
   content <- readFileStrict path
   either (ioError . userError . formatDecodeErrors path) pure (decodeLogStrict content)

@@ -48,9 +48,10 @@ module FreeAgent.Cli.Bus
   )
 where
 
-import Circuit.Parser.Framing (decodePendingPost, encodeRow)
+import Circuit.Parser.Framing (decodeOPost, encodeRow)
 import Circuit.Parser.Json (decodeJson)
-import Circuit.Post (PendingPost, Post (..), deliversTo, pendingPost)
+import Circuit.Post (OPost (..), Post (..), deliversTo)
+import Circuit.Post.Bus (BPost', BusPost, OBusPost)
 import Control.Monad (forM_, unless, when)
 import Data.Foldable (traverse_)
 import Data.List (minimumBy, sortOn)
@@ -62,7 +63,6 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
-import Data.Time (UTCTime)
 import FreeAgent.Agent (actionAgent)
 import FreeAgent.Cli.Config (rootOpt)
 import FreeAgent.Protocol.Bus (readSince)
@@ -86,7 +86,7 @@ import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO (hFlush, hIsTerminalDevice, stderr, stdin, stdout)
 
-wirePost :: (UTCTime, Post Natural [] Text Text) -> Post Natural [] Text Text
+wirePost :: BPost' -> BusPost
 wirePost = snd
 
 -- | Cascade depth: 0 is a census, 1 adds rows, 2 adds verbatim evidence.
@@ -164,9 +164,9 @@ edgesOpt =
 
 -- | A non-empty @--edge@ list overrides JSON ancestry. Each named parent must
 -- exist; raw JSON without a flag keeps its caller-stated ancestry unchanged.
-applyEdgeFlag :: [Natural] -> Post Natural [] Text a -> Post Natural [] Text a
-applyEdgeFlag edgeIds (Post identity authors routes provenance content) =
-  Post identity authors routes (if null edgeIds then provenance else edgeIds) content
+applyEdgeFlag :: [Natural] -> OPost Natural [] Text a -> OPost Natural [] Text a
+applyEdgeFlag edgeIds (OPost authors routes provenance content) =
+  OPost authors routes (if null edgeIds then provenance else edgeIds) content
 
 checkEdgeId :: FilePath -> Natural -> IO (Either Text ())
 checkEdgeId root' eid = do
@@ -175,7 +175,7 @@ checkEdgeId root' eid = do
     then pure (Right ())
     else do
       posts <- loadPosts (root' </> "log.jsonl")
-      let ids = map (stamp . snd) posts
+      let ids = map (node . snd) posts
       pure $
         if eid `elem` ids
           then Right ()
@@ -312,7 +312,7 @@ resolveRoot root = do
     _ -> root
 
 -- | Post to a root, refusing loudly when there is no bus there.
-postChecked :: FilePath -> PendingPost Natural [] Text Text -> IO ((UTCTime, Post Natural [] Text Text))
+postChecked :: FilePath -> OBusPost -> IO BPost'
 postChecked root p = do
   requireBus root
   postLocal root p
@@ -362,7 +362,7 @@ runPost root mfrom mto mpost edgeIds = do
               TIO.hPutStrLn stderr "🔴 post: nothing to post — pass --post TEXT or pipe the post content on stdin"
               exitFailure
             else TIO.getContents
-      pure (pendingPost [fromName] mto postText)
+      pure (OPost [fromName] mto [] postText)
     Nothing -> case mpost of
       Just _ -> do
         TIO.putStrLn "🔴 post requires either --from (with --post or piped content) or JSON on stdin"
@@ -371,9 +371,9 @@ runPost root mfrom mto mpost edgeIds = do
         line <- TIO.getLine
         case decodeJson (TE.encodeUtf8 line) of
           Left why -> invalidJson (T.pack why)
-          Right json -> case decodePendingPost json of
+          Right json -> case decodeOPost json of
             Left why -> invalidJson why
-            Right pending -> pure pending
+            Right open -> pure open
   forM_ edgeIds $ \eid -> do
     verdict <- checkEdgeId root' eid
     case verdict of
@@ -381,7 +381,7 @@ runPost root mfrom mto mpost edgeIds = do
         TIO.hPutStrLn stderr ("🔴 post: " <> why)
         exitFailure
       Right () -> pure ()
-  stored <- postChecked root' (applyEdgeFlag edgeIds . built)
+  stored <- postChecked root' (applyEdgeFlag edgeIds built)
   state <- loadState root'
   saveState root' (registerNames (from (snd stored) ++ to (snd stored)) state)
   TIO.putStrLn (encodeRow stored)
@@ -418,7 +418,7 @@ runWatch root names = do
 -- | Strictly decode the complete log. A malformed row is an error, never an
 -- empty view; the diagnostic carries its 1-based row and 0-based character
 -- offset.
-loadPosts :: FilePath -> IO [(UTCTime, Post Natural [] Text Text)]
+loadPosts :: FilePath -> IO [BPost']
 loadPosts = readLogStrict
 
 -- | Read a thread (all posts sharing a root id with the given post), or
@@ -458,8 +458,8 @@ runInbox root name markRead depth = do
     saveState root' (writeCursor name (highestId shown + 1) state)
 
 -- | The highest id in a non-empty set of stored posts.
-highestId :: [(UTCTime, Post Natural [] Text Text)] -> Natural
-highestId = maximum . map (stamp . snd)
+highestId :: [BPost'] -> Natural
+highestId = maximum . map (node . snd)
 
 -- | Record retirement independently of process liveness in this command's
 -- state. No process is signalled.
@@ -475,10 +475,10 @@ data ThreadRoot = ResolvedRoot Natural | UnresolvedParent Natural
   deriving (Eq, Ord)
 
 -- | Group posts by the existing least-resolved-parent thread rule.
-threadComponents :: [(UTCTime, Post Natural [] Text Text)] -> [[(UTCTime, Post Natural [] Text Text)]]
+threadComponents :: [BPost'] -> [[BPost']]
 threadComponents posts = Map.elems groups
   where
-    frameId = stamp . snd
+    frameId = node . snd
     rows = Map.fromListWith (flip (++)) [(frameId p, [p]) | p <- posts]
     uniqueParent pid = case Map.lookup pid rows of
       Just [p] -> Just p
@@ -496,17 +496,17 @@ threadComponents posts = Map.elems groups
     groups = Map.fromListWith (++) [(rootOf p, [p]) | p <- posts]
 
 -- | Print the group selected by the least-resolved-parent thread rule.
-runThreadView :: [(UTCTime, Post Natural [] Text Text)] -> Natural -> Depth -> IO ()
+runThreadView :: [BPost'] -> Natural -> Depth -> IO ()
 runThreadView posts tid depth =
-  case [vs | vs <- threadComponents posts, any ((== tid) . stamp . snd) vs] of
-    (vs : _) -> traverse_ (TIO.putStrLn . renderWirePost depth) (sortOn (stamp . snd) vs)
+  case [vs | vs <- threadComponents posts, any ((== tid) . node . snd) vs] of
+    (vs : _) -> traverse_ (TIO.putStrLn . renderWirePost depth) (sortOn (node . snd) vs)
     [] -> do
       TIO.putStrLn ("🔴 no post with id " <> T.pack (show tid))
       exitFailure
 
 -- | Render a stored post at a cascade depth: the route, the line, the
 -- verbatim frame.
-renderWirePost :: Depth -> (UTCTime, Post Natural [] Text Text) -> Text
+renderWirePost :: Depth -> BPost' -> Text
 renderWirePost = renderWirePostWith (const "")
 
 -- | 'renderWirePost' with a per-name label appended to the names of the head
@@ -515,7 +515,7 @@ renderWirePost = renderWirePostWith (const "")
 --
 -- The label annotates names the row already carries; it adds, removes and
 -- reorders nothing, so a view's rows are the same rows with or without it.
-renderWirePostWith :: (Text -> Text) -> Depth -> (UTCTime, Post Natural [] Text Text) -> Text
+renderWirePostWith :: (Text -> Text) -> Depth -> BPost' -> Text
 renderWirePostWith label (Depth d) stored
   | d <= 0 = headLine
   | d == 1 = headLine <> " " <> excerpt
@@ -523,7 +523,7 @@ renderWirePostWith label (Depth d) stored
   where
     p = wirePost stored
     headLine = pid <> " " <> T.intercalate "," (map mark (from p)) <> "→" <> route
-    pid = T.pack (show (stamp (snd stored)))
+    pid = T.pack (show (node (snd stored)))
     route = case to p of
       [] -> "public"
       ns -> T.intercalate "," (map mark ns)
@@ -577,11 +577,11 @@ data StatusRow = StatusRow
     statusCursor :: Maybe Natural,
     statusHeartbeat :: Maybe Heartbeat,
     statusRetired :: Bool,
-    statusLast :: Maybe ((UTCTime, Post Natural [] Text Text))
+    statusLast :: Maybe BPost'
   }
 
 data StatusSnapshot = StatusSnapshot
-  { snapshotLast :: Maybe ((UTCTime, Post Natural [] Text Text)),
+  { snapshotLast :: Maybe BPost',
     snapshotRows :: [StatusRow]
   }
 
@@ -601,7 +601,7 @@ readStatus root state = do
   rows <- traverse (statusRow posts) ((Set.toList . Set.fromList) (stateNames ++ participants posts))
   pure
     StatusSnapshot
-      { snapshotLast = listToMaybe (sortOn (Down . stamp . snd) posts),
+      { snapshotLast = listToMaybe (sortOn (Down . node . snd) posts),
         snapshotRows = rows
       }
   where
@@ -610,7 +610,7 @@ readStatus root state = do
           retired = readRetirement state n
       mhb <- readHeartbeat state n
       let mailCursor = fromMaybe 0 mcursor
-          unread = length [() | s <- posts, stamp (snd s) >= mailCursor, deliversTo (snd s) [n]]
+          unread = length [() | s <- posts, node (snd s) >= mailCursor, deliversTo (snd s) [n]]
       pure
         StatusRow
           { statusName = n,
@@ -624,7 +624,7 @@ readStatus root state = do
 
     lastFor n posts =
       listToMaybe $
-        sortOn (Down . stamp . snd) $
+        sortOn (Down . node . snd) $
           [s | s <- posts, n `elem` from (wirePost s) || n `elem` to (wirePost s)]
 
     participants posts =
@@ -642,7 +642,7 @@ renderStatus (Depth d) snapshot =
       | d <= 0 = []
       | otherwise = concatMap (renderStatusRow d) rows
 
-statusHeader :: Maybe ((UTCTime, Post Natural [] Text Text)) -> [StatusRow] -> Text
+statusHeader :: Maybe BPost' -> [StatusRow] -> Text
 statusHeader mlast rows =
   T.intercalate " " (counts <> ["| " <> lastText])
   where
@@ -654,7 +654,7 @@ statusHeader mlast rows =
       ]
     lastText = case mlast of
       Nothing -> "last —"
-      Just s -> "last [#" <> T.pack (show (stamp (snd s))) <> "]"
+      Just s -> "last [#" <> T.pack (show (node (snd s))) <> "]"
 
 renderStatusRow :: Int -> StatusRow -> [Text]
 renderStatusRow d row =
@@ -666,7 +666,7 @@ statusLine row =
     <> " ("
     <> T.pack (show (statusUnread row))
     <> ") "
-    <> maybe "no posts" (\s -> "post [#" <> T.pack (show (stamp (snd s))) <> "]") (statusLast row)
+    <> maybe "no posts" (\s -> "post [#" <> T.pack (show (node (snd s))) <> "]") (statusLast row)
 
 statusEvidence :: StatusRow -> [Text]
 statusEvidence row =

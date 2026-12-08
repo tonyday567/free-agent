@@ -4,8 +4,7 @@
 -- reconciliation, and stamping. File, lock, and clock effects belong to
 -- "FreeAgent.Protocol.BusLog"; waiting belongs to "FreeAgent.Protocol.BusFile".
 module FreeAgent.Protocol.Bus
-  ( StoredPost,
-    StamperError (..),
+  ( StamperError (..),
     Stamper (..),
     WireGraph,
     loadStamper,
@@ -17,7 +16,8 @@ module FreeAgent.Protocol.Bus
 where
 
 import Circuit.Parser.Framing (RowError (..), decodeLog, encodeRow)
-import Circuit.Post (PendingPost, Post (..), PostGraph, deliversTo, fromPosts, insertPost, nextStamp)
+import Circuit.Post (Post (..), PostGraph, closePost, deliversTo, fromPosts, insertPost, nextStamp)
+import Circuit.Post.Bus (BPost', OBusPost)
 import Control.Monad (foldM)
 import Data.Bifunctor (first)
 import Data.ByteString qualified as BS
@@ -25,8 +25,6 @@ import Data.Text (Text)
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime)
 import Numeric.Natural (Natural)
-
-type StoredPost = (UTCTime, Post Natural [] Text Text)
 
 data StamperError
   = BadLog RowError
@@ -63,28 +61,28 @@ syncStamper bytes state = do
         stamperOffset = stamperOffset state + fromIntegral (BS.length bytes)
       }
 
-commitStamper :: UTCTime -> (Stamper, PendingPost Natural [] Text Text) -> Either StamperError (Stamper, StoredPost, BS.ByteString)
-commitStamper ts (state, make) = do
+commitStamper :: UTCTime -> (Stamper, OBusPost) -> Either StamperError (Stamper, BPost', BS.ByteString)
+commitStamper ts (state, open) = do
   let identity = nextStamp (stamperGraph state)
-      p = make identity
+      p = closePost identity open
       stored = (ts, p)
-  if stamp p == identity && all (< identity) (edge p)
+  if all (< identity) (edge p)
     then Right ()
     else Left (InvalidCommit identity)
   graph <- first DuplicateStamp (insertPost (fmap (ts,) p) (stamperGraph state))
   let bytes = TE.encodeUtf8 (encodeRow stored <> "\n")
   pure (Stamper graph (stamperOffset state + fromIntegral (BS.length bytes)), stored, bytes)
 
-decodeBytes :: BS.ByteString -> Either StamperError [StoredPost]
+decodeBytes :: BS.ByteString -> Either StamperError [BPost']
 decodeBytes = first BadLog . decodeLogStrict . TE.decodeUtf8
 
-decodeLogStrict :: Text -> Either RowError [StoredPost]
+decodeLogStrict :: Text -> Either RowError [BPost']
 decodeLogStrict = decodeLog
 
-readSince :: [StoredPost] -> [Text] -> Natural -> [StoredPost]
+readSince :: [BPost'] -> [Text] -> Natural -> [BPost']
 readSince posts names since =
   [ stored
   | stored <- posts,
-    stamp (snd stored) >= since,
+    node (snd stored) >= since,
     deliversTo (snd stored) names
   ]

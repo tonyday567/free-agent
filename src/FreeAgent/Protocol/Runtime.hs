@@ -11,11 +11,11 @@
 -- The one-shot handoff is startup input, not another bus channel.
 --
 -- Pure @Step@s perform startup and completed settlement. Effectful @Step@s
--- publish pending posts through @stamperBody@, append backend output, and compose
+-- publish open posts through @stamperBody@, append backend output, and compose
 -- after-turn completion with refresh. @batchAgent@ remains a @Body@ because its
 -- @Flow@ observes the fresh runtime channel. @SeatAgent@ has independent prompt
 -- and completion legs; its optional handoff and addressed posts commit to a
--- backend prompt, and its emit returns @AfterTurn@ with pending posts.
+-- backend prompt, and its emit returns @AfterTurn@ with open posts.
 --
 -- 'runSeat' and 'runRefreshedSeat' are effectful runners. They acquire process
 -- and log state, open and close the backend, drain backend events, watch the
@@ -27,11 +27,10 @@
 -- An ordinary session runs startup, checkpoint, addressed batches, retirement,
 -- and a final checkpoint. A delivered batch commits its prompt and active claim,
 -- streams output through the stamper, completes and settles the turn, publishes
--- pending posts, and checkpoints the resulting channel. Refresh supervision
+-- open posts, and checkpoints the resulting channel. Refresh supervision
 -- carries the resulting bus and refresh state into the next session.
 module FreeAgent.Protocol.Runtime
   ( Seat (..),
-    StoredPost,
     SeatAgent,
     AfterTurn (..),
     RebootConfig (..),
@@ -46,7 +45,8 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel, commit, emit), Step (..))
-import Circuit.Post (PendingPost, Post (..), nextStamp, pendingPost)
+import Circuit.Post (OPost (..), Post (..), nextStamp)
+import Circuit.Post.Bus (BPost', BusPost, OBusPost)
 import Control.Exception (bracket)
 import Control.Monad (foldM, void)
 import Data.Foldable (traverse_)
@@ -100,9 +100,7 @@ import System.Posix.Process (getProcessID)
 import System.Posix.Types (CPid)
 import Text.Read (readMaybe)
 
-type StoredPost = (UTCTime, Post Natural [] Text Text)
-
-type SeatAgent = Channel (,) (,) (Maybe Text) Text () AfterTurn (K IO) [Post Natural [] Text Text] [PendingPost Natural [] Text Text]
+type SeatAgent = Channel (,) (,) (Maybe Text) Text () AfterTurn (K IO) [BusPost] [OBusPost]
 
 data Seat = Seat
   { seatName :: Text,
@@ -116,7 +114,7 @@ data AfterTurn
   | StopAfter RefreshRequest
   deriving (Eq, Show, Generic)
 
-type CompletedTurn = (AfterTurn, [PendingPost Natural [] Text Text])
+type CompletedTurn = (AfterTurn, [OBusPost])
 
 newtype RebootConfig = RebootConfig
   { rebootSessionFile :: FilePath
@@ -197,7 +195,7 @@ data RuntimeContext = RuntimeContext
   deriving (Generic)
 
 data Batch = Batch
-  { batchPosts :: [StoredPost],
+  { batchPosts :: [BPost'],
     batchCursor :: Natural
   }
   deriving (Eq, Show, Generic)
@@ -324,23 +322,23 @@ checkpointResult state saved = case (runtimeError state, saved) of
   (Nothing, Left why) -> state {runtimeFlow = Halt, runtimeError = Just (RuntimeCheckpointError why)}
   (Nothing, Right ()) -> state
 
-batchAgent :: RuntimeContext -> Agent (K IO) RuntimeState [StoredPost] Flow
+batchAgent :: RuntimeContext -> Agent (K IO) RuntimeState [BPost'] Flow
 batchAgent context =
   Channel
     (K (\(state, posts) -> runBatch context state posts >>= checkpoint (contextAgents context)))
     (K (\state -> pure (state, runtimeFlow state)))
 
-appendPost :: FilePath -> Step (,) (,) RuntimeState RuntimeState (K IO) (PendingPost Natural [] Text Text) ()
-appendPost root = Step $ K $ \(state, pending) -> do
-  newStamper <- runK (commit (stamperBody root)) (runtimeStamper state, pending)
+appendPost :: FilePath -> Step (,) (,) RuntimeState RuntimeState (K IO) OBusPost ()
+appendPost root = Step $ K $ \(state, open) -> do
+  newStamper <- runK (commit (stamperBody root)) (runtimeStamper state, open)
   pure (state {runtimeStamper = newStamper}, ())
 
-publish :: FilePath -> Step (,) (,) RuntimeState RuntimeState (K IO) [PendingPost Natural [] Text Text] ()
+publish :: FilePath -> Step (,) (,) RuntimeState RuntimeState (K IO) [OBusPost] ()
 publish root = Step $ K $ \(state, posts) -> do
-  next <- foldM (\current pending -> fst <$> runK (step (appendPost root)) (current, pending)) state posts
+  next <- foldM (\current open -> fst <$> runK (step (appendPost root)) (current, open)) state posts
   pure (next, ())
 
-runBatch :: RuntimeContext -> RuntimeState -> [StoredPost] -> IO RuntimeState
+runBatch :: RuntimeContext -> RuntimeState -> [BPost'] -> IO RuntimeState
 runBatch _ state [] = pure state {runtimeFlow = Continue}
 runBatch context state ordinary = case selectBatch agentName (runtimeBus state) ordinary of
   SkipBatch cursor -> pure state {runtimeBus = writeCursor agentName cursor (runtimeBus state), runtimeFlow = Continue}
@@ -348,10 +346,10 @@ runBatch context state ordinary = case selectBatch agentName (runtimeBus state) 
   where
     agentName = seatName (contextSeat context)
 
-selectBatch :: Text -> BusState -> [StoredPost] -> BatchSelection
+selectBatch :: Text -> BusState -> [BPost'] -> BatchSelection
 selectBatch agentName bus ordinary =
   let deliverable = filter (notElem agentName . from . snd) ordinary
-      cursor = max (readCursorAll bus agentName) (stamp (snd (last ordinary)) + 1)
+      cursor = max (readCursorAll bus agentName) (node (snd (last ordinary)) + 1)
    in if null deliverable then SkipBatch cursor else DeliverBatch (Batch deliverable cursor)
 
 deliverBatch :: RuntimeContext -> Batch -> RuntimeState -> IO RuntimeState
@@ -363,7 +361,7 @@ deliverBatch context batch state = do
     else attemptDelivery context batch state 1 AutomaticSession
 
 batchIds :: Batch -> [Natural]
-batchIds = map (stamp . snd) . batchPosts
+batchIds = map (node . snd) . batchPosts
 
 batchIdText :: Batch -> Text
 batchIdText = T.intercalate "," . map (T.pack . show) . batchIds
@@ -379,14 +377,14 @@ notice :: RuntimeContext -> Batch -> Text -> RuntimeState -> IO RuntimeState
 notice context batch line current = do
   let agentName = seatName (contextSeat context)
   footprint <- readBatchFootprint (contextRoot context) (runtimeBus current) agentName (batchIds batch)
-  let pending =
-        pendingPost [agentName] [] $
+  let open =
+        OPost [agentName] [] [] $
           line
             <> batchSenderNote agentName batch
             <> "; "
             <> renderFootprint footprint
             <> "; unaddressed on purpose — answering this would spend a turn on it"
-  fst <$> runK (step (appendPost (contextRoot context))) (current, pending)
+  fst <$> runK (step (appendPost (contextRoot context))) (current, open)
 
 ambiguousBatch :: RuntimeContext -> Batch -> RuntimeState -> IO RuntimeState
 ambiguousBatch context batch current = do
@@ -425,7 +423,7 @@ applyRefreshObservation agentName completed@(after, posts) = \case
     )
     where
       refreshNotice =
-        pendingPost [agentName] [] $
+        OPost [agentName] [] [] $
           "🔵 automatic refresh at " <> T.pack (show (requestTokens request)) <> " prompt tokens"
 
 claimDelivery :: RuntimeContext -> Batch -> RuntimeState -> (Bool, RuntimeState)
@@ -476,7 +474,7 @@ drainDelivery context batch current n sessionChoice started = do
 appendOutput :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) BackendOutput ()
 appendOutput context = Step $ K $ \(current, output) ->
   let agentName = seatName (contextSeat context)
-   in runK (step (appendPost (contextRoot context))) (current, pendingPost [agentName] [] (outputText output))
+   in runK (step (appendPost (contextRoot context))) (current, OPost [agentName] [] [] (outputText output))
 
 settleDelivery :: RuntimeContext -> Batch -> RuntimeState -> Int -> BackendSession -> UTCTime -> BackendOutcome -> IO RuntimeState
 settleDelivery context batch current n sessionChoice started outcome = do
@@ -498,7 +496,7 @@ settleDelivery context batch current n sessionChoice started outcome = do
 
 recordTranscript :: RuntimeContext -> Batch -> Int -> BackendOutcome -> UTCTime -> UTCTime -> IO ()
 recordTranscript context batch n outcome started ended =
-  appendBackendTranscript transcript (stamp (snd (last (batchPosts batch)))) started ended (Just n) outcome
+  appendBackendTranscript transcript (node (snd (last (batchPosts batch)))) started ended (Just n) outcome
   where
     root = contextRoot context
     agentName = seatName (contextSeat context)
@@ -704,7 +702,7 @@ readBatchFootprint root bus agentName ids = do
         else do
           posts <- readLogStrict path
           pure
-            [ stamp (snd stored)
+            [ node (snd stored)
             | stored <- posts,
               let post = snd stored,
               agentName `elem` from post,

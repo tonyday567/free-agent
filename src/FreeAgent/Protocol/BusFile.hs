@@ -11,7 +11,7 @@ where
 
 import Circuit.Category (K)
 import Circuit.Parser.Framing (RowError)
-import Circuit.Post (Post)
+import Circuit.Post.Bus (BPost')
 import Control.Concurrent.STM
   ( atomically,
     newEmptyTMVarIO,
@@ -23,7 +23,6 @@ import Data.ByteString qualified as BS
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Time (UTCTime)
 import FreeAgent.Agent (Agent, runAgent)
 import FreeAgent.Protocol.Bus (decodeLogStrict, readSince)
 import FreeAgent.Protocol.BusLog (touchLog, withLogRead)
@@ -45,7 +44,7 @@ data Flow = Continue | Halt
 -- | Decode complete JSONL lines from a byte suffix, select addressed posts at
 -- or after a cursor, and return the offset after the last complete line. A
 -- partial trailing line is left for a later drain.
-drainLog :: Integer -> [Text] -> Natural -> BS.ByteString -> Either RowError ([(UTCTime, Post Natural [] Text Text)], Integer)
+drainLog :: Integer -> [Text] -> Natural -> BS.ByteString -> Either RowError ([BPost'], Integer)
 drainLog off names since bs = do
   let (ls, off') = completeLines off bs
   posts <- decodeLogStrict (T.unlines ls)
@@ -66,7 +65,7 @@ completeLines off bs =
 -- and its effects mean.
 --
 -- On startup the file is scanned from the beginning; addressed posts with
--- 'stamp' greater than or equal to the supplied cursor are committed together,
+-- 'node' greater than or equal to the supplied cursor are committed together,
 -- oldest first. After catch-up, every fsnotify or poll drain likewise presents
 -- its complete addressed batch in one commit. A live singleton is therefore a
 -- batch of one, not a separate delivery path.
@@ -83,7 +82,7 @@ tailLog ::
   -- | Starting cursor.
   Natural ->
   -- | Agent committed for one drained batch; emitting 'Halt' stops the runner.
-  Agent (K IO) s [(UTCTime, Post Natural [] Text Text)] Flow ->
+  Agent (K IO) s [BPost'] Flow ->
   -- | Initial Agent channel.
   s ->
   IO s

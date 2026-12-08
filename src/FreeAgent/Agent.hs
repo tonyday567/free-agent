@@ -16,17 +16,18 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Body, Channel (Channel), Step (..), bodyAsStep)
 import Circuit.Post
+import Circuit.Post.Bus (BusPost, OBusPost)
 import Data.Text (Text)
 import Numeric.Natural (Natural)
 
 -- | A body with explicit state and interface.
 type Agent arr s i o = Body (,) (,) s s arr i o
 
--- | An effectful agent consuming posts and producing constructors awaiting stamps.
-type PostAgent s = Agent (K IO) s (Post Natural [] Text Text) [PendingPost Natural [] Text Text]
+-- | An effectful agent consuming posts and producing open replies.
+type PostAgent s = Agent (K IO) s BusPost [OBusPost]
 
 -- | A roster of pure postal agents.
-type MeetingAgent a = [(Text, Agent (->) [Post Natural [] Text a] (Post Natural [] Text a) [PendingPost Natural [] Text a])]
+type MeetingAgent a = [(Text, Agent (->) [Post Natural [] Text a] (Post Natural [] Text a) [OPost Natural [] Text a])]
 
 -- | Lift an effectful action into a body that retains its latest input.
 actionAgent :: (i -> IO o) -> Agent (K IO) i i o
@@ -35,19 +36,18 @@ actionAgent action =
     (K (pure . snd))
     (K (\input -> (input,) <$> action input))
 
--- | Apply an effect to one post body and construct an author-directed reply.
--- The reply remains pending until the runner supplies its commit stamp.
+-- | Apply an effect to one post body and construct an open author-directed reply.
 circuitStep ::
   Text ->
   (Text -> IO Text) ->
-  Step (,) (,) () () (K IO) (Post Natural [] Text Text) (PendingPost Natural [] Text Text)
+  Step (,) (,) () () (K IO) BusPost OBusPost
 circuitStep name action =
   Step $ K $ \((), input) -> do
     response <- action (post input)
-    pure ((), \newStamp -> replyFrom newStamp [name] input response)
+    pure ((), replyFrom [name] input response)
 
--- | Store the pending reply in commit and expose it through emit.
-circuitAgent :: Text -> (Text -> IO Text) -> PostAgent [PendingPost Natural [] Text Text]
+-- | Store the open reply in commit and expose it through emit.
+circuitAgent :: Text -> (Text -> IO Text) -> PostAgent [OBusPost]
 circuitAgent name action =
   Channel
     ( K $ \(_, input) -> do
@@ -62,15 +62,15 @@ runAgent agent = runK (step (bodyAsStep agent))
 
 -- | Run one body step per input and assign consecutive stamps after the newest
 -- input. An empty input batch has no output.
-runPosts :: s -> PostAgent s -> [Post Natural [] Text Text] -> IO [Post Natural [] Text Text]
+runPosts :: s -> PostAgent s -> [BusPost] -> IO [BusPost]
 runPosts _ _ [] = pure []
-runPosts initial agent inputs = go initial (succ (maximum (map stamp inputs))) inputs
+runPosts initial agent inputs = go initial (succ (maximum (map node inputs))) inputs
   where
     go _ _ [] = pure []
     go state next (input : rest) = do
-      (state', pending) <- runAgent agent (state, input)
-      let outputs = zipWith (\newStamp make -> make newStamp) [next ..] pending
-          next' = next + fromIntegral (length pending)
+      (state', open) <- runAgent agent (state, input)
+      let outputs = zipWith closePost [next ..] open
+          next' = next + fromIntegral (length open)
       (outputs <>) <$> go state' next' rest
 
 -- | A pure body that conses each input onto its history before observing it.
@@ -93,7 +93,7 @@ meeting roster seed = seed <> drain (initialStates seed) (nextInputStamp seed)
       ]
 
     nextInputStamp [] = 0
-    nextInputStamp posts = succ (maximum (map stamp posts))
+    nextInputStamp posts = succ (maximum (map node posts))
 
     drain states next
       | all (null . meetingInbox . snd) states = []
@@ -105,9 +105,9 @@ meeting roster seed = seed <> drain (initialStates seed) (nextInputStamp seed)
     meetingRound states next outputs ((name, agent) : rest) =
       case lookup name states of
         Just (MeetingState {meetingHistory = history, meetingInbox = input : inbox}) ->
-          let (history', pending) = step (bodyAsStep agent) (history, input)
-              emitted = zipWith (\newStamp make -> make newStamp) [next ..] pending
-              next' = next + fromIntegral (length pending)
+          let (history', open) = step (bodyAsStep agent) (history, input)
+              emitted = zipWith closePost [next ..] open
+              next' = next + fromIntegral (length open)
               states' = foldl' deliver (replaceState name (MeetingState history' inbox) states) emitted
            in meetingRound states' next' (outputs <> emitted) rest
         _ -> meetingRound states next outputs rest

@@ -17,7 +17,8 @@ module Main (main) where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel), Step (..))
-import Circuit.Post (PendingPost, Post (..))
+import Circuit.Post (Post (..))
+import Circuit.Post.Bus (BusPost, OBusPost)
 import Control.Monad (forM_)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -60,7 +61,6 @@ import FreeAgent.Protocol.Runtime
     runRefreshedSeat,
     runSeat,
   )
-import Numeric.Natural (Natural)
 import Options.Applicative
 import Paths_free_agent (version)
 import System.Directory (createDirectoryIfMissing, getHomeDirectory, makeAbsolute)
@@ -285,19 +285,19 @@ agentNameOf (n : _) = n
 defaultSessionFile :: FilePath -> [Text] -> FilePath
 defaultSessionFile root names = root </> ".sessions" </> T.unpack (agentNameOf names) <> ".sid"
 
-decoratePost :: Post Natural [] Text Text -> Post Natural [] Text Text
-decoratePost (Post identity authors routes edges content) =
-  Post identity authors routes edges decorated
+decoratePost :: BusPost -> BusPost
+decoratePost (Post authors routes identity edges content) =
+  Post authors routes identity edges decorated
   where
     decorated = "[post " <> T.pack (show identity) <> "] " <> T.intercalate "," authors <> ": " <> content
 
-renderMail :: [Post Natural [] Text Text] -> Text
+renderMail :: [BusPost] -> Text
 renderMail = T.intercalate "\n\n" . map (post . decoratePost)
 
-mailCommit :: K IO (Maybe Text, [Post Natural [] Text Text]) Text
+mailCommit :: K IO (Maybe Text, [BusPost]) Text
 mailCommit = K (pure . renderMail . snd)
 
-carryOnEmit :: K IO () (AfterTurn, [PendingPost Natural [] Text Text])
+carryOnEmit :: K IO () (AfterTurn, [OBusPost])
 carryOnEmit = K (const (pure (CarryOn, [])))
 
 runHermes :: HermesConfig -> IO ()

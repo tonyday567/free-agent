@@ -133,7 +133,7 @@ flowchart LR
   Startup --> Checkpoint["checkpoint · Step"]
 
   Runtime --> Batch["batchAgent · Body"]
-  Tail -->|"StoredPost batch"| Batch
+  Tail -->|"BPost' batch"| Batch
   Batch -->|"fresh RuntimeState + Flow"| Tail
   Batch --> Delivery["delivery + pure settlement"]
   Delivery --> Publication["publish · Step"]

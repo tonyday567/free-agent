@@ -9,7 +9,8 @@ where
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Parser.Framing (decodeRow)
-import Circuit.Post (Post (..), deliversTo, pendingPost)
+import Circuit.Post (OPost (..), Post (..), closePost, deliversTo)
+import Circuit.Post.Bus (OBusPost)
 import Control.Exception (SomeException, bracket, try)
 import Control.Monad (when)
 import Data.Either (isLeft)
@@ -25,7 +26,6 @@ import FreeAgent.Protocol.BusSnapshot (loadBusState, saveBusState)
 import FreeAgent.Protocol.BusState (BusState (..), defaultBusState, readCursorAll, writeCursor)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, recordPid, writeRetirement)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
-import Numeric.Natural (Natural)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info, renderFailure)
 import System.Directory (removePathForcibly)
 import System.FilePath ((</>))
@@ -82,10 +82,10 @@ cliBusTopic verbosity = do
   when (verbosity == Axioms) $ putStrLn "bus unified status"
   statusChecks <- do
     root <- tempRoot "free-agent-unified-status"
-    _ <- postLocal root (pendingPost ["retired"] [] "retired historical evidence")
-    _ <- postLocal root (pendingPost ["participant"] [] "participant historical evidence")
-    _ <- postLocal root (pendingPost ["alice"] ["busy"] "old mail")
-    _ <- postLocal root (pendingPost ["alice"] ["busy"] "new mail")
+    _ <- postLocal root (OPost ["retired"] [] [] "retired historical evidence")
+    _ <- postLocal root (OPost ["participant"] [] [] "participant historical evidence")
+    _ <- postLocal root (OPost ["alice"] ["busy"] [] "old mail")
+    _ <- postLocal root (OPost ["alice"] ["busy"] [] "new mail")
     pid <- getProcessID
     let baseState =
           writeCursor "busy" 3
@@ -153,7 +153,7 @@ cliBusTopic verbosity = do
   when (verbosity == Axioms) $ putStrLn "bus thread components"
   threadChecks <- do
     let stored i ancestors = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> (ts, Post i ["moka"] [] ancestors "cycle fixture")
+          Just ts -> (ts, Post ["moka"] [] i ancestors "cycle fixture")
           Nothing -> error "bad thread-cycle fixture timestamp"
         cyclePosts =
           [ stored 1 [2],
@@ -165,8 +165,8 @@ cliBusTopic verbosity = do
           ]
         unresolvedPosts = [stored 101 [91], stored 113 [91]]
         componentIds posts pid =
-          maybe [] (map (stamp . snd)) $
-            listToMaybe [vs | vs <- threadComponents posts, any ((== pid) . stamp . snd) vs]
+          maybe [] (map (node . snd)) $
+            listToMaybe [vs | vs <- threadComponents posts, any ((== pid) . node . snd) vs]
         cycleIds = componentIds cyclePosts
     sequence
       [ checkV verbosity "a two-post ancestry cycle keeps its child in one component" (cycleIds 1 == [3, 2, 1]),
@@ -179,7 +179,7 @@ cliBusTopic verbosity = do
   when (verbosity == Axioms) $ putStrLn "bus post --edge"
   flagChecks <- do
     root <- tempRoot "free-agent-post-flags"
-    _ <- postLocal root (pendingPost ["human"] ["seat"] "parent")
+    _ <- postLocal root (OPost ["human"] ["seat"] [] "parent")
     let parseFlags = execParserPure defaultPrefs (info (busParser) mempty)
     parseChecks <-
       sequence
@@ -252,20 +252,21 @@ cliBusTopic verbosity = do
     validationCheck <-
       checkV verbosity "the shared --edge rule accepts an existing id and refuses a typo" $
         present == Right () && case missing of Left _ -> True; Right _ -> False
-    let jsonPost = pendingPost ["a"] ["old"] "content" 0 :: Post Natural [] Text Text
+    let jsonPost = OPost ["a"] ["old"] [] "content" :: OBusPost
+        updated = closePost 0 (applyEdgeFlag [4, 5] jsonPost)
     untouchedCheck <-
       checkV verbosity "no edge flag leaves a JSON post untouched" $
         applyEdgeFlag [] jsonPost == jsonPost
     audienceCheck <-
       checkV verbosity "an edge flag sets ancestry without changing the audience" $
-        edge (applyEdgeFlag [4, 5] jsonPost) == [4, 5]
-          && to (applyEdgeFlag [4, 5] jsonPost) == ["old"]
+        edge updated == [4, 5]
+          && to updated == ["old"]
     removePathForcibly root
     pure (parseChecks <> [edgeCheck, deliveryCheck, namesCheck, validationCheck, untouchedCheck, audienceCheck])
   when (verbosity == Axioms) $ putStrLn "glyph payload is text"
   glyphChecks <- do
     root <- tempRoot "free-agent-glyph-text"
-    _ <- postLocal root (pendingPost ["runner"] ["seat"] "🛑")
+    _ <- postLocal root (OPost ["runner"] ["seat"] [] "🛑")
     stored <- readLogStrict (root </> "log.jsonl")
     glyphCheck <- case map snd stored of
       [p] ->

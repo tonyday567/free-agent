@@ -60,7 +60,7 @@ busFileTopic verbosity = do
   root <- tempRoot "free-agent-tail-axioma"
   let path = root </> "log.jsonl"
       mkWirePost i ts f t b = case parseTimeText ts of
-        Just ts' -> (ts', Post i [f] t [] b)
+        Just ts' -> (ts', Post [f] t i [] b)
         Nothing -> error $ "bad timestamp: " <> show ts
       frame i ts f t b = encodeRow (mkWirePost i ts f t b)
       firstLine = frame 0 "2026-08-05T00:00:00" "human" ["test"] "one" <> "\n"
