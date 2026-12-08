@@ -454,7 +454,7 @@ attemptDelivery context batch current n sessionChoice = do
       accepted <- runK (commit (backendAgent sessionChoice)) (contextSession context, prompt)
       case accepted of
         Left err -> environmentFailed context batch (clearActive context claimedState) ("send refused: " <> T.pack (show err))
-        Right () -> drainDelivery context batch claimedState n sessionChoice started
+        Right _ -> drainDelivery context batch claimedState n sessionChoice started
 
 drainDelivery :: RuntimeContext -> Batch -> RuntimeState -> Int -> BackendSession -> UTCTime -> IO RuntimeState
 drainDelivery context batch current n sessionChoice started = do
@@ -543,7 +543,7 @@ leaveNote context batch current prompt = do
       report context . RuntimeWarning . T.pack $
         "pre-reboot prompt refused: " <> show err <> "; restarting without a note"
       pure (current, Nothing)
-    Right () -> drainNote context batch current started []
+    Right _ -> drainNote context batch current started []
 
 drainNote :: RuntimeContext -> Batch -> RuntimeState -> UTCTime -> [Text] -> IO (RuntimeState, Maybe Text)
 drainNote context batch noteState started chunks = do

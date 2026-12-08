@@ -63,6 +63,7 @@ library
     FreeAgent.Protocol.BusState
     FreeAgent.Protocol.Conversion
     FreeAgent.Protocol.Heartbeat
+    FreeAgent.Protocol.Pipeline
     FreeAgent.Protocol.Refresh
     FreeAgent.Protocol.Runtime
 

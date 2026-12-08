@@ -9,7 +9,7 @@ import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
-import Circuit.Post (OPost (..), Post (..), from, post, to)
+import Circuit.Post (OPost (..), Post (..), from, node, post, to)
 import Circuit.Post.Bus (BusPost)
 import Control.Concurrent (newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, withAsync)
@@ -18,11 +18,12 @@ import Control.Monad (when)
 import Data.Foldable (traverse_)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import FreeAgent.Backend (BackendEvent (..), BackendOutcome (..), BackendOutput (..), OutputChannel (..), commandBackend)
+import FreeAgent.Backend (BackendAgent, BackendEvent (..), BackendEvidence (..), BackendOutcome (..), BackendOutput (..), OutputChannel (..), SendError (..), commandBackend)
 import FreeAgent.Protocol.BusLog (postLocal, readFileStrict, readLogStrict)
 import FreeAgent.Protocol.BusSnapshot (saveBusState)
 import FreeAgent.Protocol.BusState (RefreshPolicy (..), defaultBusState, readActiveBatch, readCursorAll, readTransaction, writeRefreshPolicy)
 import FreeAgent.Protocol.Conversion (busConversion, entryPosts)
+import FreeAgent.Protocol.Pipeline (PurePipeline (..), runPureTurn)
 import FreeAgent.Protocol.Refresh (rebootHandoff)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
@@ -40,6 +41,26 @@ import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, hFlush, stderr, withFile)
 import System.Posix.Files (setFileMode)
 import System.Timeout (timeout)
+
+data ScriptedSession = ScriptedSession
+  { scriptedPrompts :: [T.Text],
+    scriptedEvents :: [BackendEvent]
+  }
+  deriving (Eq, Show)
+
+scriptedAgent :: BackendAgent (->) ScriptedSession
+scriptedAgent =
+  Channel
+    ( \(session, prompt) ->
+        case scriptedEvents session of
+          [] -> Left SendClosed
+          _ -> Right session {scriptedPrompts = scriptedPrompts session <> [prompt]}
+    )
+    ( \session ->
+        case scriptedEvents session of
+          [] -> (session, Settled (Unavailable "script exhausted"))
+          event : rest -> (session {scriptedEvents = rest}, event)
+    )
 
 runtimeTopic :: Verbosity -> IO [Bool]
 runtimeTopic verbosity = do
@@ -62,6 +83,34 @@ runtimeTopic verbosity = do
   settledCheck <-
     checkV verbosity "bus conversion exposes a terminal outcome without a post" $
       emit conversion (Settled (Unavailable "offline")) == (Just (Unavailable "offline"), [])
+
+  let outcome = Completed (BackendEvidence Nothing Nothing "" Nothing Nothing Nothing)
+      seedPost = Post ["probe"] ["seat"] 0 [] "question" :: BusPost
+      seedEntries = [("seed", seedPost)] :: [(T.Text, BusPost)]
+      session =
+        ScriptedSession
+          []
+          [ Output (BackendOutput ReplyOutput "answer"),
+            Output (BackendOutput ThoughtOutput "note"),
+            Settled outcome
+          ]
+      pureResult = runPureTurn "seat" "generated" scriptedAgent (PurePipeline seedEntries session) seedEntries
+  pipelineCheck <-
+    checkV verbosity "a pure backend pipeline records prompts and appends ordered posts with metadata" $
+      case pureResult of
+        Right (PurePipeline entries finished, observed) ->
+          observed == outcome
+            && map (node . snd) entries == [0, 1, 2]
+            && map (post . snd) entries == ["question", "answer", "note"]
+            && map fst entries == ["seed", "generated", "generated"]
+            && scriptedPrompts finished == ["[post 0] probe: question"]
+            && scriptedEvents finished == []
+        _ -> False
+  refusalCheck <-
+    checkV verbosity "a pure backend refuses an exhausted script" $
+      case runPureTurn "seat" "generated" scriptedAgent (PurePipeline seedEntries (ScriptedSession [] [])) seedEntries of
+        Left SendClosed -> True
+        _ -> False
 
   when (verbosity == Axioms) $ putStrLn "runtime error boundary"
   root <- tempRoot "free-agent-runtime-error"
@@ -193,7 +242,7 @@ runtimeTopic verbosity = do
               _ -> False
         Nothing -> False
   removePathForcibly refreshRoot
-  pure [promptCheck, metadataCheck, outputCheck, settledCheck, verdict, deliveryVerdict, refreshVerdict]
+  pure [promptCheck, metadataCheck, outputCheck, settledCheck, pipelineCheck, refusalCheck, verdict, deliveryVerdict, refreshVerdict]
 
 captureStderr :: FilePath -> IO a -> IO (a, T.Text)
 captureStderr root action = do

@@ -325,13 +325,13 @@ nextEvent = sessionNext
 
 -- | A raw backend channel with a typed send result and independent event leg.
 type BackendAgent arr session =
-  Channel (,) (,) session (Either SendError ()) session session arr Text BackendEvent
+  Channel (,) (,) session (Either SendError session) session session arr Text BackendEvent
 
 -- | Expose one session-choice policy through the raw backend channel.
 backendAgent :: BackendSession -> BackendAgent (K IO) Session
 backendAgent sessionChoice =
   Channel
-    (K (\(session, prompt) -> sendSession session (BackendRequest prompt sessionChoice)))
+    (K (\(session, prompt) -> fmap (session <$) (sendSession session (BackendRequest prompt sessionChoice))))
     (K (\session -> (session,) <$> nextEvent session))
 
 -- | Cancel the active process and wait for its terminal evidence.
