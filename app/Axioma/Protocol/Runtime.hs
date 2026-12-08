@@ -9,17 +9,19 @@ import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel), Step (..))
-import Circuit.Post (OPost (..), post)
+import Circuit.Post (OPost (..), from, post, to)
 import Control.Concurrent (newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Exception (bracket)
 import Control.Monad (when)
+import Data.Foldable (traverse_)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import FreeAgent.Backend (commandBackend)
 import FreeAgent.Protocol.BusLog (postLocal, readFileStrict, readLogStrict)
 import FreeAgent.Protocol.BusSnapshot (saveBusState)
-import FreeAgent.Protocol.BusState (defaultBusState, readActiveBatch, readCursorAll, readTransaction)
+import FreeAgent.Protocol.BusState (RefreshPolicy (..), defaultBusState, readActiveBatch, readCursorAll, readTransaction, writeRefreshPolicy)
+import FreeAgent.Protocol.Refresh (rebootHandoff)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
     RebootConfig (..),
@@ -30,9 +32,11 @@ import FreeAgent.Protocol.Runtime
     runSeat,
   )
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
-import System.Directory (removePathForcibly)
+import System.Directory (createDirectoryIfMissing, removePathForcibly)
+import System.Environment (getEnv, setEnv)
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, hFlush, stderr, withFile)
+import System.Posix.Files (setFileMode)
 import System.Timeout (timeout)
 
 runtimeTopic :: Verbosity -> IO [Bool]
@@ -90,20 +94,84 @@ runtimeTopic verbosity = do
     first <- awaitCursor 1
     _ <- postLocal deliveryRoot (OPost ["probe"] ["seat"] [] "two")
     second <- awaitCursor 3
+    traverse_ (postLocal deliveryRoot) (rebootHandoff "seat" (Just "resume") Nothing "archive facts")
+    third <- awaitCursor 5
     stored <- readLogStrict (deliveryRoot </> "log.jsonl")
-    pure (first, second, stored)
+    pure (first, second, third, stored)
   deliveryVerdict <-
-    checkV verbosity "refreshed command seat settles consecutive turns" $
+    checkV verbosity "refreshed command seat settles consecutive turns and refresh handoff mail" $
       case observed of
-        Just (first, second, stored) ->
+        Just (first, second, third, stored) ->
           readTransaction first "seat" == Just 1
             && readActiveBatch first "seat" == Nothing
             && readTransaction second "seat" == Just 3
             && readActiveBatch second "seat" == Nothing
-            && map (post . snd) stored == ["one", "one", "two", "two"]
+            && readTransaction third "seat" == Just 5
+            && readActiveBatch third "seat" == Nothing
+            && map (post . snd) stored == ["one", "one", "two", "two", "resume", "resume"]
         Nothing -> False
   removePathForcibly deliveryRoot
-  pure [verdict, deliveryVerdict]
+
+  refreshRoot <- tempRoot "free-agent-runtime-refresh"
+  TIO.writeFile (refreshRoot </> "log.jsonl") ""
+  let fakeBin = refreshRoot </> "bin"
+      fakeHermes = fakeBin </> "hermes"
+      refreshSession = refreshRoot </> "session.sid"
+  createDirectoryIfMissing True fakeBin
+  TIO.writeFile fakeHermes "#!/bin/sh\nprintf '%s\\n' '{\"model_config\":{\"_usage_anchor\":{\"prompt_tokens\":150000}}}'\n"
+  setFileMode fakeHermes 0o755
+  TIO.writeFile refreshSession "old-session\n"
+  refreshCheckpoints <- newChan
+  let refreshAgents =
+        RuntimeAgents
+          { runtimeCheckpoint =
+              Step
+                ( K $ \((), bus) -> do
+                    saved <- saveBusState refreshRoot bus
+                    writeChan refreshCheckpoints bus
+                    pure ((), saved)
+                ),
+            runtimeReport =
+              Channel
+                (K (\((), _) -> pure ()))
+                (K (\() -> pure ((), ())))
+          }
+      refreshSeat = Seat "seat" ["seat"] refreshRoot
+      refreshBackend = commandBackend "/bin/echo" []
+      refreshAgent =
+        Channel
+          (K (\((), posts) -> pure (T.intercalate "\n" (map post posts))))
+          (K (const (pure (CarryOn, []))))
+      awaitRefreshCursor wanted = do
+        bus <- readChan refreshCheckpoints
+        if readCursorAll bus "seat" == wanted then pure bus else awaitRefreshCursor wanted
+      initialRefreshBus = writeRefreshPolicy (Just (RefreshPolicy 150000 Nothing (Just "resume"))) defaultBusState
+      runRefresh = runRefreshedSeat refreshAgents (Right initialRefreshBus) (RebootConfig refreshSession) refreshSeat refreshBackend refreshAgent
+  refreshed <- bracket (getEnv "PATH") (setEnv "PATH") $ \path -> do
+    setEnv "PATH" (fakeBin <> ":" <> path)
+    timeout 5_000_000 $ withAsync runRefresh $ \running -> do
+      link running
+      _ <- awaitRefreshCursor 0
+      _ <- postLocal refreshRoot (OPost ["probe"] ["seat"] [] "trigger")
+      settled <- awaitRefreshCursor 4
+      stored <- readLogStrict (refreshRoot </> "log.jsonl")
+      pure (settled, stored)
+  refreshVerdict <-
+    checkV verbosity "refresh handoff is delivered as a post to the fresh session" $
+      case refreshed of
+        Just (settled, stored) ->
+          readTransaction settled "seat" == Just 4
+            && readActiveBatch settled "seat" == Nothing
+            && case (map (post . snd) stored, drop 3 stored) of
+              (["trigger", "trigger", notice, "resume", "resume"], [(_, handoff), (_, answer)]) ->
+                "automatic refresh at " `T.isInfixOf` notice
+                  && from handoff == ["refresh"]
+                  && to handoff == ["seat"]
+                  && post answer == "resume"
+              _ -> False
+        Nothing -> False
+  removePathForcibly refreshRoot
+  pure [verdict, deliveryVerdict, refreshVerdict]
 
 captureStderr :: FilePath -> IO a -> IO (a, T.Text)
 captureStderr root action = do

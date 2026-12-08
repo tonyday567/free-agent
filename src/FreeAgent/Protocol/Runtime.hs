@@ -8,14 +8,14 @@
 -- log-image @Stamper@, optional @RefreshState@, and delivery and reboot control.
 -- @RuntimeContext@ is immutable runner environment: seat configuration, caller
 -- agents, the postal channel, an open backend session, and the refresh machine.
--- The one-shot handoff is startup input, not another bus channel.
 --
 -- Pure @Step@s perform startup and completed settlement. Effectful @Step@s
 -- publish open posts through @stamperBody@, append backend output, and compose
 -- after-turn completion with refresh. @batchAgent@ remains a @Body@ because its
 -- @Flow@ observes the fresh runtime channel. @SeatAgent@ has independent prompt
--- and completion legs; its optional handoff and addressed posts commit to a
--- backend prompt, and its emit returns @AfterTurn@ with open posts.
+-- and completion legs; addressed posts commit to a backend prompt, and its emit
+-- returns @AfterTurn@ with open posts. Refresh supervision publishes its
+-- handoff as an addressed open post for ordinary delivery to the fresh session.
 --
 -- 'runSeat' and 'runRefreshedSeat' are effectful runners. They acquire process
 -- and log state, open and close the backend, drain backend events, watch the
@@ -63,7 +63,7 @@ import FreeAgent.Backend.Cli (TranscriptOutcome (..), TranscriptRecord (..), enc
 import FreeAgent.Backend.Usage (readHermesUsage)
 import FreeAgent.Protocol.Bus (Stamper, stamperGraph)
 import FreeAgent.Protocol.BusFile (Flow (..), tailLog)
-import FreeAgent.Protocol.BusLog (initialiseStamper, readFileStrict, readLogStrict, stamperBody)
+import FreeAgent.Protocol.BusLog (initialiseStamper, postLocal, readFileStrict, readLogStrict, stamperBody)
 import FreeAgent.Protocol.BusState
   ( BusState,
     claimActiveBatch,
@@ -100,7 +100,7 @@ import System.Posix.Process (getProcessID)
 import System.Posix.Types (CPid)
 import Text.Read (readMaybe)
 
-type SeatAgent = Channel (,) (,) (Maybe Text) Text () AfterTurn (K IO) [BusPost] [OBusPost]
+type SeatAgent = Channel (,) (,) () Text () AfterTurn (K IO) [BusPost] [OBusPost]
 
 data Seat = Seat
   { seatName :: Text,
@@ -165,8 +165,6 @@ data RuntimeState = RuntimeState
     runtimeNote :: Maybe Text,
     runtimeFlow :: Flow,
     runtimeError :: Maybe RuntimeError,
-    runtimeHandoff :: Maybe Text,
-    runtimeFirstDelivery :: Bool,
     runtimeRefresh :: Maybe RefreshState
   }
   deriving (Generic)
@@ -176,7 +174,6 @@ data StartupInput = StartupInput
     startupRoot :: FilePath,
     startupPid :: CPid,
     startupStamper :: Stamper,
-    startupHandoff :: Maybe Text,
     startupRefreshState :: Maybe RefreshState
   }
   deriving (Eq, Show, Generic)
@@ -218,19 +215,19 @@ runSeat agents loaded seat backend agent = do
   root <- makeAbsolute (seatRoot seat)
   case loaded of
     Left why -> pure (Left (RuntimeLoadError why))
-    Right initial -> void <$> runSeatResult agents root seat backend agent Nothing initial Nothing
+    Right initial -> void <$> runSeatResult agents root seat backend agent initial Nothing
 
-runSeatResult :: RuntimeAgents -> FilePath -> Seat -> Backend -> SeatAgent -> Maybe Text -> BusState -> Maybe RefreshMachine -> IO (Either RuntimeError SeatResult)
-runSeatResult agents root seat backend agent handoff initialBus refreshMachine = do
+runSeatResult :: RuntimeAgents -> FilePath -> Seat -> Backend -> SeatAgent -> BusState -> Maybe RefreshMachine -> IO (Either RuntimeError SeatResult)
+runSeatResult agents root seat backend agent initialBus refreshMachine = do
   setEnv "FREE_AGENT_BUS_ROOT" root
   bracket (openBackend backend) closeSession $ \session ->
     case sessionStartupFailure session of
       Just outcome -> pure (Left (RuntimeBackendStartup outcome))
-      Nothing -> runSession (RuntimeContext agents root seat agent session refreshMachine) handoff initialBus
+      Nothing -> runSession (RuntimeContext agents root seat agent session refreshMachine) initialBus
 
-runSession :: RuntimeContext -> Maybe Text -> BusState -> IO (Either RuntimeError SeatResult)
-runSession context handoff initialBus = do
-  (cursor, initial) <- initialiseRuntime context handoff initialBus
+runSession :: RuntimeContext -> BusState -> IO (Either RuntimeError SeatResult)
+runSession context initialBus = do
+  (cursor, initial) <- initialiseRuntime context initialBus
   checked <- checkpoint (contextAgents context) initial
   case runtimeError checked of
     Just err -> pure (Left err)
@@ -239,8 +236,8 @@ runSession context handoff initialBus = do
       retired <- checkpoint (contextAgents context) (retireRuntime (contextSeat context) final)
       pure (seatResult retired)
 
-initialiseRuntime :: RuntimeContext -> Maybe Text -> BusState -> IO (Natural, RuntimeState)
-initialiseRuntime context handoff initialBus = do
+initialiseRuntime :: RuntimeContext -> BusState -> IO (Natural, RuntimeState)
+initialiseRuntime context initialBus = do
   pid <- getProcessID
   stamper <- initialiseStamper (contextRoot context)
   let input =
@@ -249,7 +246,6 @@ initialiseRuntime context handoff initialBus = do
             startupRoot = contextRoot context,
             startupPid = pid,
             startupStamper = stamper,
-            startupHandoff = handoff,
             startupRefreshState = fmap snd (contextRefreshMachine context)
           }
       (initial, (cursor, events)) = step startup (initialBus, input)
@@ -264,7 +260,7 @@ startup = Step $ \(initialBus, input) ->
       recovered = recoverBus agentName initialBus
       cursor = readCursor (nextStamp (stamperGraph stamper)) recovered agentName
       bus = startupBus agentName (seatNames seat) (startupPid input) cursor recovered
-      state = initialRuntimeState (startupHandoff input) (startupRefreshState input) bus stamper
+      state = initialRuntimeState (startupRefreshState input) bus stamper
    in (state, (cursor, startupEvents (startupRoot input) (seatNames seat) (startupPid input) cursor))
 
 recoverBus :: Text -> BusState -> BusState
@@ -280,8 +276,8 @@ startupBus agentName names pid cursor =
     . writeCursor agentName cursor
     . registerAgent agentName (Set.fromList names)
 
-initialRuntimeState :: Maybe Text -> Maybe RefreshState -> BusState -> Stamper -> RuntimeState
-initialRuntimeState handoff refreshState bus stamper =
+initialRuntimeState :: Maybe RefreshState -> BusState -> Stamper -> RuntimeState
+initialRuntimeState refreshState bus stamper =
   RuntimeState
     { runtimeBus = bus,
       runtimeStamper = stamper,
@@ -289,8 +285,6 @@ initialRuntimeState handoff refreshState bus stamper =
       runtimeNote = Nothing,
       runtimeFlow = Continue,
       runtimeError = Nothing,
-      runtimeHandoff = handoff,
-      runtimeFirstDelivery = True,
       runtimeRefresh = refreshState
     }
 
@@ -430,7 +424,7 @@ claimDelivery :: RuntimeContext -> Batch -> RuntimeState -> (Bool, RuntimeState)
 claimDelivery context batch current =
   let agentName = seatName (contextSeat context)
       (claimed, claimedBus) = claimActiveBatch agentName (batchIds batch) (runtimeBus current)
-   in (claimed, current {runtimeBus = claimedBus, runtimeFirstDelivery = False})
+   in (claimed, current {runtimeBus = claimedBus})
 
 classifySettlement :: BackendSession -> BackendOutcome -> Settlement
 classifySettlement sessionChoice = \case
@@ -450,7 +444,7 @@ attemptDelivery context batch current n sessionChoice = do
   prompt <-
     runK
       (commit (contextSeatAgent context))
-      (if runtimeFirstDelivery current then runtimeHandoff current else Nothing, fmap snd (batchPosts batch))
+      ((), fmap snd (batchPosts batch))
   started <- getCurrentTime
   let (claimed, claimedState) = claimDelivery context batch current
   if not claimed
@@ -608,26 +602,23 @@ runRefreshedSeat agents loaded rebootConfig seat backend agent = do
   root <- makeAbsolute (seatRoot seat)
   case loaded of
     Left why -> pure (Left (RuntimeLoadError why))
-    Right initial -> supervise root initial Nothing initialRefreshState
+    Right initial -> supervise root initial initialRefreshState
   where
     measure = actionAgent (const (fmap snd <$> readHermesUsage (rebootSessionFile rebootConfig)))
     mainAgent :: Agent (K IO) () () CompletedTurn
     mainAgent = actionAgent (const (runK (emit agent) ()))
     refreshAgent = refresh measure mainAgent
 
-    supervise root bus handoff initial = do
-      result <- runSeatResult agents root seat backend agent handoff bus (Just (refreshAgent, initial))
+    supervise root bus initial = do
+      result <- runSeatResult agents root seat backend agent bus (Just (refreshAgent, initial))
       case result of
         Left err -> pure (Left err)
         Right (SeatResult Nothing _ _ _) -> pure (Right ())
         Right (SeatResult (Just request) note nextBus nextState) -> do
           let next = fromMaybe initial nextState
           archive <- preserveForRefresh nextBus (seatName seat) (rebootSessionFile rebootConfig) request
-          supervise
-            root
-            nextBus
-            (rebootHandoff (policyPostReboot (requestPolicy request)) note archive)
-            next {refreshPending = Nothing}
+          traverse_ (postLocal root) (rebootHandoff (seatName seat) (policyPostReboot (requestPolicy request)) note archive)
+          supervise root nextBus next {refreshPending = Nothing}
 
 appendBackendTranscript :: FilePath -> Natural -> UTCTime -> UTCTime -> Maybe Int -> BackendOutcome -> IO ()
 appendBackendTranscript path postId started ended attempt outcome = do

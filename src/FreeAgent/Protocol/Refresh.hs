@@ -17,6 +17,8 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
+import Circuit.Post (OPost (..))
+import Circuit.Post.Bus (OBusPost)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -80,21 +82,24 @@ refresh measure mainAgent =
         (output, observation)
       )
 
--- | Compose only the fresh-session content the operator and previous session
--- actually supplied. Archive facts accompany a note; they are not an implicit
--- prompt when both optional prompts are absent.
-rebootHandoff :: Maybe Text -> Maybe Text -> Text -> Maybe Text
-rebootHandoff postPrompt note archive = case (postPrompt, note) of
-  (Nothing, Nothing) -> Nothing
-  (Just prompt, Nothing) -> Just prompt
-  (Nothing, Just value) -> Just (withNote value)
-  (Just prompt, Just value) -> Just (prompt <> "\n\n" <> withNote value)
+-- | Compose an addressed open post from the fresh-session content the operator
+-- and previous session actually supplied. Ordinary log delivery carries the
+-- committed post into the fresh session. Archive facts accompany a note; they
+-- are not an implicit prompt when both optional prompts are absent.
+rebootHandoff :: Text -> Maybe Text -> Maybe Text -> Text -> [OBusPost]
+rebootHandoff name postPrompt note archive =
+  [OPost ["refresh"] [name] [] body | Just body <- [content]]
   where
+    content = case (postPrompt, note) of
+      (Nothing, Nothing) -> Nothing
+      (Just prompt, Nothing) -> Just prompt
+      (Nothing, Just value) -> Just (withNote value)
+      (Just prompt, Just value) -> Just (prompt <> "\n\n" <> withNote value)
     withNote value = archive <> "\n# note from the previous session\n" <> value
 
 -- | Archive the current session after the protocol has accepted a request.
--- The handoff note is returned to the supervising protocol, not written as a
--- second control channel. The same bus state continues into the fresh session.
+-- The archive facts are returned for the supervising protocol's addressed
+-- handoff post. The same bus state continues into the fresh session.
 preserveForRefresh :: BusState -> Text -> FilePath -> RefreshRequest -> IO Text
 preserveForRefresh bus name sessionFile request = do
   sid <- T.strip <$> TIO.readFile sessionFile

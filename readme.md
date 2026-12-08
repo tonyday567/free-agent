@@ -98,9 +98,9 @@ free-agent cmd -r ROOT --name NAME --cmd CMD [ARG...]
 
 Seat operations use the installed command help: `free-agent --help`, `free-agent refresh --help`, and `free-agent bus status --help`.
 
-Refresh policy is typed `BusState`, with a default policy and per-agent overrides persisted by the ordinary `state.json` codec. After each completed turn, the seat reads its resolved policy from its current bus state. A missing or null resolved policy disables refresh and skips usage measurement. When over its token limit, the seat settles and publishes the turn, optionally asks the old session for a note, archives the session, and starts fresh.
+Refresh policy is typed `BusState`, with a default policy and per-agent overrides persisted by the ordinary `state.json` codec. After each completed turn, the seat reads its resolved policy from its current bus state. A missing or null resolved policy disables refresh and skips usage measurement. When over its token limit, the seat settles and publishes the turn, optionally asks the old session for a note, archives the session, publishes an addressed handoff post, and starts fresh.
 
-The `refresh` snapshot member holds a default policy and per-agent overrides. Each policy carries an inclusive latest-prompt token limit and independent `pre_reboot` and `post_reboot` prompts. A captured note and its archive facts follow the post-reboot instructions into the fresh session; with no prompts, refresh adds no startup content. Requests and notes are protocol values; there are no `.refresh-*` files, private child exit code, or handoff files. The same bus-state channel continues across refresh; transcripts and backend session archives remain files.
+The `refresh` snapshot member holds a default policy and per-agent overrides. Each policy carries an inclusive latest-prompt token limit and independent `pre_reboot` and `post_reboot` prompts. A captured note and its archive facts follow the post-reboot instructions in an open post from `refresh` to the seat; ordinary log delivery carries the committed post into the fresh session. With no post-reboot prompt or note, refresh emits no handoff post. There are no `.refresh-*` files, private child exit code, or handoff files. The same bus-state channel continues across refresh; transcripts and backend session archives remain files.
 
 ## Library
 
@@ -122,44 +122,28 @@ Main modules:
 
 ### Runtime composition
 
-`RuntimeState` threads through the batch, delivery, publication, and checkpoint transitions. `tailLog` owns file offsets and batch scheduling; backend and refresh supervision remain runners around the protocol machines.
+`RuntimeState` threads through the batch, delivery, publication, and checkpoint transitions. The diagram follows the driving agents as one composition chain. A `Step` is one transition, `foldM` drives publication over a list of open posts, and `drainDelivery` repeats until backend settlement. Arrows name values, effects, or control feedback rather than synchronous ports. `tailLog` owns file offsets and batch scheduling; refresh supervision carries state and handoff mail back into the chain.
 
 ```mermaid
 flowchart LR
-  Loaded["loaded BusState"] --> Startup["startup · pure Step"]
-  Inputs["pid · Stamper · handoff · RefreshState"] --> Startup
-  Startup --> Runtime["RuntimeState"]
-  Startup --> Tail["tailLog · watcher + drainLog"]
-  Startup --> Checkpoint["checkpoint · Step"]
-
-  Runtime --> Batch["batchAgent · Body"]
-  Tail -->|"BPost' batch"| Batch
-  Batch -->|"fresh RuntimeState + Flow"| Tail
-  Batch --> Delivery["delivery + pure settlement"]
-  Delivery --> Publication["publish · Step"]
-  Publication --> Batch
-
-  Delivery -->|"posts + handoff"| Seat["SeatAgent · commit/emit"]
-  Seat -->|"prompt"| Backend["Backend Session"]
-  Backend -->|"events + outcome"| Delivery
-  Delivery --> Completion["completedAfter · Step"]
-  Seat -->|"AfterTurn + pending posts"| Completion
-  Refresh["refresh · Step"] --> Completion
-  Completion --> Publication
-
-  Publication <--> Stamper["stamperBody · Stamper"]
-  Stamper --> Log["log.jsonl"]
-  Batch --> Checkpoint
-  Tail --> Retire["retire + final checkpoint"]
-  Retire --> Checkpoint
-  Retire --> Result["SeatResult"]
-  Checkpoint --> Snapshot["state.json"]
-
-  Startup --> Report["report agent"]
-  Delivery --> Report
-  Completion --> Report
-  Result --> Supervisor["runRefreshedSeat"]
-  Supervisor -->|"next BusState · RefreshState · handoff"| Startup
+  Log["log.jsonl"] --> Tail["tailLog<br/>drives batchAgent"]
+  Startup["startup · Step"] --> Tail
+  Tail -->|"BPost' batch"| Commit["SeatAgent.commit"]
+  Commit -->|"prompt Text"| Session["Backend Session"]
+  Session --> Drain["drainDelivery<br/>event loop"]
+  Drain -->|"Output · repeat"| Append["appendOutput · Step"]
+  Append --> Stamper["stamperBody"]
+  Stamper --> Log
+  Drain -->|"Settled · finish"| Complete["completedAfter<br/>SeatAgent.emit + refresh · Step"]
+  Complete --> Settle["settleCompleted · Step"]
+  Settle --> Publish["publish · Step<br/>foldM appendPost"]
+  Publish --> Stamper
+  Publish --> Checkpoint["checkpoint · Step"]
+  Checkpoint -->|"RuntimeState + Continue"| Tail
+  Checkpoint -->|"Halt"| Result["retire → SeatResult"]
+  Result -->|"refresh request"| Supervise["refresh supervision"]
+  Supervise -->|"BusState + RefreshState"| Startup
+  Supervise -->|"handoff OPost · postLocal"| Log
 ```
 
 ## Development

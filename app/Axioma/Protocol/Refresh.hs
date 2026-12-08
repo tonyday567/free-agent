@@ -9,6 +9,7 @@ import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel), Step (..))
+import Circuit.Post (OPost (..))
 import Control.Monad (when)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -82,23 +83,24 @@ refreshTopic verbosity = do
       ]
   promptChecks <-
     sequence
-      [ checkV verbosity "no reboot prompts adds no fresh-session content" $
-          rebootHandoff Nothing Nothing "archive facts" == Nothing,
-        checkV verbosity "post-reboot prompt works without a note" $
-          rebootHandoff (Just "read the readme") Nothing "archive facts" == Just "read the readme",
+      [ checkV verbosity "no reboot prompts emit no fresh-session post" $
+          rebootHandoff "seat" Nothing Nothing "archive facts" == [],
+        checkV verbosity "post-reboot prompt is addressed refresh mail" $
+          rebootHandoff "seat" (Just "read the readme") Nothing "archive facts"
+            == [OPost ["refresh"] ["seat"] [] "read the readme"],
         checkV verbosity "pre-reboot note carries archive facts without post instructions" $
-          rebootHandoff Nothing (Just "remember this") "archive facts"
-            == Just "archive facts\n# note from the previous session\nremember this",
+          rebootHandoff "seat" Nothing (Just "remember this") "archive facts"
+            == [OPost ["refresh"] ["seat"] [] "archive facts\n# note from the previous session\nremember this"],
         checkV verbosity "both prompts compose instructions, archive facts, and note" $
-          rebootHandoff (Just "you left a note") (Just "remember this") "archive facts"
-            == Just "you left a note\n\narchive facts\n# note from the previous session\nremember this"
+          rebootHandoff "seat" (Just "you left a note") (Just "remember this") "archive facts"
+            == [OPost ["refresh"] ["seat"] [] "you left a note\n\narchive facts\n# note from the previous session\nremember this"]
       ]
   root <- tempRoot "free-agent-refresh"
   let sessionFile = root </> ".sessions" </> "seat.sid"
   createDirectoryIfMissing True (root </> ".sessions")
   TIO.writeFile sessionFile "old-session\n"
   let bus = writeCursor "seat" 41 defaultBusState
-  note <- preserveForRefresh bus "seat" sessionFile request
+  archiveFacts <- preserveForRefresh bus "seat" sessionFile request
   sessionGone <- not <$> doesFileExist sessionFile
   requestAbsent <- not <$> doesFileExist (root </> ".refresh-seat")
   handoffsAbsent <- not <$> doesDirectoryExist (root </> "handoffs")
@@ -112,11 +114,11 @@ refreshTopic verbosity = do
     sequence
       [ checkV verbosity "accepted refresh archives the old sid without a request file" $
           sessionGone && requestAbsent && "seat.sid.pre-refresh-" `T.isPrefixOf` T.pack archiveName,
-        checkV verbosity "handoff is a returned value rather than a control file" handoffsAbsent,
+        checkV verbosity "handoff leaves no control file" handoffsAbsent,
         checkV verbosity "archived sid preserves the old session" $ T.strip archive == "old-session",
-        checkV verbosity "handoff carries measured tokens and old sid" $ "150000" `T.isInfixOf` note && "old-session" `T.isInfixOf` note,
+        checkV verbosity "archive facts carry measured tokens and old sid" $ "150000" `T.isInfixOf` archiveFacts && "old-session" `T.isInfixOf` archiveFacts,
         checkV verbosity "refresh preserves cursor" $ cursor == 41,
-        checkV verbosity "handoff names no objectives" $ not ("JEV" `T.isInfixOf` note)
+        checkV verbosity "archive facts name no objectives" $ not ("JEV" `T.isInfixOf` archiveFacts)
       ]
   removePathForcibly root
   pure (concat [agentChecks, promptChecks, preservationChecks])

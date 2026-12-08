@@ -294,7 +294,7 @@ decoratePost (Post authors routes identity edges content) =
 renderMail :: [BusPost] -> Text
 renderMail = T.intercalate "\n\n" . map (post . decoratePost)
 
-mailCommit :: K IO (Maybe Text, [BusPost]) Text
+mailCommit :: K IO ((), [BusPost]) Text
 mailCommit = K (pure . renderMail . snd)
 
 carryOnEmit :: K IO () (AfterTurn, [OBusPost])
@@ -316,8 +316,8 @@ hermesSeat cfg = do
       sessionFile = fromMaybe (defaultSessionFile root names) (hcSessionFile cfg)
       framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       backend = hermesBackend (hcModel cfg) (hcProvider cfg) (hcReasoning cfg) (hcYolo cfg) sessionFile
-      promptFor (handoff, storedBatch) =
-        pure (framedPrompt <> fromMaybe "" handoff <> "\n\nUser messages:\n" <> renderMail storedBatch)
+      promptFor ((), storedBatch) =
+        pure (framedPrompt <> "\n\nUser messages:\n" <> renderMail storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
   pure (Seat agentName names root, backend, Channel (K promptFor) carryOnEmit, sessionFile)
@@ -328,7 +328,7 @@ runKimi cfg = do
       agentName = agentNameOf names
       sessionFile = fromMaybe (defaultSessionFile (kcRoot cfg) names) (kcSessionFile cfg)
       backend = kimiBackend (kcModel cfg) (kcProvider cfg) sessionFile
-      promptFor (_, storedBatch) = pure ("\n\nUser messages:\n" <> renderMail storedBatch)
+      promptFor ((), storedBatch) = pure ("\n\nUser messages:\n" <> renderMail storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
   runCliSeat (kcRoot cfg) (Seat agentName names (kcRoot cfg)) backend (Channel (K promptFor) carryOnEmit)
