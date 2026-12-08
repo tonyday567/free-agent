@@ -16,8 +16,7 @@
 module Main (main) where
 
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (Channel), Step (..))
-import Circuit.Post (Post (..))
+import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Post.Bus (BusPost, OBusPost)
 import Control.Monad (forM_)
 import Data.Maybe (fromMaybe)
@@ -49,6 +48,7 @@ import FreeAgent.Cli.Config
     swallowedSeatOption,
   )
 import FreeAgent.Protocol.BusSnapshot (loadBusState, saveBusState)
+import FreeAgent.Protocol.Conversion (busConversion, renderMail)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
     RebootConfig (..),
@@ -285,17 +285,8 @@ agentNameOf (n : _) = n
 defaultSessionFile :: FilePath -> [Text] -> FilePath
 defaultSessionFile root names = root </> ".sessions" </> T.unpack (agentNameOf names) <> ".sid"
 
-decoratePost :: BusPost -> BusPost
-decoratePost (Post authors routes identity edges content) =
-  Post authors routes identity edges decorated
-  where
-    decorated = "[post " <> T.pack (show identity) <> "] " <> T.intercalate "," authors <> ": " <> content
-
-renderMail :: [BusPost] -> Text
-renderMail = T.intercalate "\n\n" . map (post . decoratePost)
-
-mailCommit :: K IO ((), [BusPost]) Text
-mailCommit = K (pure . renderMail . snd)
+mailCommit :: Text -> K IO ((), [BusPost]) Text
+mailCommit agentName = K (pure . commit (busConversion agentName))
 
 carryOnEmit :: K IO () (AfterTurn, [OBusPost])
 carryOnEmit = K (const (pure (CarryOn, [])))
@@ -343,7 +334,7 @@ runDsh cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack (dcDshPatch cfg)
   forM_ (dcDshModelPatch cfg) $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runCliSeat (dcRoot cfg) (Seat agentName names (dcRoot cfg)) backend (Channel mailCommit carryOnEmit)
+  runCliSeat (dcRoot cfg) (Seat agentName names (dcRoot cfg)) backend (Channel (mailCommit agentName) carryOnEmit)
 
 runDshAcp :: DshAcpConfig -> IO ()
 runDshAcp cfg = do
@@ -373,7 +364,7 @@ runDshAcp cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack basePatch
   forM_ modelPatch $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runCliSeat root (Seat agentName names root) backend (Channel mailCommit carryOnEmit)
+  runCliSeat root (Seat agentName names root) backend (Channel (mailCommit agentName) carryOnEmit)
 
 acpTurnMicros :: Int
 acpTurnMicros = 600_000_000
@@ -389,7 +380,7 @@ runAcp cfg = do
           acpTurnMicros
           framedPrompt
   TIO.putStrLn $ "   protocol: acp (" <> T.pack (acAcpCommand cfg) <> ")"
-  runCliSeat (acRoot cfg) (Seat agentName names (acRoot cfg)) backend (Channel mailCommit carryOnEmit)
+  runCliSeat (acRoot cfg) (Seat agentName names (acRoot cfg)) backend (Channel (mailCommit agentName) carryOnEmit)
 
 runLlm :: LlmConfig -> IO ()
 runLlm cfg = do
@@ -411,7 +402,7 @@ runLlm cfg = do
           backend = directHttpBackend bareCfg ""
       TIO.putStrLn $ "   base: " <> baseUrl bareCfg
       TIO.putStrLn $ "   model: " <> model bareCfg
-      runCliSeat (lcRoot cfg) (Seat agentName names (lcRoot cfg)) backend (Channel mailCommit carryOnEmit)
+      runCliSeat (lcRoot cfg) (Seat agentName names (lcRoot cfg)) backend (Channel (mailCommit agentName) carryOnEmit)
 
 runGateway :: GatewayCliConfig -> IO ()
 runGateway cfg = do
@@ -422,7 +413,7 @@ runGateway cfg = do
       gwCfg = defaultGatewayConfig {gwBaseUrl = gcwBaseUrl cfg, gwKeyEnv = gcwKeyEnv cfg, gwCwd = home </> "pit"}
       backend = gatewayBackend gwCfg framedPrompt
   TIO.putStrLn $ "   gateway: " <> gwBaseUrl gwCfg
-  runCliSeat (gcwRoot cfg) (Seat agentName names (gcwRoot cfg)) backend (Channel mailCommit carryOnEmit)
+  runCliSeat (gcwRoot cfg) (Seat agentName names (gcwRoot cfg)) backend (Channel (mailCommit agentName) carryOnEmit)
 
 runCommand :: CommandConfig -> IO ()
 runCommand cfg = do
@@ -439,4 +430,4 @@ runCommand cfg = do
           <> " came after `--`, so it is the command's argv and the seat never saw "
           <> (if length shadowed == 1 then "it." else "them.")
           <> " Put the seat's own flags before --cmd: `--root bus/ --cmd /bin/sh -- -c ...`"
-  runCliSeat (ccRoot cfg) (Seat agentName names (ccRoot cfg)) backend (Channel mailCommit carryOnEmit)
+  runCliSeat (ccRoot cfg) (Seat agentName names (ccRoot cfg)) backend (Channel (mailCommit agentName) carryOnEmit)

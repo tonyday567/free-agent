@@ -80,6 +80,7 @@ import FreeAgent.Protocol.BusState
     writeCursor,
     writeTransaction,
   )
+import FreeAgent.Protocol.Conversion (convertOutput, entryPosts)
 import FreeAgent.Protocol.Heartbeat (clearRetirement, recordPid, writeRetirement)
 import FreeAgent.Protocol.Refresh
   ( RefreshObservation (..),
@@ -444,20 +445,20 @@ attemptDelivery context batch current n sessionChoice = do
   prompt <-
     runK
       (commit (contextSeatAgent context))
-      ((), fmap snd (batchPosts batch))
+      ((), entryPosts (batchPosts batch))
   started <- getCurrentTime
   let (claimed, claimedState) = claimDelivery context batch current
   if not claimed
     then ambiguousBatch context batch current
     else do
-      accepted <- sendSession (contextSession context) (BackendRequest prompt sessionChoice)
+      accepted <- runK (commit (backendAgent sessionChoice)) (contextSession context, prompt)
       case accepted of
         Left err -> environmentFailed context batch (clearActive context claimedState) ("send refused: " <> T.pack (show err))
         Right () -> drainDelivery context batch claimedState n sessionChoice started
 
 drainDelivery :: RuntimeContext -> Batch -> RuntimeState -> Int -> BackendSession -> UTCTime -> IO RuntimeState
 drainDelivery context batch current n sessionChoice started = do
-  event <- nextEvent (contextSession context)
+  (_, event) <- runK (emit (backendAgent sessionChoice)) (contextSession context)
   case event of
     Output output -> do
       next <- fst <$> runK (step (appendOutput context)) (current, output)
@@ -468,7 +469,7 @@ drainDelivery context batch current n sessionChoice started = do
 appendOutput :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) BackendOutput ()
 appendOutput context = Step $ K $ \(current, output) ->
   let agentName = seatName (contextSeat context)
-   in runK (step (appendPost (contextRoot context))) (current, OPost [agentName] [] [] (outputText output))
+   in runK (step (publish (contextRoot context))) (current, convertOutput agentName output)
 
 settleDelivery :: RuntimeContext -> Batch -> RuntimeState -> Int -> BackendSession -> UTCTime -> BackendOutcome -> IO RuntimeState
 settleDelivery context batch current n sessionChoice started outcome = do
@@ -536,7 +537,7 @@ preRebootNote context batch published prompt = do
 leaveNote :: RuntimeContext -> Batch -> RuntimeState -> Text -> IO (RuntimeState, Maybe Text)
 leaveNote context batch current prompt = do
   started <- getCurrentTime
-  accepted <- sendSession (contextSession context) (BackendRequest prompt AutomaticSession)
+  accepted <- runK (commit (backendAgent AutomaticSession)) (contextSession context, prompt)
   case accepted of
     Left err -> do
       report context . RuntimeWarning . T.pack $
@@ -546,7 +547,7 @@ leaveNote context batch current prompt = do
 
 drainNote :: RuntimeContext -> Batch -> RuntimeState -> UTCTime -> [Text] -> IO (RuntimeState, Maybe Text)
 drainNote context batch noteState started chunks = do
-  event <- nextEvent (contextSession context)
+  (_, event) <- runK (emit (backendAgent AutomaticSession)) (contextSession context)
   case event of
     Output output -> do
       next <- fst <$> runK (step (appendOutput context)) (noteState, output)

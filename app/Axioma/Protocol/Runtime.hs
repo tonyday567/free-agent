@@ -8,8 +8,9 @@ where
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (Channel), Step (..))
-import Circuit.Post (OPost (..), from, post, to)
+import Circuit.Channel (Channel (..), Step (..))
+import Circuit.Post (OPost (..), Post (..), from, post, to)
+import Circuit.Post.Bus (BusPost)
 import Control.Concurrent (newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Exception (bracket)
@@ -17,10 +18,11 @@ import Control.Monad (when)
 import Data.Foldable (traverse_)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import FreeAgent.Backend (commandBackend)
+import FreeAgent.Backend (BackendEvent (..), BackendOutcome (..), BackendOutput (..), OutputChannel (..), commandBackend)
 import FreeAgent.Protocol.BusLog (postLocal, readFileStrict, readLogStrict)
 import FreeAgent.Protocol.BusSnapshot (saveBusState)
 import FreeAgent.Protocol.BusState (RefreshPolicy (..), defaultBusState, readActiveBatch, readCursorAll, readTransaction, writeRefreshPolicy)
+import FreeAgent.Protocol.Conversion (busConversion, entryPosts)
 import FreeAgent.Protocol.Refresh (rebootHandoff)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
@@ -41,6 +43,26 @@ import System.Timeout (timeout)
 
 runtimeTopic :: Verbosity -> IO [Bool]
 runtimeTopic verbosity = do
+  let conversion = busConversion "seat"
+      firstPost = Post ["alice"] ["seat"] 0 [] "one" :: BusPost
+      secondPost = Post ["bob", "carol"] ["seat"] 1 [0] "two"
+      channels = [ReplyOutput, ThoughtOutput, DeltaOutput, UsageOutput, StdoutOutput, StderrOutput, RawOutput]
+  promptCheck <-
+    checkV verbosity "bus conversion renders the ordinary multi-post prompt" $
+      commit conversion ((), [firstPost, secondPost])
+        == "[post 0] alice: one\n\n[post 1] bob,carol: two"
+  metadataCheck <-
+    checkV verbosity "entryPosts drops metadata only from the backend path" $
+      entryPosts ([("first metadata", firstPost), ("second metadata", secondPost)] :: [(T.Text, BusPost)]) == [firstPost, secondPost]
+  outputCheck <-
+    checkV verbosity "bus conversion publishes every backend output channel" $
+      all
+        (== (Nothing, [OPost ["seat"] [] [] "text"]))
+        [emit conversion (Output (BackendOutput channel "text")) | channel <- channels]
+  settledCheck <-
+    checkV verbosity "bus conversion exposes a terminal outcome without a post" $
+      emit conversion (Settled (Unavailable "offline")) == (Just (Unavailable "offline"), [])
+
   when (verbosity == Axioms) $ putStrLn "runtime error boundary"
   root <- tempRoot "free-agent-runtime-error"
   let agents =
@@ -171,7 +193,7 @@ runtimeTopic verbosity = do
               _ -> False
         Nothing -> False
   removePathForcibly refreshRoot
-  pure [verdict, deliveryVerdict, refreshVerdict]
+  pure [promptCheck, metadataCheck, outputCheck, settledCheck, verdict, deliveryVerdict, refreshVerdict]
 
 captureStderr :: FilePath -> IO a -> IO (a, T.Text)
 captureStderr root action = do

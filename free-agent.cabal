@@ -61,6 +61,7 @@ library
     FreeAgent.Protocol.BusLog
     FreeAgent.Protocol.BusSnapshot
     FreeAgent.Protocol.BusState
+    FreeAgent.Protocol.Conversion
     FreeAgent.Protocol.Heartbeat
     FreeAgent.Protocol.Refresh
     FreeAgent.Protocol.Runtime
