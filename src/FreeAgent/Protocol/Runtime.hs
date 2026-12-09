@@ -220,12 +220,12 @@ runSeatResult agents root seat backend agent initialBus refreshMachine = do
 runSession :: RuntimeContext -> Session -> BusState -> IO (Either RuntimeError SeatResult)
 runSession context session initialBus = do
   (cursor, initial) <- initialiseRuntime context session initialBus
-  checked <- checkpoint (contextAgents context) initial
+  (checked, ()) <- runK (step (checkpoint (contextAgents context))) (initial, ())
   case runtimeError checked of
     Just err -> pure (Left err)
     Nothing -> do
       final <- tailLog (runtimeLog checked) (seatNames (contextSeat context)) cursor (batchAgent context) checked
-      retired <- checkpoint (contextAgents context) (retireRuntime (contextSeat context) final)
+      (retired, ()) <- runK (step (checkpoint (contextAgents context))) (retireRuntime (contextSeat context) final, ())
       pure (seatResult retired)
 
 initialiseRuntime :: RuntimeContext -> Session -> BusState -> IO (Natural, RuntimeState)
@@ -314,8 +314,10 @@ seatResult retired = case runtimeError retired of
   Just err -> Left err
   Nothing -> Right (SeatResult (runtimeRequested retired) (runtimeNote retired) (runtimeBus retired) (runtimeRefresh retired))
 
-checkpoint :: RuntimeAgents -> RuntimeState -> IO RuntimeState
-checkpoint agents state = checkpointResult state . snd <$> runK (step (runtimeCheckpoint agents)) ((), runtimeBus state)
+checkpoint :: RuntimeAgents -> Step (,) (,) RuntimeState RuntimeState (K IO) () ()
+checkpoint agents = Step $ K $ \(state, ()) -> do
+  saved <- runK (step (runtimeCheckpoint agents)) ((), runtimeBus state)
+  pure (checkpointResult state (snd saved), ())
 
 report :: RuntimeContext -> RuntimeEvent -> IO ()
 report context event = void (runAgent (runtimeReport (contextAgents context)) ((), event))
@@ -331,7 +333,7 @@ batchAgent context =
   Channel
     ( K $ \(state, posts) -> do
         (next, ()) <- runK (step (runBatch context)) (state, posts)
-        checkpoint (contextAgents context) next
+        fst <$> runK (step (checkpoint (contextAgents context))) (next, ())
     )
     (K (\state -> pure (state, runtimeFlow state)))
 
@@ -450,7 +452,7 @@ attemptDelivery context batch current n sessionChoice = do
     Left (TurnRefused err) -> environmentFailed context batch next ("send refused: " <> T.pack (show err))
     Right (TurnResult _ settlement completed) -> case settlement of
       SettlementCompleted -> case completed of
-        Just completion -> completeDelivery context batch next completion
+        Just completion -> fst <$> runK (step (completeDelivery context)) (next, (batch, completion))
         Nothing -> failedBatch context batch next "completed turn missing completion policy"
       SettlementCancelled -> pure next {runtimeFlow = Halt}
       SettlementRetry why -> do
@@ -514,12 +516,13 @@ recordTranscript context batch n outcome started ended =
     agentName = seatName (contextSeat context)
     transcript = root </> ".transcripts" </> T.unpack agentName <> ".jsonl"
 
-completeDelivery :: RuntimeContext -> Batch meta -> RuntimeState -> RuntimeCompletion -> IO RuntimeState
-completeDelivery context batch current (RuntimeCompletion after refreshState) = do
+completeDelivery :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) (Batch meta, RuntimeCompletion) ()
+completeDelivery context = Step $ K $ \(current, (batch, RuntimeCompletion after refreshState)) -> do
   let (completed, stopRequest) = step settleCompleted (current {runtimeRefresh = refreshState}, after)
-  case stopRequest >>= policyPreReboot . requestPolicy of
+  next <- case stopRequest >>= policyPreReboot . requestPolicy of
     Nothing -> pure completed
     Just prompt -> preRebootNote context batch completed prompt
+  pure (next, ())
 
 settleCompleted :: Step (,) (,) RuntimeState RuntimeState (->) AfterTurn (Maybe RefreshRequest)
 settleCompleted = Step $ \(current, after) ->
