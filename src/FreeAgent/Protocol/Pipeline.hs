@@ -7,24 +7,26 @@ module FreeAgent.Protocol.Pipeline
     Batch (..),
     Settlement (..),
     TurnError (..),
+    TurnInput (..),
     TurnResult (..),
     TurnAdapter (..),
+    turnChannel,
     runTurn,
     runPureTurn,
+    pureAdapter,
   )
 where
 
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (..), emit)
-import Circuit.Post (node)
+import Circuit.Channel (Channel (..), Step (..), bodyAsStep, emit)
 import Circuit.Post.Bus (BPost, OBusPost)
 import Control.Monad (foldM)
 import Data.Text (Text)
 import Data.Text qualified as T
 import FreeAgent.Backend (BackendAgent, BackendOutcome (..), BackendSession (..), FailureKind, SendError)
 import FreeAgent.Protocol.Bus (Stamper, StamperError, commitStamper)
-import FreeAgent.Protocol.BusState (BusState, claimActiveBatch, clearActiveBatch, readCursorAll, writeCursor, writeTransaction)
-import FreeAgent.Protocol.Conversion (busConversion, entryPosts)
+import FreeAgent.Protocol.BusState (BusState, claimActiveBatch, clearActiveBatch, writeCursor, writeTransaction)
+import FreeAgent.Protocol.Conversion (busConversion)
 import Numeric.Natural (Natural)
 
 -- | Storage, durable bus state, and the backend session used to interpret them.
@@ -40,6 +42,15 @@ type PurePipeline meta session = Pipeline (Stamper meta) session
 data Batch meta = Batch
   { batchPosts :: [BPost meta],
     batchCursor :: Natural
+  }
+  deriving (Eq, Show)
+
+data TurnInput = TurnInput
+  { inputName :: Text,
+    inputClaim :: [Natural],
+    inputCursor :: Natural,
+    inputPrompt :: Text,
+    inputSession :: BackendSession
   }
   deriving (Eq, Show)
 
@@ -73,63 +84,83 @@ data TurnAdapter m log session completed = TurnAdapter
     turnFinish :: BackendOutcome -> Settlement -> Pipeline log session -> m (Pipeline log session, Maybe completed, [OBusPost])
   }
 
--- | Claim and run one batch. Both storage backends and both session morphisms
--- consume this same conversion, event routing, and settlement implementation.
+-- | Run one turn through its diagonal commit/emit body.
 runTurn ::
   (Monad m) =>
-  Text ->
-  BackendSession ->
-  Batch meta ->
-  Text ->
+  TurnInput ->
   TurnAdapter m log session completed ->
   Pipeline log session ->
   m (Pipeline log session, Either TurnError (TurnResult completed))
-runTurn agentName sessionChoice batch prompt adapter initial =
-  let (claimed, bus) = claimActiveBatch agentName (map (node . snd) (batchPosts batch)) (pipelineBus initial)
-      claimedState = initial {pipelineBus = bus}
-   in if not claimed
-        then pure (initial, Left TurnAmbiguous)
-        else do
-          accepted <- runK (commit (turnBackend adapter)) (pipelineSession claimedState, prompt)
-          case accepted of
-            Left err ->
-              pure
-                ( claimedState {pipelineBus = clearActiveBatch agentName bus},
-                  Left (TurnRefused err)
-                )
-            Right session -> drain claimedState {pipelineSession = session}
-  where
-    conversion = busConversion agentName
+runTurn input adapter initial = do
+  ((final, _), result) <- runK (step (bodyAsStep (turnChannel adapter))) (initial, input)
+  pure (final, result)
 
-    drain state = do
+turnChannel ::
+  (Monad m) =>
+  TurnAdapter m log session completed ->
+  Channel
+    (,)
+    (,)
+    (Pipeline log session)
+    (Pipeline log session, Either TurnError TurnInput)
+    (Pipeline log session, Either TurnError TurnInput)
+    (Pipeline log session, Either TurnError TurnInput)
+    (K m)
+    TurnInput
+    (Either TurnError (TurnResult completed))
+turnChannel adapter = Channel (K start) (K emitTurn)
+  where
+    start (initial, input) =
+      let agentName = inputName input
+          (claimed, bus) = claimActiveBatch agentName (inputClaim input) (pipelineBus initial)
+          claimedState = initial {pipelineBus = bus}
+       in if not claimed
+            then pure (initial, Left TurnAmbiguous)
+            else do
+              accepted <- runK (commit (turnBackend adapter)) (pipelineSession claimedState, inputPrompt input)
+              case accepted of
+                Left err ->
+                  pure
+                    ( claimedState {pipelineBus = clearActiveBatch agentName bus},
+                      Left (TurnRefused err)
+                    )
+                Right session -> pure (claimedState {pipelineSession = session}, Right input)
+
+    emitTurn (state, Left err) = pure ((state, Left err), Left err)
+    emitTurn (state, Right input) = do
+      (final, result) <- drain state input
+      pure ((final, Right input), Right result)
+
+    drain state input = do
       (session, event) <- runK (emit (turnBackend adapter)) (pipelineSession state)
-      let (outcome, open) = emit conversion event
+      let (outcome, open) = emit (busConversion (inputName input)) event
       stored <- turnPublish adapter (pipelineLog state, open)
       let next = state {pipelineLog = stored, pipelineSession = session}
       case outcome of
-        Nothing -> drain next
-        Just result -> settle next result
+        Nothing -> drain next input
+        Just result -> settle next input result
 
-    settle state outcome = do
+    settle state input outcome = do
       turnObserve adapter outcome
-      let settlement = classifySettlement sessionChoice outcome
+      let agentName = inputName input
+          settlement = classifySettlement (inputSession input) outcome
           cleared = state {pipelineBus = clearAfterOutcome agentName outcome (pipelineBus state)}
       case settlement of
-        SettlementCompleted -> finish cleared settlement outcome
-        SettlementTerminal {} -> finish cleared settlement outcome
-        _ -> pure (cleared, Right (TurnResult outcome settlement Nothing))
+        SettlementCompleted -> finish cleared input settlement outcome
+        SettlementTerminal {} -> finish cleared input settlement outcome
+        _ -> pure (cleared, TurnResult outcome settlement Nothing)
 
-    finish state settlement outcome = do
+    finish state input settlement outcome = do
       (finished, completed, extra) <- turnFinish adapter outcome settlement state
-      let settled = finished {pipelineBus = settleBatch agentName batch (pipelineBus finished)}
+      let settled = finished {pipelineBus = settleBatch (inputName input) (inputCursor input) (pipelineBus finished)}
       stored <- turnPublish adapter (pipelineLog settled, extra)
-      pure (settled {pipelineLog = stored}, Right (TurnResult outcome settlement completed))
+      pure (settled {pipelineLog = stored}, TurnResult outcome settlement completed)
 
-settleBatch :: Text -> Batch meta -> BusState -> BusState
-settleBatch agentName batch =
+settleBatch :: Text -> Natural -> BusState -> BusState
+settleBatch agentName cursor =
   clearActiveBatch agentName
-    . writeCursor agentName (batchCursor batch)
-    . writeTransaction agentName (batchCursor batch)
+    . writeCursor agentName cursor
+    . writeTransaction agentName cursor
 
 clearAfterOutcome :: Text -> BackendOutcome -> BusState -> BusState
 clearAfterOutcome agentName outcome bus = case outcome of
@@ -153,33 +184,26 @@ classifySettlement sessionChoice = \case
 outcomeDetail :: FailureKind -> Text -> Text
 outcomeDetail kind why = T.pack (show kind) <> ": " <> why
 
--- | Run the canonical turn with a pure committed log and scripted backend.
+-- | Specialise the canonical turn to pure stamping.
 runPureTurn ::
-  Text ->
+  TurnInput ->
+  TurnAdapter (Either StamperError) (Stamper meta) session completed ->
+  PurePipeline meta session ->
+  Either StamperError (PurePipeline meta session, Either TurnError (TurnResult completed))
+runPureTurn = runTurn
+
+pureAdapter ::
   meta ->
   BackendAgent (->) session ->
-  PurePipeline meta session ->
-  [BPost meta] ->
-  Either StamperError (PurePipeline meta session, Either TurnError (TurnResult ()))
-runPureTurn agentName metadata backend initial inputs =
-  runTurn agentName AutomaticSession batch prompt adapter initial
-  where
-    batch =
-      Batch
-        inputs
-        ( max
-            (readCursorAll (pipelineBus initial) agentName)
-            (maximum (0 : map (succ . node . snd) inputs))
-        )
-    prompt = commit (busConversion agentName) ((), entryPosts inputs)
-    adapter =
-      TurnAdapter
-        { turnBackend = liftBackend backend,
-          turnPublish = publishPure metadata,
-          turnObserve = const (pure ()),
-          turnFinish = \_ settlement state ->
-            pure (state, if settlement == SettlementCompleted then Just () else Nothing, [])
-        }
+  TurnAdapter (Either StamperError) (Stamper meta) session ()
+pureAdapter metadata backend =
+  TurnAdapter
+    { turnBackend = liftBackend backend,
+      turnPublish = publishPure metadata,
+      turnObserve = const (pure ()),
+      turnFinish = \_ settlement state ->
+        pure (state, if settlement == SettlementCompleted then Just () else Nothing, [])
+    }
 
 liftBackend :: (Monad m) => BackendAgent (->) session -> BackendAgent (K m) session
 liftBackend (Channel commitBackend emitBackend) =

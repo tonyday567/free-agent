@@ -26,14 +26,16 @@ import FreeAgent.Protocol.BusSnapshot (saveBusState)
 import FreeAgent.Protocol.BusState (BusState (..), RefreshPolicy (..), claimActiveBatch, defaultBusState, readActiveBatch, readCursorAll, readTransaction, writeRefreshPolicy)
 import FreeAgent.Protocol.Conversion (busConversion, entryPosts)
 import FreeAgent.Protocol.Pipeline
-  ( Batch (..),
-    Pipeline (..),
+  ( Pipeline (..),
     Settlement (..),
     TurnAdapter (..),
     TurnError (..),
+    TurnInput (..),
     TurnResult (..),
+    pureAdapter,
     runPureTurn,
     runTurn,
+    turnChannel,
   )
 import FreeAgent.Protocol.Refresh (rebootHandoff)
 import FreeAgent.Protocol.Runtime
@@ -122,7 +124,13 @@ runtimeTopic verbosity = do
             Output (BackendOutput ThoughtOutput "note"),
             Settled outcome
           ]
-      pureResult = runPureTurn "seat" "generated" scriptedAgent (Pipeline seedLog defaultBusState session) seedEntries
+      input = TurnInput "seat" [node seedPost] 1 (commit conversion ((), entryPosts seedEntries)) AutomaticSession
+      pureResult = runPureTurn input (pureAdapter "generated" scriptedAgent) (Pipeline seedLog defaultBusState session)
+      channel = turnChannel (pureAdapter "generated" scriptedAgent)
+      channelResult = do
+        started <- runK (commit channel) (Pipeline seedLog defaultBusState session, input)
+        finished <- runK (emit channel) started
+        pure (started, finished)
   pipelineCheck <-
     checkV verbosity "a pure backend pipeline records prompts and appends ordered posts with metadata" $
       case pureResult of
@@ -137,6 +145,14 @@ runtimeTopic verbosity = do
             && readTransaction bus "seat" == Just 1
             && readActiveBatch bus "seat" == Nothing
         _ -> False
+  channelCheck <-
+    checkV verbosity "turn channel legs compose through their diagonal state" $
+      case channelResult of
+        Right ((claimed, Right returnedInput), ((finished, Right _), result)) ->
+          returnedInput == input
+            && readActiveBatch (pipelineBus claimed) "seat" == Just [node seedPost]
+            && Right (finished, result) == pureResult
+        _ -> False
   let expectedEntries =
         [ ("seed", seedPost),
           ("green", Post ["seat"] [] 1 [] "🟢")
@@ -146,7 +162,7 @@ runtimeTopic verbosity = do
           { busCursors = Map.singleton "seat" 1,
             busTransactions = Map.singleton "seat" 1
           }
-      greenResult = runPureTurn "seat" "green" greenAgent (Pipeline seedLog defaultBusState False) seedEntries
+      greenResult = runPureTurn input (pureAdapter "green" greenAgent) (Pipeline seedLog defaultBusState False)
   pureSmokeCheck <-
     checkV verbosity "a const green backend produces the complete expected pure log and BusState" $
       case greenResult of
@@ -158,7 +174,7 @@ runtimeTopic verbosity = do
         _ -> False
   refusalCheck <-
     checkV verbosity "a refused send clears its claim without settling the batch" $
-      case runPureTurn "seat" "generated" scriptedAgent (Pipeline seedLog defaultBusState (ScriptedSession [] [])) seedEntries of
+      case runPureTurn input (pureAdapter "generated" scriptedAgent) (Pipeline seedLog defaultBusState (ScriptedSession [] [])) of
         Right (Pipeline _ bus _, Left (TurnRefused SendClosed)) ->
           readCursorAll bus "seat" == 0
             && readTransaction bus "seat" == Nothing
@@ -175,7 +191,7 @@ runtimeTopic verbosity = do
           (Unavailable "offline", SettlementUnavailable "offline", False)
         ]
       checkSettlement (terminal, expected, settled) =
-        case runPureTurn "seat" "generated" scriptedAgent (Pipeline seedLog defaultBusState (ScriptedSession [] [Settled terminal])) seedEntries of
+        case runPureTurn input (pureAdapter "generated" scriptedAgent) (Pipeline seedLog defaultBusState (ScriptedSession [] [Settled terminal])) of
           Right (Pipeline _ bus _, Right (TurnResult _ actual _)) ->
             actual == expected
               && readCursorAll bus "seat" == (if settled then 1 else 0)
@@ -189,7 +205,7 @@ runtimeTopic verbosity = do
       occupiedSession = ScriptedSession [] [Settled outcome]
   occupiedCheck <-
     checkV verbosity "an occupied batch is refused before backend commit" $
-      case runPureTurn "seat" "generated" scriptedAgent (Pipeline seedLog occupiedBus occupiedSession) seedEntries of
+      case runPureTurn input (pureAdapter "generated" scriptedAgent) (Pipeline seedLog occupiedBus occupiedSession) of
         Right (Pipeline _ bus finished, Left TurnAmbiguous) ->
           claimed && bus == occupiedBus && scriptedPrompts finished == [] && scriptedEvents finished == [Settled outcome]
         _ -> False
@@ -198,9 +214,7 @@ runtimeTopic verbosity = do
   TIO.writeFile (equivalenceRoot </> "log.jsonl") ""
   _ <- postLocal equivalenceRoot (OPost ["probe"] ["seat"] [] "question")
   initialShared <- initialiseSharedLog equivalenceRoot
-  let batch = Batch seedEntries 1
-      prompt = commit conversion ((), entryPosts seedEntries)
-      ioAdapter =
+  let ioAdapter =
         TurnAdapter
           { turnBackend = scriptedAgentIO,
             turnPublish = \(shared, posts) ->
@@ -210,7 +224,7 @@ runtimeTopic verbosity = do
               pure (state, if settlement == SettlementCompleted then Just () else Nothing, [])
           }
   (Pipeline _ ioBus ioSession, ioResult) <-
-    runTurn "seat" AutomaticSession batch prompt ioAdapter (Pipeline initialShared defaultBusState session)
+    runTurn input ioAdapter (Pipeline initialShared defaultBusState session)
   storedEquivalence <- readLogStrict (equivalenceRoot </> "log.jsonl")
   equivalenceCheck <-
     checkV verbosity "pure and JSONL adapters observe the same canonical turn" $
@@ -354,7 +368,7 @@ runtimeTopic verbosity = do
               _ -> False
         Nothing -> False
   removePathForcibly refreshRoot
-  pure [promptCheck, metadataCheck, outputCheck, settledCheck, pipelineCheck, pureSmokeCheck, refusalCheck, settlementCheck, occupiedCheck, equivalenceCheck, verdict, deliveryVerdict, refreshVerdict]
+  pure [promptCheck, metadataCheck, outputCheck, settledCheck, pipelineCheck, channelCheck, pureSmokeCheck, refusalCheck, settlementCheck, occupiedCheck, equivalenceCheck, verdict, deliveryVerdict, refreshVerdict]
 
 captureStderr :: FilePath -> IO a -> IO (a, T.Text)
 captureStderr root action = do

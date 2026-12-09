@@ -87,6 +87,7 @@ import FreeAgent.Protocol.Pipeline
     Settlement (..),
     TurnAdapter (..),
     TurnError (..),
+    TurnInput (..),
     TurnResult (..),
     runTurn,
   )
@@ -441,8 +442,9 @@ attemptDelivery context batch current n sessionChoice = do
       ((), entryPosts (batchPosts batch))
   started <- getCurrentTime
   let agentName = seatName (contextSeat context)
+      input = TurnInput agentName (batchIds batch) (batchCursor batch) prompt sessionChoice
       adapter = deliveryAdapter context batch current n started sessionChoice
-  (pipeline, result) <- runTurn agentName sessionChoice batch prompt adapter (runtimePipeline current)
+  (pipeline, result) <- runTurn input adapter (runtimePipeline current)
   let next = current {runtimePipeline = pipeline}
   case result of
     Left TurnAmbiguous -> ambiguousBatch context batch next
