@@ -16,13 +16,14 @@ import Control.Concurrent.Async (link, withAsync)
 import Control.Exception (bracket)
 import Control.Monad (when)
 import Data.Foldable (traverse_)
+import Data.Map qualified as Map
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import FreeAgent.Backend (BackendAgent, BackendEvent (..), BackendEvidence (..), BackendOutcome (..), BackendOutput (..), BackendSession (..), FailureKind (..), OutputChannel (..), SendError (..), commandBackend)
 import FreeAgent.Protocol.Bus (fromCommitted, stamperPosts)
 import FreeAgent.Protocol.BusLog (commitShared, initialiseSharedLog, postLocal, readFileStrict, readLogStrict)
 import FreeAgent.Protocol.BusSnapshot (saveBusState)
-import FreeAgent.Protocol.BusState (RefreshPolicy (..), claimActiveBatch, defaultBusState, readActiveBatch, readCursorAll, readTransaction, writeRefreshPolicy)
+import FreeAgent.Protocol.BusState (BusState (..), RefreshPolicy (..), claimActiveBatch, defaultBusState, readActiveBatch, readCursorAll, readTransaction, writeRefreshPolicy)
 import FreeAgent.Protocol.Conversion (busConversion, entryPosts)
 import FreeAgent.Protocol.Pipeline
   ( Batch (..),
@@ -78,6 +79,16 @@ scriptedAgentIO =
     (K (pure . commit scriptedAgent))
     (K (pure . emit scriptedAgent))
 
+greenAgent :: BackendAgent (->) Bool
+greenAgent =
+  Channel
+    (\(emitted, _) -> Right emitted)
+    ( \emitted ->
+        if emitted
+          then (True, Settled (Completed (BackendEvidence Nothing Nothing "" Nothing Nothing Nothing)))
+          else (True, Output (BackendOutput ReplyOutput "🟢"))
+    )
+
 runtimeTopic :: Verbosity -> IO [Bool]
 runtimeTopic verbosity = do
   let conversion = busConversion "seat"
@@ -125,6 +136,25 @@ runtimeTopic verbosity = do
             && readCursorAll bus "seat" == 1
             && readTransaction bus "seat" == Just 1
             && readActiveBatch bus "seat" == Nothing
+        _ -> False
+  let expectedEntries =
+        [ ("seed", seedPost),
+          ("green", Post ["seat"] [] 1 [] "🟢")
+        ]
+      expectedBus =
+        defaultBusState
+          { busCursors = Map.singleton "seat" 1,
+            busTransactions = Map.singleton "seat" 1
+          }
+      greenResult = runPureTurn "seat" "green" greenAgent (Pipeline seedLog defaultBusState False) seedEntries
+  pureSmokeCheck <-
+    checkV verbosity "a const green backend produces the complete expected pure log and BusState" $
+      case greenResult of
+        Right (Pipeline stored bus emitted, Right (TurnResult observed SettlementCompleted (Just ()))) ->
+          stamperPosts stored == expectedEntries
+            && bus == expectedBus
+            && observed == outcome
+            && emitted
         _ -> False
   refusalCheck <-
     checkV verbosity "a refused send clears its claim without settling the batch" $
@@ -324,7 +354,7 @@ runtimeTopic verbosity = do
               _ -> False
         Nothing -> False
   removePathForcibly refreshRoot
-  pure [promptCheck, metadataCheck, outputCheck, settledCheck, pipelineCheck, refusalCheck, settlementCheck, occupiedCheck, equivalenceCheck, verdict, deliveryVerdict, refreshVerdict]
+  pure [promptCheck, metadataCheck, outputCheck, settledCheck, pipelineCheck, pureSmokeCheck, refusalCheck, settlementCheck, occupiedCheck, equivalenceCheck, verdict, deliveryVerdict, refreshVerdict]
 
 captureStderr :: FilePath -> IO a -> IO (a, T.Text)
 captureStderr root action = do
