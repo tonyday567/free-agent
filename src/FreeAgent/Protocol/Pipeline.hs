@@ -79,7 +79,7 @@ data TurnResult completed = TurnResult
 -- completed or terminal settlement and can supply posts to publish afterwards.
 data TurnAdapter m log session completed = TurnAdapter
   { turnBackend :: BackendAgent (K m) session,
-    turnPublish :: (log, [OBusPost]) -> m log,
+    turnPublish :: Step (,) (,) log log (K m) [OBusPost] (),
     turnObserve :: BackendOutcome -> m (),
     turnFinish :: BackendOutcome -> Settlement -> Pipeline log session -> m (Pipeline log session, Maybe completed, [OBusPost])
   }
@@ -134,7 +134,7 @@ turnChannel adapter = Channel (K start) (K emitTurn)
     drain state input = do
       (session, event) <- runK (emit (turnBackend adapter)) (pipelineSession state)
       let (outcome, open) = emit (busConversion (inputName input)) event
-      stored <- turnPublish adapter (pipelineLog state, open)
+      (stored, ()) <- runK (step (turnPublish adapter)) (pipelineLog state, open)
       let next = state {pipelineLog = stored, pipelineSession = session}
       case outcome of
         Nothing -> drain next input
@@ -153,7 +153,7 @@ turnChannel adapter = Channel (K start) (K emitTurn)
     finish state input settlement outcome = do
       (finished, completed, extra) <- turnFinish adapter outcome settlement state
       let settled = finished {pipelineBus = settleBatch (inputName input) (inputCursor input) (pipelineBus finished)}
-      stored <- turnPublish adapter (pipelineLog settled, extra)
+      (stored, ()) <- runK (step (turnPublish adapter)) (pipelineLog settled, extra)
       pure (settled {pipelineLog = stored}, TurnResult outcome settlement completed)
 
 settleBatch :: Text -> Natural -> BusState -> BusState
@@ -211,6 +211,6 @@ liftBackend (Channel commitBackend emitBackend) =
     (K (pure . commitBackend))
     (K (pure . emitBackend))
 
-publishPure :: meta -> (Stamper meta, [OBusPost]) -> Either StamperError (Stamper meta)
-publishPure metadata (state, open) =
-  foldM (\current post -> fst <$> commitStamper metadata (current, post)) state open
+publishPure :: meta -> Step (,) (,) (Stamper meta) (Stamper meta) (K (Either StamperError)) [OBusPost] ()
+publishPure metadata = Step $ K $ \(state, open) ->
+  (,()) <$> foldM (\current post -> fst <$> commitStamper metadata (current, post)) state open

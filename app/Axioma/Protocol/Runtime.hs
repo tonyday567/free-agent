@@ -217,8 +217,9 @@ runtimeTopic verbosity = do
   let ioAdapter =
         TurnAdapter
           { turnBackend = scriptedAgentIO,
-            turnPublish = \(shared, posts) ->
-              shared <$ traverse_ (commitShared shared) posts,
+            turnPublish =
+              Step $ K $ \(shared, posts) ->
+                (shared, ()) <$ traverse_ (commitShared shared) posts,
             turnObserve = const (pure ()),
             turnFinish = \_ settlement state ->
               pure (state, if settlement == SettlementCompleted then Just () else Nothing, [])

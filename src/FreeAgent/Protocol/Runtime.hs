@@ -341,7 +341,7 @@ appendPost = Step $ K $ \(state, open) -> do
 
 publish :: Step (,) (,) RuntimeState RuntimeState (K IO) [OBusPost] ()
 publish = Step $ K $ \(state, posts) -> do
-  _ <- publishLog (runtimeLog state, posts)
+  _ <- runK (step publishLog) (runtimeLog state, posts)
   pure (state, ())
 
 runBatch :: RuntimeContext -> RuntimeState -> [BPost'] -> IO RuntimeState
@@ -472,8 +472,9 @@ deliveryAdapter context batch current n started sessionChoice =
       turnFinish = finishDelivery context batch current n started
     }
 
-publishLog :: (SharedLog, [OBusPost]) -> IO SharedLog
-publishLog (shared, posts) = shared <$ traverse_ (commitShared shared) posts
+publishLog :: Step (,) (,) SharedLog SharedLog (K IO) [OBusPost] ()
+publishLog = Step $ K $ \(shared, posts) ->
+  (shared, ()) <$ traverse_ (commitShared shared) posts
 
 observeDelivery :: RuntimeContext -> Batch meta -> Int -> UTCTime -> BackendOutcome -> IO ()
 observeDelivery context batch n started outcome = case outcome of
