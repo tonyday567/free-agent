@@ -26,7 +26,9 @@ import FreeAgent.Protocol.BusSnapshot (saveBusState)
 import FreeAgent.Protocol.BusState (BusState (..), RefreshPolicy (..), claimActiveBatch, defaultBusState, readActiveBatch, readCursorAll, readTransaction, writeRefreshPolicy)
 import FreeAgent.Protocol.Conversion (busConversion, entryPosts)
 import FreeAgent.Protocol.Pipeline
-  ( Pipeline (..),
+  ( Batch (..),
+    BatchSelection (..),
+    Pipeline (..),
     Settlement (..),
     TurnAdapter (..),
     TurnError (..),
@@ -35,6 +37,7 @@ import FreeAgent.Protocol.Pipeline
     pureAdapter,
     runPureTurn,
     runTurn,
+    selectBatch,
     turnChannel,
   )
 import FreeAgent.Protocol.Refresh (rebootHandoff)
@@ -112,6 +115,20 @@ runtimeTopic verbosity = do
   settledCheck <-
     checkV verbosity "bus conversion exposes a terminal outcome without a post" $
       emit conversion (Settled (Unavailable "offline")) == (Just (Unavailable "offline"), [])
+
+  let thirdPost = Post ["carol"] ["seat"] 2 [] "three"
+      selfPost = Post ["seat"] ["seat"] 3 [] "self"
+      selectionPosts = [("first", firstPost), ("third", thirdPost), ("self", selfPost)] :: [(T.Text, BusPost)]
+      selectionState = defaultBusState
+      occupiedState = defaultBusState {busCursors = Map.singleton "seat" 7}
+  selectionCheck <-
+    checkV verbosity "batch selection excludes self-posts and advances past the examined tail" $
+      step (selectBatch "seat") (selectionState, selectionPosts)
+        == (selectionState, DeliverBatch (Batch [("first", firstPost), ("third", thirdPost)] 4))
+  skipCheck <-
+    checkV verbosity "batch selection skips self-only mail without rewinding an occupied cursor" $
+      step (selectBatch "seat") (occupiedState, [("self", selfPost)] :: [(T.Text, BusPost)])
+        == (occupiedState, SkipBatch 7)
 
   let outcome = Completed (BackendEvidence Nothing Nothing "" Nothing Nothing Nothing)
       seedPost = Post ["probe"] ["seat"] 0 [] "question" :: BusPost
@@ -369,7 +386,7 @@ runtimeTopic verbosity = do
               _ -> False
         Nothing -> False
   removePathForcibly refreshRoot
-  pure [promptCheck, metadataCheck, outputCheck, settledCheck, pipelineCheck, channelCheck, pureSmokeCheck, refusalCheck, settlementCheck, occupiedCheck, equivalenceCheck, verdict, deliveryVerdict, refreshVerdict]
+  pure [promptCheck, metadataCheck, outputCheck, settledCheck, selectionCheck, skipCheck, pipelineCheck, channelCheck, pureSmokeCheck, refusalCheck, settlementCheck, occupiedCheck, equivalenceCheck, verdict, deliveryVerdict, refreshVerdict]
 
 captureStderr :: FilePath -> IO a -> IO (a, T.Text)
 captureStderr root action = do

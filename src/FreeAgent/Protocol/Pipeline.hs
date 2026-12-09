@@ -5,6 +5,7 @@ module FreeAgent.Protocol.Pipeline
   ( Pipeline (..),
     PurePipeline,
     Batch (..),
+    BatchSelection (..),
     Settlement (..),
     TurnError (..),
     TurnInput (..),
@@ -14,18 +15,20 @@ module FreeAgent.Protocol.Pipeline
     runTurn,
     runPureTurn,
     pureAdapter,
+    selectBatch,
   )
 where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..), bodyAsStep, emit)
+import Circuit.Post (Post (..))
 import Circuit.Post.Bus (BPost, OBusPost)
 import Control.Monad (foldM)
 import Data.Text (Text)
 import Data.Text qualified as T
 import FreeAgent.Backend (BackendAgent, BackendOutcome (..), BackendSession (..), FailureKind, SendError)
 import FreeAgent.Protocol.Bus (Stamper, StamperError, commitStamper)
-import FreeAgent.Protocol.BusState (BusState, claimActiveBatch, clearActiveBatch, writeCursor, writeTransaction)
+import FreeAgent.Protocol.BusState (BusState, claimActiveBatch, clearActiveBatch, readCursorAll, writeCursor, writeTransaction)
 import FreeAgent.Protocol.Conversion (busConversion)
 import Numeric.Natural (Natural)
 
@@ -44,6 +47,16 @@ data Batch meta = Batch
     batchCursor :: Natural
   }
   deriving (Eq, Show)
+
+data BatchSelection meta = SkipBatch Natural | DeliverBatch (Batch meta)
+  deriving (Eq, Show)
+
+selectBatch :: Text -> Step (,) (,) BusState BusState (->) [BPost meta] (BatchSelection meta)
+selectBatch agentName = Step $ \(bus, ordinary) ->
+  let deliverable = filter (notElem agentName . from . snd) ordinary
+      cursor = max (readCursorAll bus agentName) (node (snd (last ordinary)) + 1)
+      selection = if null deliverable then SkipBatch cursor else DeliverBatch (Batch deliverable cursor)
+   in (bus, selection)
 
 data TurnInput = TurnInput
   { inputName :: Text,

@@ -49,7 +49,7 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel, commit, emit), Step (..))
 import Circuit.Post (OPost (..), Post (..))
-import Circuit.Post.Bus (BPost, BPost', BusPost, OBusPost)
+import Circuit.Post.Bus (BPost', BusPost, OBusPost)
 import Control.Exception (bracket)
 import Control.Monad (void)
 import Data.Foldable (traverse_)
@@ -70,7 +70,6 @@ import FreeAgent.Protocol.BusState
   ( BusState,
     readActiveBatch,
     readCursor,
-    readCursorAll,
     readCursorMaybe,
     readRefreshPolicy,
     readTransaction,
@@ -83,6 +82,7 @@ import FreeAgent.Protocol.Conversion (convertOutput, entryPosts)
 import FreeAgent.Protocol.Heartbeat (clearRetirement, recordPid, writeRetirement)
 import FreeAgent.Protocol.Pipeline
   ( Batch (..),
+    BatchSelection (..),
     Pipeline (..),
     Settlement (..),
     TurnAdapter (..),
@@ -90,6 +90,7 @@ import FreeAgent.Protocol.Pipeline
     TurnInput (..),
     TurnResult (..),
     runTurn,
+    selectBatch,
   )
 import FreeAgent.Protocol.Refresh
   ( RefreshObservation (..),
@@ -200,9 +201,6 @@ data RuntimeContext = RuntimeContext
     contextRefreshMachine :: Maybe RefreshMachine
   }
   deriving (Generic)
-
-data BatchSelection meta = SkipBatch Natural | DeliverBatch (Batch meta)
-  deriving (Eq, Show, Generic)
 
 runSeat :: RuntimeAgents -> Either Text BusState -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
 runSeat agents loaded seat backend agent = do
@@ -331,7 +329,10 @@ checkpointResult state saved = case (runtimeError state, saved) of
 batchAgent :: RuntimeContext -> Agent (K IO) RuntimeState [BPost'] Flow
 batchAgent context =
   Channel
-    (K (\(state, posts) -> runBatch context state posts >>= checkpoint (contextAgents context)))
+    ( K $ \(state, posts) -> do
+        (next, ()) <- runK (step (runBatch context)) (state, posts)
+        checkpoint (contextAgents context) next
+    )
     (K (\state -> pure (state, runtimeFlow state)))
 
 appendPost :: Step (,) (,) RuntimeState RuntimeState (K IO) OBusPost ()
@@ -344,19 +345,17 @@ publish = Step $ K $ \(state, posts) -> do
   _ <- runK (step publishLog) (runtimeLog state, posts)
   pure (state, ())
 
-runBatch :: RuntimeContext -> RuntimeState -> [BPost'] -> IO RuntimeState
-runBatch _ state [] = pure state {runtimeFlow = Continue}
-runBatch context state ordinary = case selectBatch agentName (runtimeBus state) ordinary of
-  SkipBatch cursor -> pure $ overRuntimeBus (writeCursor agentName cursor) state {runtimeFlow = Continue}
-  DeliverBatch batch -> deliverBatch context batch state
-  where
-    agentName = seatName (contextSeat context)
-
-selectBatch :: Text -> BusState -> [BPost meta] -> BatchSelection meta
-selectBatch agentName bus ordinary =
-  let deliverable = filter (notElem agentName . from . snd) ordinary
-      cursor = max (readCursorAll bus agentName) (node (snd (last ordinary)) + 1)
-   in if null deliverable then SkipBatch cursor else DeliverBatch (Batch deliverable cursor)
+runBatch :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) [BPost'] ()
+runBatch context = Step $ K $ \(state, posts) ->
+  case posts of
+    [] -> pure (state {runtimeFlow = Continue}, ())
+    ordinary -> do
+      let agentName = seatName (contextSeat context)
+          (selectedBus, selection) = step (selectBatch agentName) (runtimeBus state, ordinary)
+      next <- case selection of
+        SkipBatch cursor -> pure $ overRuntimeBus (const (writeCursor agentName cursor selectedBus)) state {runtimeFlow = Continue}
+        DeliverBatch batch -> deliverBatch context batch state
+      pure (next, ())
 
 deliverBatch :: RuntimeContext -> Batch meta -> RuntimeState -> IO RuntimeState
 deliverBatch context batch state = do
