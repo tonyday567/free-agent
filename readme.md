@@ -124,52 +124,33 @@ Main modules:
 
 ### Runtime composition
 
-`Stamper meta` holds exact `[BPost meta]` entries beside their graph index. `commitStamper` is the only transition that allocates identity, checks ancestry, and attaches metadata. `publishPure` uses it directly; `commitShared` adds file locking, clock, JSONL append, and follower notification. The file append offset belongs to storage, not to followers. Every `tailLog` has an independent read pointer, and queries over committed history do not consume it. `Pipeline log session` threads that log, durable bus state, and the backend session through the canonical `runTurn`. Every `Output` is published before the next backend emit; completed and terminal batches retain their settlement and publication order.
+`runPureTurn` and production `attemptDelivery` call the same `runTurn`; their `TurnAdapter` arguments supply pure and `IO` interpretations without separate turn semantics. `tailLog` supplies `[BPost']` to `batchAgent`, which is `runBatch` followed by `checkpoint`. `selectBatch` produces `SkipBatch` or `DeliverBatch (Batch meta)`; it does not create a second batching protocol. `commitStamper` remains the shared open-to-committed transition. The chart covers one delivered turn and its log feedback. Retry, recovery, refresh supervision, and outcome-specific policy stay outside this view.
 
 ```mermaid
 flowchart TB
-  Producers["backend Output · notices · completion<br/>pre-reboot · refresh · CLI"] -->|"OBusPost"| Gateway["publishPure / commitShared<br/>one commitStamper transition"]
-  Gateway -->|"BPost meta"| Shared["committed entries + graph index<br/>Stamper meta / SharedLog"]
-  Gateway -->|"file arrangement"| Store["log.jsonl append"]
-  Store -. "external writer wake + syncStamper" .-> Shared
-  Shared -->|"arbitrary non-consuming queries"| Query["filter / readSince<br/>[BPost meta]"]
-  Shared -->|"committed entries at follower pointer"| Tail["tailLog<br/>independent cursor"]
-  Startup["startup · Step"] --> Tail
-  Tail -->|"addressed Batch meta"| Prompt["entryPosts<br/>SeatAgent.commit"]
-  Prompt -->|"prompt Text"| Claim
-  Claim -->|"commit prompt"| Backend["BackendAgent<br/>K IO / pure"]
-  Backend -->|"BackendEvent"| Convert
+  Pure["runPureTurn<br/>TurnAdapter (Either StamperError)"] -->|"PurePipeline meta session"| Turn["runTurn<br/>claimActiveBatch → turnBackend → busConversion.emit<br/>turnPublish → turnObserve → classifySettlement<br/>turnFinish → settleBatch"]
+  Shared["SharedLog"] --> Tail["tailLog"]
+  Tail -->|"[BPost']"| Batch["runBatch<br/>selectBatch"]
+  Batch -->|"DeliverBatch (Batch meta)"| Delivery["deliverBatch → attemptDelivery<br/>TurnAdapter IO"]
+  Delivery -->|"Pipeline SharedLog Session"| Turn
+  Turn -->|"[OBusPost]"| Publish["turnPublish"]
+  Publish -->|"publishPure"| Stamp["commitStamper"]
+  Stamp -->|"BPost meta"| PureLog["Stamper meta"]
+  Publish --> Commit["commitShared<br/>commitFile + commitStamper"]
+  Commit -->|"BPost'"| Shared
+  Commit --> File["log.jsonl"]
+  File -. "syncShared" .-> Shared
+  Turn -->|"TurnResult RuntimeCompletion"| Complete["completeDelivery<br/>settleCompleted"]
+  Complete --> Checkpoint["checkpoint"]
+  Batch -->|"SkipBatch"| Checkpoint
+  Checkpoint -->|"RuntimeState"| Tail
 
-  subgraph Canonical["runTurn · canonical pipeline"]
-    Claim["claimActiveBatch"]
-    Convert["busConversion.emit"]
-    Route{"Settlement"}
-    Settle["settleBatch<br/>cursor + transaction"]
+  subgraph BatchAgent["batchAgent"]
+    Batch
+    Delivery
+    Complete
+    Checkpoint
   end
-
-  Convert -->|"Output<br/>publish before next emit"| PublishOutput["turnPublish"]
-  PublishOutput --> Gateway
-  PublishOutput -->|"next emit"| Backend
-  Convert -->|"Settled"| Route
-  Route -->|"Completed"| Complete["turnFinish<br/>SeatAgent.emit + refresh"]
-  Route -->|"Ceiling / Exhausted"| Notice["terminalNotice"]
-  Route -->|"retry / failure / unavailable"| Policy["Runtime outcome policy"]
-  Claim -->|"refused / ambiguous"| Policy
-  Complete -->|"AfterTurn + extra OBusPost"| Settle
-  Notice -->|"notice before settlement"| Settle
-  Notice -->|"OBusPost"| Gateway
-  Settle -->|"Completed: publish extras"| PublishExtra["turnPublish"]
-  Settle -->|"Terminal"| Checkpoint["checkpoint · Step"]
-  PublishExtra --> Gateway
-  PublishExtra --> After["settleCompleted · Step<br/>Flow + refresh request"]
-  After --> Checkpoint
-  Policy -->|"FreshSession retry"| Prompt
-  Policy -->|"halt / continue"| Checkpoint
-  Checkpoint -->|"RuntimeState + Continue"| Tail
-  Checkpoint -->|"Halt"| Result["retire → SeatResult"]
-  Result -->|"refresh request"| Supervise["refresh supervision"]
-  Supervise -->|"BusState + RefreshState"| Startup
-  Supervise -->|"handoff OBusPost · postLocal"| Gateway
 ```
 
 Rendered copy: [runtime.svg](runtime.svg).
