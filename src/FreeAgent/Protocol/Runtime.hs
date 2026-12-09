@@ -356,16 +356,18 @@ runBatch context = Step $ K $ \(state, posts) ->
           (selectedBus, selection) = step (selectBatch agentName) (runtimeBus state, ordinary)
       next <- case selection of
         SkipBatch cursor -> pure $ overRuntimeBus (const (writeCursor agentName cursor selectedBus)) state {runtimeFlow = Continue}
-        DeliverBatch batch -> deliverBatch context batch state
+        DeliverBatch batch -> fst <$> runK (step (deliverBatch context)) (state, batch)
       pure (next, ())
 
-deliverBatch :: RuntimeContext -> Batch meta -> RuntimeState -> IO RuntimeState
-deliverBatch context batch state = do
+deliverBatch :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) (Batch meta) ()
+deliverBatch context = Step $ K $ \(state, batch) -> do
   let agentName = seatName (contextSeat context)
   prior <- readBatchFootprint (runtimeLog state) (runtimeBus state) agentName (batchIds batch)
   if footprintAmbiguous prior
-    then ambiguousBatch context batch state
-    else attemptDelivery context batch state 1 AutomaticSession
+    then do
+      next <- ambiguousBatch context batch state
+      pure (next, ())
+    else runK (step (attemptDelivery context)) (state, (batch, 1, AutomaticSession))
 
 batchIds :: Batch meta -> [Natural]
 batchIds = map (node . snd) . batchPosts
@@ -435,8 +437,8 @@ applyRefreshObservation agentName completed@(after, posts) = \case
 
 data RuntimeCompletion = RuntimeCompletion AfterTurn (Maybe RefreshState)
 
-attemptDelivery :: RuntimeContext -> Batch meta -> RuntimeState -> Int -> BackendSession -> IO RuntimeState
-attemptDelivery context batch current n sessionChoice = do
+attemptDelivery :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) (Batch meta, Int, BackendSession) ()
+attemptDelivery context = Step $ K $ \(current, (batch, n, sessionChoice)) -> do
   prompt <-
     runK
       (commit (contextSeatAgent context))
@@ -447,7 +449,7 @@ attemptDelivery context batch current n sessionChoice = do
       adapter = deliveryAdapter context batch current n started sessionChoice
   (pipeline, result) <- runTurn input adapter (runtimePipeline current)
   let next = current {runtimePipeline = pipeline}
-  case result of
+  final <- case result of
     Left TurnAmbiguous -> ambiguousBatch context batch next
     Left (TurnRefused err) -> environmentFailed context batch next ("send refused: " <> T.pack (show err))
     Right (TurnResult _ settlement completed) -> case settlement of
@@ -458,11 +460,12 @@ attemptDelivery context batch current n sessionChoice = do
       SettlementRetry why -> do
         report context . RuntimeWarning $
           "🟡 " <> agentName <> " stale session on posts " <> batchIdText batch <> "; one explicit fresh attempt: " <> T.take 200 why
-        attemptDelivery context batch next (n + 1) FreshSession
+        fst <$> runK (step (attemptDelivery context)) (next, (batch, n + 1, FreshSession))
       SettlementFailed why -> failedBatch context batch next why
       SettlementTerminal {} -> pure next {runtimeFlow = Continue}
       SettlementInterrupted why -> interruptedBatch context batch next why
       SettlementUnavailable why -> environmentFailed context batch next why
+  pure (final, ())
 
 deliveryAdapter :: RuntimeContext -> Batch meta -> RuntimeState -> Int -> UTCTime -> BackendSession -> TurnAdapter IO SharedLog Session RuntimeCompletion
 deliveryAdapter context batch current n started sessionChoice =
