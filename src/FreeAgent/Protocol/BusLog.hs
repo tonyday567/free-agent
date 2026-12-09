@@ -1,26 +1,32 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Concrete JSONL file runner for pure post computations. Appends hold the
--- cross-process lock while reconciling bytes, assigning time and stamps, and
--- writing the encoded row. Closing a handle is not an fsync or durability claim.
+-- | Shared committed-log state and its JSONL effect. One stamping transition
+-- closes open posts for pure and file-backed arrangements. Followers observe
+-- the committed entries and have read pointers independent of the append offset.
 module FreeAgent.Protocol.BusLog
-  ( postLocal,
+  ( SharedLog,
+    postLocal,
     initialiseStamper,
-    stamperBody,
+    initialiseSharedLog,
+    commitShared,
+    syncShared,
+    readSharedLog,
+    sharedTip,
+    sharedPath,
+    sharedSnapshot,
+    logChanged,
     readLogStrict,
     readFileStrict,
     withBusFiles,
-    withLogRead,
-    touchLog,
   )
 where
 
-import Circuit.Category (K (..))
-import Circuit.Channel (Body, Channel (..))
-import Circuit.Parser.Framing (RowError (..))
+import Circuit.Parser.Framing (RowError (..), encodeRow)
+import Circuit.Post (nextStamp)
 import Circuit.Post.Bus (BPost', OBusPost)
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.MVar (MVar, newMVar, withMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar, withMVar)
+import Control.Concurrent.STM (STM, TVar, atomically, check, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (unless, when)
 import Data.ByteString qualified as BS
 import Data.Text (Text)
@@ -28,40 +34,92 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime (..), getCurrentTime)
 import FreeAgent.Protocol.Bus
+import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
 import System.FilePath ((<.>), (</>))
-import System.IO (Handle, IOMode (AppendMode, ReadMode), SeekMode (AbsoluteSeek), hFileSize, hSeek, withFile)
+import System.IO (IOMode (AppendMode, ReadMode), SeekMode (AbsoluteSeek), hFileSize, hSeek, withFile)
 import System.IO.Unsafe (unsafePerformIO)
+
+data SharedLog = SharedLog
+  { sharedRoot :: FilePath,
+    sharedState :: MVar (Stamper UTCTime),
+    sharedVersion :: TVar Natural
+  }
 
 postLocal :: FilePath -> OBusPost -> IO BPost'
 postLocal root open = do
-  state <- initialiseStamper root
-  snd <$> commitFile root (state, open)
+  shared <- initialiseSharedLog root
+  commitShared shared open
 
-initialiseStamper :: FilePath -> IO Stamper
+initialiseStamper :: FilePath -> IO (Stamper UTCTime)
 initialiseStamper root = withStamperLock root $ \path -> do
   bytes <- BS.readFile path
   either (stamperError path) pure (loadStamper bytes)
 
-stamperBody :: FilePath -> Body (,) (,) Stamper Stamper (K IO) OBusPost WireGraph
-stamperBody root = Channel (K (fmap fst . commitFile root)) (K (refreshStamper root))
+initialiseSharedLog :: FilePath -> IO SharedLog
+initialiseSharedLog root = do
+  state <- initialiseStamper root
+  stateVar <- newMVar state
+  version <- newTVarIO 0
+  pure (SharedLog root stateVar version)
 
-refreshStamper :: FilePath -> Stamper -> IO (Stamper, WireGraph)
-refreshStamper root state = withStamperLock root $ \path -> do
-  refreshed <- syncLocked path state
-  pure (refreshed, stamperGraph refreshed)
+commitShared :: SharedLog -> OBusPost -> IO BPost'
+commitShared shared open =
+  modifyMVar (sharedState shared) $ \state -> do
+    (next, stored) <- commitFile (sharedRoot shared) (state, open)
+    bumpVersion shared
+    pure (next, stored)
 
-commitFile :: FilePath -> (Stamper, OBusPost) -> IO (Stamper, BPost')
+syncShared :: SharedLog -> IO ()
+syncShared shared =
+  modifyMVar_ (sharedState shared) $ \state -> do
+    next <- syncLocked (sharedRoot shared </> "log.jsonl") state
+    when (stamperOffset next /= stamperOffset state) (bumpVersion shared)
+    pure next
+
+readSharedLog :: SharedLog -> IO [BPost']
+readSharedLog shared = stamperPosts <$> readMVar (sharedState shared)
+
+sharedTip :: SharedLog -> IO Natural
+sharedTip shared = nextStamp . stamperGraph <$> readMVar (sharedState shared)
+
+sharedPath :: SharedLog -> FilePath
+sharedPath shared = sharedRoot shared </> "log.jsonl"
+
+sharedSnapshot :: SharedLog -> IO (Stamper UTCTime, Natural)
+sharedSnapshot shared =
+  withMVar (sharedState shared) $ \state -> do
+    version <- readTVarIO (sharedVersion shared)
+    pure (state, version)
+
+logChanged :: SharedLog -> Natural -> STM ()
+logChanged shared version = do
+  current <- readTVar (sharedVersion shared)
+  check (current /= version)
+
+bumpVersion :: SharedLog -> IO ()
+bumpVersion shared = atomically $ do
+  version <- readTVar (sharedVersion shared)
+  writeTVar (sharedVersion shared) (succ version)
+
+commitFile :: FilePath -> (Stamper UTCTime, OBusPost) -> IO (Stamper UTCTime, BPost')
 commitFile root (state, open) = withStamperLock root $ \path -> do
   synced <- syncLocked path state
   now <- getCurrentTime
   let ts = UTCTime (utctDay now) (fromIntegral (floor (utctDayTime now) :: Integer))
   case commitStamper ts (synced, open) of
     Left err -> stamperError path err
-    Right (next, stored, bytes) -> do
+    Right (next, stored) -> do
+      let bytes = TE.encodeUtf8 (encodeRow stored <> "\n")
+          committed = next {stamperOffset = stamperOffset next + fromIntegral (BS.length bytes)}
       withFile path AppendMode $ \h -> BS.hPut h bytes
-      pure (next, stored)
+      pure (committed, stored)
+
+syncLocked :: FilePath -> Stamper UTCTime -> IO (Stamper UTCTime)
+syncLocked path state = do
+  bytes <- readTail path (stamperOffset state)
+  either (stamperError path) pure (syncStamper bytes state)
 
 withStamperLock :: FilePath -> (FilePath -> IO a) -> IO a
 withStamperLock root action = do
@@ -71,11 +129,6 @@ withStamperLock root action = do
     exists <- doesFileExist path
     unless exists $ withFile path AppendMode (\_ -> pure ())
     action path
-
-syncLocked :: FilePath -> Stamper -> IO Stamper
-syncLocked path state = do
-  bytes <- readTail path (stamperOffset state)
-  either (stamperError path) pure (syncStamper bytes state)
 
 readTail :: FilePath -> Integer -> IO BS.ByteString
 readTail path offset = withFile path ReadMode $ \h -> do
@@ -117,12 +170,6 @@ logWriteMutex = unsafePerformIO (newMVar ())
 
 withBusFiles :: IO a -> IO a
 withBusFiles act = withMVar logWriteMutex (\_ -> act)
-
-withLogRead :: FilePath -> (Handle -> IO a) -> IO a
-withLogRead path act = withBusFiles $ withFile path ReadMode act
-
-touchLog :: FilePath -> IO ()
-touchLog path = withBusFiles $ withFile path AppendMode (\_ -> pure ())
 
 readFileStrict :: FilePath -> IO Text
 readFileStrict path = withBusFiles (TE.decodeUtf8 <$> BS.readFile path)

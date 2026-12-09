@@ -108,43 +108,71 @@ The package sits above circuits and owns the bus file format, delivery and respo
 
 Main modules:
 
-- `FreeAgent.Protocol.Bus` — pure JSONL decoding, addressed selection, graph reconciliation, and stamping over the incremental log image.
-- `FreeAgent.Protocol.BusLog` — concrete file locking, clock, read, and append effects for the pure log computations.
+- `FreeAgent.Protocol.Bus` — exact committed entries beside a graph index, metadata-general stamping, JSONL reconciliation, and addressed selection.
+- `FreeAgent.Protocol.BusLog` — shared committed-log state, local change notification, and the file lock, clock, sync, and append effects around the pure stamping transition.
 - `FreeAgent.Protocol.BusState` — pure address names, agent subscriptions, cursors, completed turns, active batches, pids, retirement, and refresh policy.
 - `FreeAgent.Protocol.BusSnapshot` — the canonical `BusState` JSON codec and whole-snapshot load/save runner.
 - `FreeAgent.Cli.Bus` — the `free-agent bus` command surface and thread grouping.
-- `FreeAgent.Protocol.BusFile` — pure `drainLog` complete-line decoding and addressed selection, plus a single-drainer fsnotify loop that commits batches to an explicit Agent channel and returns its final state.
+- `FreeAgent.Protocol.BusFile` — effectful `tailLog` following with an independent read pointer. Local commits wake it directly; fsnotify and polling only request shared-log sync for external writers.
 - `FreeAgent.Protocol.Heartbeat` — live process probes and independent retirement state.
 - `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, scrubbing, and transcript encoding.
-- `FreeAgent.Protocol.Runtime` — the channel-owned Backend seat loop. Pure startup and settlement `Step`s expose bus and runtime state transitions; publication and completion use effectful `Step`s, while backend draining and refresh supervision remain runners. `Seat` is showable name, subscription, and root configuration; callers supply the `Backend`, `SeatAgent`, an already-loaded bus snapshot, and `RuntimeAgents` explicitly. `SeatAgent` supplies prompt and completed-turn legs, pending posts publish through the stamper channel, and failures are `Either RuntimeError`. The executable chooses file checkpoints and terminal rendering.
+- `FreeAgent.Protocol.Conversion` — total postal prompt rendering and `BackendEvent` conversion, with metadata retained beside the log.
+- `FreeAgent.Protocol.Pipeline` — canonical `runTurn` over `Pipeline log session`: batch claims, immediate output publication, outcome routing, and cursor/transaction settlement. Pure and production storage share `commitStamper`; pure stamping failures are explicit `StamperError` values.
+- `FreeAgent.Protocol.Runtime` — production adapters and supervision around `runTurn`. `SeatAgent` supplies custom prompt and completed-turn legs; `TurnAdapter` supplies ordered shared-log publication, transcripts, completion/refresh, and terminal notices. Runtime retains stale retry, failure policy, checkpoints, pre-reboot notes, and refresh supervision. `Seat` is showable name, subscription, and root configuration; callers supply the `Backend`, `SeatAgent`, an already-loaded bus snapshot, and `RuntimeAgents` explicitly. The executable chooses file checkpoints and terminal rendering.
 - `FreeAgent.Protocol.Refresh` — composable usage observation and typed refresh requests over `BusState` policy, plus session preservation for an accepted request.
 - `FreeAgent.Agent` — circuit bodies and pure meetings.
 
 ### Runtime composition
 
-`RuntimeState` threads through the batch, delivery, publication, and checkpoint transitions. The diagram follows the driving agents as one composition chain. A `Step` is one transition, `foldM` drives publication over a list of open posts, and `drainDelivery` repeats until backend settlement. Arrows name values, effects, or control feedback rather than synchronous ports. `tailLog` owns file offsets and batch scheduling; refresh supervision carries state and handoff mail back into the chain.
+`Stamper meta` holds exact `[BPost meta]` entries beside their graph index. `commitStamper` is the only transition that allocates identity, checks ancestry, and attaches metadata. `publishPure` uses it directly; `commitShared` adds file locking, clock, JSONL append, and follower notification. The file append offset belongs to storage, not to followers. Every `tailLog` has an independent read pointer, and queries over committed history do not consume it. `Pipeline log session` threads that log, durable bus state, and the backend session through the canonical `runTurn`. Every `Output` is published before the next backend emit; completed and terminal batches retain their settlement and publication order.
 
 ```mermaid
-flowchart LR
-  Log["log.jsonl"] --> Tail["tailLog<br/>drives batchAgent"]
+flowchart TB
+  Producers["backend Output · notices · completion<br/>pre-reboot · refresh · CLI"] -->|"OBusPost"| Gateway["publishPure / commitShared<br/>one commitStamper transition"]
+  Gateway -->|"BPost meta"| Shared["committed entries + graph index<br/>Stamper meta / SharedLog"]
+  Gateway -->|"file arrangement"| Store["log.jsonl append"]
+  Store -. "external writer wake + syncStamper" .-> Shared
+  Shared -->|"arbitrary non-consuming queries"| Query["filter / readSince<br/>[BPost meta]"]
+  Shared -->|"committed entries at follower pointer"| Tail["tailLog<br/>independent cursor"]
   Startup["startup · Step"] --> Tail
-  Tail -->|"BPost' batch"| Commit["SeatAgent.commit"]
-  Commit -->|"prompt Text"| Session["Backend Session"]
-  Session --> Drain["drainDelivery<br/>event loop"]
-  Drain -->|"Output · repeat"| Append["appendOutput · Step"]
-  Append --> Stamper["stamperBody"]
-  Stamper --> Log
-  Drain -->|"Settled · finish"| Complete["completedAfter<br/>SeatAgent.emit + refresh · Step"]
-  Complete --> Settle["settleCompleted · Step"]
-  Settle --> Publish["publish · Step<br/>foldM appendPost"]
-  Publish --> Stamper
-  Publish --> Checkpoint["checkpoint · Step"]
+  Tail -->|"addressed Batch meta"| Prompt["entryPosts<br/>SeatAgent.commit"]
+  Prompt -->|"prompt Text"| Claim
+  Claim -->|"commit prompt"| Backend["BackendAgent<br/>K IO / pure"]
+  Backend -->|"BackendEvent"| Convert
+
+  subgraph Canonical["runTurn · canonical pipeline"]
+    Claim["claimActiveBatch"]
+    Convert["busConversion.emit"]
+    Route{"Settlement"}
+    Settle["settleBatch<br/>cursor + transaction"]
+  end
+
+  Convert -->|"Output<br/>publish before next emit"| PublishOutput["turnPublish"]
+  PublishOutput --> Gateway
+  PublishOutput -->|"next emit"| Backend
+  Convert -->|"Settled"| Route
+  Route -->|"Completed"| Complete["turnFinish<br/>SeatAgent.emit + refresh"]
+  Route -->|"Ceiling / Exhausted"| Notice["terminalNotice"]
+  Route -->|"retry / failure / unavailable"| Policy["Runtime outcome policy"]
+  Claim -->|"refused / ambiguous"| Policy
+  Complete -->|"AfterTurn + extra OBusPost"| Settle
+  Notice -->|"notice before settlement"| Settle
+  Notice -->|"OBusPost"| Gateway
+  Settle -->|"Completed: publish extras"| PublishExtra["turnPublish"]
+  Settle -->|"Terminal"| Checkpoint["checkpoint · Step"]
+  PublishExtra --> Gateway
+  PublishExtra --> After["settleCompleted · Step<br/>Flow + refresh request"]
+  After --> Checkpoint
+  Policy -->|"FreshSession retry"| Prompt
+  Policy -->|"halt / continue"| Checkpoint
   Checkpoint -->|"RuntimeState + Continue"| Tail
   Checkpoint -->|"Halt"| Result["retire → SeatResult"]
   Result -->|"refresh request"| Supervise["refresh supervision"]
   Supervise -->|"BusState + RefreshState"| Startup
-  Supervise -->|"handoff OPost · postLocal"| Log
+  Supervise -->|"handoff OBusPost · postLocal"| Gateway
 ```
+
+Rendered copy: [runtime.svg](runtime.svg).
 
 ## Development
 

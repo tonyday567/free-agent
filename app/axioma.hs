@@ -22,7 +22,7 @@ topics =
     ("stdports", "process framing, death-as-content, merged stdio, and honest doubles (S1-S6)", stdPortsTopic),
     ("bus", "file-log kernel, decoding, and lock witnesses", busTopic),
     ("bus-cli", "bus CLI status, thread reading, and post projections", cliBusTopic),
-    ("bus-file", "process-owned bus state, tailLog draining, and partial-line handling", busFileTopic),
+    ("bus-file", "process-owned bus state and shared-log following", busFileTopic),
     ("heartbeat", "pid-backed liveness and independent retirement state", heartbeatTopic),
     ("cli", "backend interruption and tool-iteration ceiling classifiers", cliTopic),
     ("gateway", "gateway SSE frame decoding", gatewayTopic),

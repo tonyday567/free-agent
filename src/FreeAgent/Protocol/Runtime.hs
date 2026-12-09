@@ -5,7 +5,7 @@
 -- machines and the runners that supply their effects.
 --
 -- @RuntimeState@ combines the canonical @Pipeline@ of durable @BusState@,
--- incremental @Stamper@ storage, and open backend session with optional
+-- shared committed-log state, and open backend session with optional
 -- @RefreshState@ and delivery and reboot control. @RuntimeContext@ is immutable
 -- runner environment: seat configuration, caller agents, the postal channel,
 -- and the refresh machine.
@@ -13,7 +13,7 @@
 -- Pure @Step@s perform startup and after-turn control. The shared @runTurn@
 -- claims batches, converts and publishes backend events, classifies outcomes,
 -- and settles completed and terminal batches. Effectful adapters publish open
--- posts through @stamperBody@, record transcripts, and compose after-turn
+-- posts through @commitShared@, record transcripts, and compose after-turn
 -- completion with refresh. @batchAgent@ remains a @Body@ because its @Flow@
 -- observes the fresh runtime channel. @SeatAgent@ has independent prompt and
 -- completion legs; addressed posts commit to a backend prompt, and its emit
@@ -48,10 +48,10 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel, commit, emit), Step (..))
-import Circuit.Post (OPost (..), Post (..), nextStamp)
+import Circuit.Post (OPost (..), Post (..))
 import Circuit.Post.Bus (BPost, BPost', BusPost, OBusPost)
 import Control.Exception (bracket)
-import Control.Monad (foldM, void)
+import Control.Monad (void)
 import Data.Foldable (traverse_)
 import Data.List (nub)
 import Data.Maybe (fromMaybe)
@@ -64,9 +64,8 @@ import FreeAgent.Agent (Agent, actionAgent, runAgent)
 import FreeAgent.Backend
 import FreeAgent.Backend.Cli (TranscriptOutcome (..), TranscriptRecord (..), encodeTranscriptLine)
 import FreeAgent.Backend.Usage (readHermesUsage)
-import FreeAgent.Protocol.Bus (Stamper, stamperGraph)
 import FreeAgent.Protocol.BusFile (Flow (..), tailLog)
-import FreeAgent.Protocol.BusLog (initialiseStamper, postLocal, readFileStrict, readLogStrict, stamperBody)
+import FreeAgent.Protocol.BusLog (SharedLog, commitShared, initialiseSharedLog, postLocal, readFileStrict, readSharedLog, sharedPath, sharedTip)
 import FreeAgent.Protocol.BusState
   ( BusState,
     readActiveBatch,
@@ -169,7 +168,7 @@ type RefreshMachine =
   )
 
 data RuntimeState = RuntimeState
-  { runtimePipeline :: Pipeline Stamper Session,
+  { runtimePipeline :: Pipeline SharedLog Session,
     runtimeRequested :: Maybe RefreshRequest,
     runtimeNote :: Maybe Text,
     runtimeFlow :: Flow,
@@ -182,7 +181,8 @@ data StartupInput = StartupInput
   { startupSeat :: Seat,
     startupRoot :: FilePath,
     startupPid :: CPid,
-    startupStamper :: Stamper,
+    startupLog :: SharedLog,
+    startupTip :: Natural,
     startupSession :: Session,
     startupRefreshState :: Maybe RefreshState
   }
@@ -225,20 +225,22 @@ runSession context session initialBus = do
   case runtimeError checked of
     Just err -> pure (Left err)
     Nothing -> do
-      final <- tailLog (contextRoot context </> "log.jsonl") (seatNames (contextSeat context)) cursor (batchAgent context) checked
+      final <- tailLog (runtimeLog checked) (seatNames (contextSeat context)) cursor (batchAgent context) checked
       retired <- checkpoint (contextAgents context) (retireRuntime (contextSeat context) final)
       pure (seatResult retired)
 
 initialiseRuntime :: RuntimeContext -> Session -> BusState -> IO (Natural, RuntimeState)
 initialiseRuntime context session initialBus = do
   pid <- getProcessID
-  stamper <- initialiseStamper (contextRoot context)
+  shared <- initialiseSharedLog (contextRoot context)
+  tip <- sharedTip shared
   let input =
         StartupInput
           { startupSeat = contextSeat context,
             startupRoot = contextRoot context,
             startupPid = pid,
-            startupStamper = stamper,
+            startupLog = shared,
+            startupTip = tip,
             startupSession = session,
             startupRefreshState = fmap snd (contextRefreshMachine context)
           }
@@ -250,11 +252,10 @@ startup :: Step (,) (,) BusState RuntimeState (->) StartupInput (Natural, [Runti
 startup = Step $ \(initialBus, input) ->
   let seat = startupSeat input
       agentName = seatName seat
-      stamper = startupStamper input
       recovered = recoverBus agentName initialBus
-      cursor = readCursor (nextStamp (stamperGraph stamper)) recovered agentName
+      cursor = readCursor (startupTip input) recovered agentName
       bus = startupBus agentName (seatNames seat) (startupPid input) cursor recovered
-      state = initialRuntimeState (startupRefreshState input) bus stamper (startupSession input)
+      state = initialRuntimeState (startupRefreshState input) bus (startupLog input) (startupSession input)
    in (state, (cursor, startupEvents (startupRoot input) (seatNames seat) (startupPid input) cursor))
 
 recoverBus :: Text -> BusState -> BusState
@@ -270,10 +271,10 @@ startupBus agentName names pid cursor =
     . writeCursor agentName cursor
     . registerAgent agentName (Set.fromList names)
 
-initialRuntimeState :: Maybe RefreshState -> BusState -> Stamper -> Session -> RuntimeState
-initialRuntimeState refreshState bus stamper session =
+initialRuntimeState :: Maybe RefreshState -> BusState -> SharedLog -> Session -> RuntimeState
+initialRuntimeState refreshState bus shared session =
   RuntimeState
-    { runtimePipeline = Pipeline stamper bus session,
+    { runtimePipeline = Pipeline shared bus session,
       runtimeRequested = Nothing,
       runtimeNote = Nothing,
       runtimeFlow = Continue,
@@ -284,8 +285,8 @@ initialRuntimeState refreshState bus stamper session =
 runtimeBus :: RuntimeState -> BusState
 runtimeBus = pipelineBus . runtimePipeline
 
-runtimeStamper :: RuntimeState -> Stamper
-runtimeStamper = pipelineLog . runtimePipeline
+runtimeLog :: RuntimeState -> SharedLog
+runtimeLog = pipelineLog . runtimePipeline
 
 runtimeSession :: RuntimeState -> Session
 runtimeSession = pipelineSession . runtimePipeline
@@ -293,10 +294,6 @@ runtimeSession = pipelineSession . runtimePipeline
 overRuntimeBus :: (BusState -> BusState) -> RuntimeState -> RuntimeState
 overRuntimeBus f current =
   current {runtimePipeline = (runtimePipeline current) {pipelineBus = f (runtimeBus current)}}
-
-setRuntimeStamper :: Stamper -> RuntimeState -> RuntimeState
-setRuntimeStamper stamper current =
-  current {runtimePipeline = (runtimePipeline current) {pipelineLog = stamper}}
 
 setRuntimeSession :: Session -> RuntimeState -> RuntimeState
 setRuntimeSession session current =
@@ -336,15 +333,15 @@ batchAgent context =
     (K (\(state, posts) -> runBatch context state posts >>= checkpoint (contextAgents context)))
     (K (\state -> pure (state, runtimeFlow state)))
 
-appendPost :: FilePath -> Step (,) (,) RuntimeState RuntimeState (K IO) OBusPost ()
-appendPost root = Step $ K $ \(state, open) -> do
-  newStamper <- runK (commit (stamperBody root)) (runtimeStamper state, open)
-  pure (setRuntimeStamper newStamper state, ())
+appendPost :: Step (,) (,) RuntimeState RuntimeState (K IO) OBusPost ()
+appendPost = Step $ K $ \(state, open) -> do
+  _ <- commitShared (runtimeLog state) open
+  pure (state, ())
 
-publish :: FilePath -> Step (,) (,) RuntimeState RuntimeState (K IO) [OBusPost] ()
-publish root = Step $ K $ \(state, posts) -> do
-  stamper <- publishLog root (runtimeStamper state, posts)
-  pure (setRuntimeStamper stamper state, ())
+publish :: Step (,) (,) RuntimeState RuntimeState (K IO) [OBusPost] ()
+publish = Step $ K $ \(state, posts) -> do
+  _ <- publishLog (runtimeLog state, posts)
+  pure (state, ())
 
 runBatch :: RuntimeContext -> RuntimeState -> [BPost'] -> IO RuntimeState
 runBatch _ state [] = pure state {runtimeFlow = Continue}
@@ -363,7 +360,7 @@ selectBatch agentName bus ordinary =
 deliverBatch :: RuntimeContext -> Batch meta -> RuntimeState -> IO RuntimeState
 deliverBatch context batch state = do
   let agentName = seatName (contextSeat context)
-  prior <- readBatchFootprint (contextRoot context) (runtimeBus state) agentName (batchIds batch)
+  prior <- readBatchFootprint (runtimeLog state) (runtimeBus state) agentName (batchIds batch)
   if footprintAmbiguous prior
     then ambiguousBatch context batch state
     else attemptDelivery context batch state 1 AutomaticSession
@@ -384,7 +381,7 @@ batchSenderNote agentName batch
 notice :: RuntimeContext -> Batch meta -> Text -> RuntimeState -> IO RuntimeState
 notice context batch line current = do
   let agentName = seatName (contextSeat context)
-  footprint <- readBatchFootprint (contextRoot context) (runtimeBus current) agentName (batchIds batch)
+  footprint <- readBatchFootprint (runtimeLog current) (runtimeBus current) agentName (batchIds batch)
   let open =
         OPost [agentName] [] [] $
           line
@@ -392,7 +389,7 @@ notice context batch line current = do
             <> "; "
             <> renderFootprint footprint
             <> "; unaddressed on purpose — answering this would spend a turn on it"
-  fst <$> runK (step (appendPost (contextRoot context))) (current, open)
+  fst <$> runK (step appendPost) (current, open)
 
 ambiguousBatch :: RuntimeContext -> Batch meta -> RuntimeState -> IO RuntimeState
 ambiguousBatch context batch current = do
@@ -464,18 +461,17 @@ attemptDelivery context batch current n sessionChoice = do
       SettlementInterrupted why -> interruptedBatch context batch next why
       SettlementUnavailable why -> environmentFailed context batch next why
 
-deliveryAdapter :: RuntimeContext -> Batch meta -> RuntimeState -> Int -> UTCTime -> BackendSession -> TurnAdapter IO Stamper Session RuntimeCompletion
+deliveryAdapter :: RuntimeContext -> Batch meta -> RuntimeState -> Int -> UTCTime -> BackendSession -> TurnAdapter IO SharedLog Session RuntimeCompletion
 deliveryAdapter context batch current n started sessionChoice =
   TurnAdapter
     { turnBackend = backendAgent sessionChoice,
-      turnPublish = publishLog (contextRoot context),
+      turnPublish = publishLog,
       turnObserve = observeDelivery context batch n started,
       turnFinish = finishDelivery context batch current n started
     }
 
-publishLog :: FilePath -> (Stamper, [OBusPost]) -> IO Stamper
-publishLog root (stamper, posts) =
-  foldM (curry (runK (commit (stamperBody root)))) stamper posts
+publishLog :: (SharedLog, [OBusPost]) -> IO SharedLog
+publishLog (shared, posts) = shared <$ traverse_ (commitShared shared) posts
 
 observeDelivery :: RuntimeContext -> Batch meta -> Int -> UTCTime -> BackendOutcome -> IO ()
 observeDelivery context batch n started outcome = case outcome of
@@ -487,7 +483,7 @@ observeDelivery context batch n started outcome = case outcome of
     ended <- getCurrentTime
     recordTranscript context batch n outcome started ended
 
-finishDelivery :: RuntimeContext -> Batch meta -> RuntimeState -> Int -> UTCTime -> BackendOutcome -> Settlement -> Pipeline Stamper Session -> IO (Pipeline Stamper Session, Maybe RuntimeCompletion, [OBusPost])
+finishDelivery :: RuntimeContext -> Batch meta -> RuntimeState -> Int -> UTCTime -> BackendOutcome -> Settlement -> Pipeline SharedLog Session -> IO (Pipeline SharedLog Session, Maybe RuntimeCompletion, [OBusPost])
 finishDelivery context batch current n started outcome settlement pipeline =
   let next = current {runtimePipeline = pipeline}
    in case settlement of
@@ -506,7 +502,7 @@ finishDelivery context batch current n started outcome settlement pipeline =
 appendOutput :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) BackendOutput ()
 appendOutput context = Step $ K $ \(current, output) ->
   let agentName = seatName (contextSeat context)
-   in runK (step (publish (contextRoot context))) (current, convertOutput agentName output)
+   in runK (step publish) (current, convertOutput agentName output)
 
 recordTranscript :: RuntimeContext -> Batch meta -> Int -> BackendOutcome -> UTCTime -> UTCTime -> IO ()
 recordTranscript context batch n outcome started ended =
@@ -671,29 +667,24 @@ renderFootprint footprint =
           <> T.intercalate "," [T.pack (show pid) <> ":" <> outcome | (pid, outcome) <- values]
           <> ")"
 
-readBatchFootprint :: FilePath -> BusState -> Text -> [Natural] -> IO BatchFootprint
-readBatchFootprint root bus agentName ids = do
+readBatchFootprint :: SharedLog -> BusState -> Text -> [Natural] -> IO BatchFootprint
+readBatchFootprint shared bus agentName ids = do
   published <- readPublished
   transcript <- readTranscript
   let active = maybe False (any (`elem` ids)) (readActiveBatch bus agentName)
   pure (BatchFootprint published transcript active)
   where
     readPublished = do
-      let path = root </> "log.jsonl"
-      exists <- doesFileExist path
-      if not exists
-        then pure []
-        else do
-          posts <- readLogStrict path
-          pure
-            [ node (snd stored)
-            | stored <- posts,
-              let post = snd stored,
-              agentName `elem` from post,
-              any (`elem` ids) (edge post)
-            ]
+      posts <- readSharedLog shared
+      pure
+        [ node (snd stored)
+        | stored <- posts,
+          let post = snd stored,
+          agentName `elem` from post,
+          any (`elem` ids) (edge post)
+        ]
     readTranscript = do
-      let path = root </> ".transcripts" </> T.unpack agentName <> ".jsonl"
+      let path = takeDirectory (sharedPath shared) </> ".transcripts" </> T.unpack agentName <> ".jsonl"
       exists <- doesFileExist path
       if not exists
         then pure []

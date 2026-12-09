@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | tailLog draining witnesses.
+-- | Shared-log following and process-owned bus state witnesses.
 module Axioma.Protocol.BusFile
   ( busFileTopic,
   )
@@ -10,20 +10,15 @@ import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
-import Circuit.Parser.Framing (encodeRow)
-import Circuit.Post (Post (..))
-import Control.Concurrent (forkIO, killThread, modifyMVar_, newMVar, readMVar, threadDelay)
-import Control.Monad (void, when)
-import Data.ByteString qualified as BS
+import Circuit.Post (OPost (..), Post (..))
+import Control.Concurrent (forkIO, killThread, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, threadDelay)
+import Control.Monad (when)
 import Data.List (sort)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
-import Data.Text (Text)
-import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
-import Data.Text.IO qualified as TIO
-import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
-import FreeAgent.Protocol.BusFile (Flow (..), drainLog, tailLog)
+import FreeAgent.Protocol.Bus (readSince)
+import FreeAgent.Protocol.BusFile (Flow (..), tailLog)
+import FreeAgent.Protocol.BusLog (commitShared, initialiseSharedLog, postLocal, readSharedLog)
 import FreeAgent.Protocol.BusSnapshot (decodeBusState, encodeBusState, loadBusState, saveBusState)
 import FreeAgent.Protocol.BusState
   ( BusState (..),
@@ -46,38 +41,13 @@ import FreeAgent.Protocol.BusState
   )
 import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
 import System.Directory (listDirectory, removePathForcibly)
-import System.FilePath ((</>))
-
-parseTimeText :: Text -> Maybe UTCTime
-parseTimeText = parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S" . T.unpack
+import System.Timeout (timeout)
 
 busFileTopic :: Verbosity -> IO [Bool]
 busFileTopic verbosity = do
-  -- tailLog reads complete lines only; a writer mid-append is left for the
-  -- next drain. An Agent that emits 'Halt' stops after the whole drained
-  -- batch; control-within-batch belongs to Protocol.Runtime, not this file tail.
-  when (verbosity == Axioms) $ putStrLn "tailLog"
+  when (verbosity == Axioms) $ putStrLn "shared-log tailLog"
   root <- tempRoot "free-agent-tail-axioma"
-  let path = root </> "log.jsonl"
-      mkWirePost i ts f t b = case parseTimeText ts of
-        Just ts' -> (ts', Post [f] t i [] b)
-        Nothing -> error $ "bad timestamp: " <> show ts
-      frame i ts f t b = encodeRow (mkWirePost i ts f t b)
-      firstLine = frame 0 "2026-08-05T00:00:00" "human" ["test"] "one" <> "\n"
-      partialRow = frame 1 "2026-08-05T00:00:01" "human" ["test"] "two"
-      firstOffset = fromIntegral (BS.length (TE.encodeUtf8 firstLine))
-  pureChecks <-
-    sequence
-      [ checkV verbosity "pure drain selects complete rows and retains a partial suffix" $
-          case drainLog 0 ["test"] 0 (TE.encodeUtf8 (firstLine <> partialRow)) of
-            Right (posts, off) -> map (post . snd) posts == ["one"] && off == firstOffset
-            Left _ -> False,
-        checkV verbosity "pure drain advances past rows outside the subscription" $
-          case drainLog 0 ["other"] 0 (TE.encodeUtf8 firstLine) of
-            Right (posts, off) -> null posts && off == firstOffset
-            Left _ -> False
-      ]
-  TIO.writeFile path (firstLine <> partialRow)
+  shared <- initialiseSharedLog root
   collected <- newMVar []
   let batchAgent = Channel (K commitBatch) (K emitBatch)
       commitBatch ((n, _), storedBatch) = do
@@ -85,33 +55,51 @@ busFileTopic verbosity = do
         pure (n + 1, storedBatch)
       emitBatch (n, storedBatch) =
         pure ((n, storedBatch), if any ((== "halt") . post . snd) storedBatch then Halt else Continue)
-  tid <- forkIO $ void $ tailLog path ["test"] 0 batchAgent (0 :: Int, [])
-  threadDelay 200000
-  initial <- readMVar collected
-  initialCheck <-
-    checkV verbosity "offset drain: the complete line is delivered, the partial line is not" $
-      map (post . snd) (concatMap snd (reverse initial)) == ["one"]
-  TIO.appendFile
-    path
-    ( "\n"
-        <> frame 2 "2026-08-05T00:00:02" "human" ["test"] "halt"
-        <> "\n"
-        <> frame 3 "2026-08-05T00:00:03" "human" ["test"] "four"
-        <> "\n"
-    )
-  threadDelay 1000000
-  killThread tid
-  final <- readMVar collected
-  let bodies = map (post . snd) (concatMap snd (reverse final))
-  finalChecks <-
-    sequence
-      [ checkV verbosity "partial trailing line is delivered once it is completed" $
-          bodies == ["one", "two", "halt", "four"],
-        checkV verbosity "a batch halt presents the complete drained batch before stopping" $
-          "four" `elem` bodies,
-        checkV verbosity "the runner threads the Agent channel across drained batches" $
-          map fst (reverse final) == [0, 1]
-      ]
+      bodies batches = map (post . snd) (concatMap snd batches)
+      await wanted = do
+        batches <- readMVar collected
+        if wanted `elem` bodies batches
+          then pure True
+          else threadDelay 10_000 >> await wanted
+  _ <- commitShared shared (OPost ["human"] ["test"] [] "one")
+  done <- newEmptyMVar
+  tid <- forkIO $ tailLog shared ["test"] 0 batchAgent (0 :: Int, []) >>= putMVar done
+  observed <- timeout 5_000_000 $ do
+    firstSeen <- await "one"
+    _ <- postLocal root (OPost ["human"] ["test"] [] "two")
+    secondSeen <- await "two"
+    _ <- commitShared shared (OPost ["human"] ["test"] [] "halt")
+    finalState <- takeMVar done
+    pure (firstSeen, secondSeen, finalState)
+  case observed of
+    Nothing -> killThread tid
+    Just _ -> pure ()
+  finalBatches <- reverse <$> readMVar collected
+  _ <- commitShared shared (OPost ["human"] ["test"] [] "four")
+  allPosts <- readSharedLog shared
+  followChecks <- case observed of
+    Nothing -> sequence [checkV verbosity "shared-log follower completes" False]
+    Just (firstSeen, secondSeen, finalState) ->
+      sequence
+        [ checkV verbosity "a local commit wakes the follower without file rediscovery" $
+            firstSeen && take 1 (bodies finalBatches) == ["one"],
+          checkV verbosity "an external commit syncs into the same follower sequence" $
+            secondSeen && "two" `elem` bodies finalBatches,
+          checkV verbosity "the follower threads state and halts after the complete examined batch" $
+            bodies finalBatches == ["one", "two", "halt"]
+              && map fst finalBatches == [0, 1, 2]
+              && finalState == (3, snd (last finalBatches)),
+          checkV verbosity "history queries remain available after the follower halts" $
+            map (post . snd) allPosts == ["one", "two", "halt", "four"]
+        ]
+  secondFollower <- timeout 5_000_000 (tailLog shared ["test"] 2 batchAgent (0 :: Int, []))
+  pointerCheck <-
+    checkV verbosity "followers have independent pointers and queries do not consume history" $
+      case secondFollower of
+        Just (1, batch) ->
+          map (post . snd) batch == ["halt", "four"]
+            && map (post . snd) (readSince allPosts ["test"] 3) == ["four"]
+        _ -> False
   when (verbosity == Axioms) $ putStrLn "transaction recovery"
   recoveryChecks <-
     sequence
@@ -167,7 +155,7 @@ busFileTopic verbosity = do
         checkV verbosity "a snapshot without refresh state keeps refresh disabled" $
           decodeBusState "{\"names\":[],\"agents\":{},\"cursors\":{},\"transactions\":{},\"pids\":{},\"retired\":[],\"active\":{}}" == Right defaultBusState,
         checkV verbosity "one whole snapshot loads on a later runner" $
-          saved == Right () && loaded == Right snapshot && entries == ["log.jsonl", "state.json"]
+          saved == Right () && loaded == Right snapshot && entries == ["log.jsonl", "log.jsonl.lock", "state.json"]
       ]
   removePathForcibly root
-  pure (pureChecks <> (initialCheck : finalChecks) <> recoveryChecks <> stateChecks)
+  pure (followChecks <> [pointerCheck] <> recoveryChecks <> stateChecks)

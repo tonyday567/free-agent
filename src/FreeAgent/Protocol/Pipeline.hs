@@ -16,12 +16,13 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), emit)
-import Circuit.Post (closePost, node)
+import Circuit.Post (node)
 import Circuit.Post.Bus (BPost, OBusPost)
-import Data.Functor.Identity (Identity, runIdentity)
+import Control.Monad (foldM)
 import Data.Text (Text)
 import Data.Text qualified as T
 import FreeAgent.Backend (BackendAgent, BackendOutcome (..), BackendSession (..), FailureKind, SendError)
+import FreeAgent.Protocol.Bus (Stamper, StamperError, commitStamper)
 import FreeAgent.Protocol.BusState (BusState, claimActiveBatch, clearActiveBatch, readCursorAll, writeCursor, writeTransaction)
 import FreeAgent.Protocol.Conversion (busConversion, entryPosts)
 import Numeric.Natural (Natural)
@@ -34,7 +35,7 @@ data Pipeline log session = Pipeline
   }
   deriving (Eq, Show)
 
-type PurePipeline meta session = Pipeline [BPost meta] session
+type PurePipeline meta session = Pipeline (Stamper meta) session
 
 data Batch meta = Batch
   { batchPosts :: [BPost meta],
@@ -152,16 +153,16 @@ classifySettlement sessionChoice = \case
 outcomeDetail :: FailureKind -> Text -> Text
 outcomeDetail kind why = T.pack (show kind) <> ": " <> why
 
--- | Run the canonical turn with pure list storage and a scripted backend.
+-- | Run the canonical turn with a pure committed log and scripted backend.
 runPureTurn ::
   Text ->
   meta ->
   BackendAgent (->) session ->
   PurePipeline meta session ->
   [BPost meta] ->
-  (PurePipeline meta session, Either TurnError (TurnResult ()))
+  Either StamperError (PurePipeline meta session, Either TurnError (TurnResult ()))
 runPureTurn agentName metadata backend initial inputs =
-  runIdentity (runTurn agentName AutomaticSession batch prompt adapter initial)
+  runTurn agentName AutomaticSession batch prompt adapter initial
   where
     batch =
       Batch
@@ -174,23 +175,18 @@ runPureTurn agentName metadata backend initial inputs =
     adapter =
       TurnAdapter
         { turnBackend = liftBackend backend,
-          turnPublish = pure . appendOutput metadata,
+          turnPublish = publishPure metadata,
           turnObserve = const (pure ()),
           turnFinish = \_ settlement state ->
             pure (state, if settlement == SettlementCompleted then Just () else Nothing, [])
         }
 
-liftBackend :: BackendAgent (->) session -> BackendAgent (K Identity) session
+liftBackend :: (Monad m) => BackendAgent (->) session -> BackendAgent (K m) session
 liftBackend (Channel commitBackend emitBackend) =
   Channel
     (K (pure . commitBackend))
     (K (pure . emitBackend))
 
-appendOutput :: meta -> ([BPost meta], [OBusPost]) -> [BPost meta]
-appendOutput metadata (entries, open) =
-  entries <> zipWith close [nextNode ..] open
-  where
-    nextNode = case map (node . snd) entries of
-      [] -> 0
-      identities -> succ (maximum identities)
-    close identity = (metadata,) . closePost identity
+publishPure :: meta -> (Stamper meta, [OBusPost]) -> Either StamperError (Stamper meta)
+publishPure metadata (state, open) =
+  foldM (\current post -> fst <$> commitStamper metadata (current, post)) state open

@@ -67,7 +67,7 @@ import FreeAgent.Agent (actionAgent)
 import FreeAgent.Cli.Config (rootOpt)
 import FreeAgent.Protocol.Bus (readSince)
 import FreeAgent.Protocol.BusFile (Flow (Continue), tailLog)
-import FreeAgent.Protocol.BusLog (postLocal, readLogStrict)
+import FreeAgent.Protocol.BusLog (initialiseSharedLog, postLocal, readLogStrict, readSharedLog)
 import FreeAgent.Protocol.BusSnapshot (loadBusState, saveBusState)
 import FreeAgent.Protocol.BusState
   ( BusState (..),
@@ -401,13 +401,12 @@ runWatch root names = do
     exitFailure
   state <- loadState root
   saveState root (registerNames names state)
-  let path = root </> "log.jsonl"
-  exists <- doesFileExist path
-  posts <- if exists then loadPosts path else pure []
+  shared <- initialiseSharedLog root
+  posts <- readSharedLog shared
   let start = case posts of
         [] -> 0
         _ -> highestId posts + 1
-  _ <- tailLog path names start (actionAgent watchBatch) []
+  _ <- tailLog shared names start (actionAgent watchBatch) []
   pure ()
   where
     watchBatch batch = do
