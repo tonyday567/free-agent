@@ -124,28 +124,28 @@ Main modules:
 
 ### Runtime composition
 
-`runPureTurn` and production `attemptDelivery` call the same `runTurn`; their `TurnAdapter` arguments supply pure and `IO` interpretations without separate turn semantics. `tailLog` supplies `[BPost']` to `batchAgent`, which is `runBatch` followed by `checkpoint`. `selectBatch` produces `SkipBatch` or `DeliverBatch (Batch meta)`; it does not create a second batching protocol. `commitStamper` remains the shared open-to-committed transition. The chart covers one delivered turn and its log feedback. Retry, recovery, refresh supervision, and outcome-specific policy stay outside this view.
+`runPureTurn` and production `attemptDelivery` call the same `runTurn`; their `TurnAdapter` arguments supply pure and `IO` interpretations without separate turn semantics. `runTurn` is a thin `bodyAsStep turnChannel` runner. `tailLog` is the resource-owning follower driver; it supplies `[BPost']` to `batchAgent`, whose commit runs the fused `runBatch` and `checkpoint` steps and whose emit independently returns `Flow`. `selectBatch` is a pure, state-inspecting `Step` that produces `SkipBatch` or `DeliverBatch (Batch meta)`; it does not create a second batching protocol. Publication, delivery, completion, and checkpoint remain fused steps where no independent emit is useful, while `settleCompleted` is pure. `commitStamper` remains the shared open-to-committed transition. The chart covers one delivered turn and its log feedback. Retry, recovery, refresh supervision, and outcome-specific policy stay outside this view.
 
 ```mermaid
 flowchart TB
-  Pure["runPureTurn<br/>TurnAdapter (Either StamperError)"] -->|"PurePipeline meta session"| Turn["runTurn<br/>claimActiveBatch → turnBackend → busConversion.emit<br/>turnPublish → turnObserve → classifySettlement<br/>turnFinish → settleBatch"]
-  Shared["SharedLog"] --> Tail["tailLog"]
-  Tail -->|"[BPost']"| Batch["runBatch<br/>selectBatch"]
-  Batch -->|"DeliverBatch (Batch meta)"| Delivery["deliverBatch → attemptDelivery<br/>TurnAdapter IO"]
+  Pure["runPureTurn<br/>TurnAdapter (Either StamperError)"] -->|"PurePipeline meta session"| Turn["runTurn = bodyAsStep turnChannel<br/>claimActiveBatch → turnBackend → busConversion.emit<br/>turnPublish → turnObserve → classifySettlement<br/>turnFinish → settleBatch"]
+  Shared["SharedLog"] --> Tail["tailLog<br/>follower driver"]
+  Tail -->|"[BPost']"| Batch["runBatch · fused Step<br/>selectBatch · pure Step"]
+  Batch -->|"DeliverBatch (Batch meta)"| Delivery["deliverBatch + attemptDelivery<br/>fused Steps · TurnAdapter IO"]
   Delivery -->|"Pipeline SharedLog Session"| Turn
-  Turn -->|"[OBusPost]"| Publish["turnPublish"]
+  Turn -->|"[OBusPost]"| Publish["turnPublish<br/>fused Step"]
   Publish -->|"publishPure"| Stamp["commitStamper"]
   Stamp -->|"BPost meta"| PureLog["Stamper meta"]
   Publish --> Commit["commitShared<br/>commitFile + commitStamper"]
   Commit -->|"BPost'"| Shared
   Commit --> File["log.jsonl"]
   File -. "syncShared" .-> Shared
-  Turn -->|"TurnResult RuntimeCompletion"| Complete["completeDelivery<br/>settleCompleted"]
-  Complete --> Checkpoint["checkpoint"]
+  Turn -->|"TurnResult RuntimeCompletion"| Complete["completeDelivery · fused Step<br/>settleCompleted · pure Step"]
+  Complete --> Checkpoint["checkpoint<br/>fused Step"]
   Batch -->|"SkipBatch"| Checkpoint
   Checkpoint -->|"RuntimeState"| Tail
 
-  subgraph BatchAgent["batchAgent"]
+  subgraph BatchAgent["batchAgent · Body<br/>commit: runBatch + checkpoint · emit: Flow"]
     Batch
     Delivery
     Complete
