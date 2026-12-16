@@ -7,6 +7,7 @@
 --
 --   post [ROOT] [--from NAME] [--to NAME]... [--post TEXT] [--edge ID]...
 --   watch [ROOT] NAME [NAME...]
+--   notify [ROOT] NAME [NAME...] [--since ID]
 --   read [ROOT] [NAME...] [--since ID | --cursor NAME] [--edge ID] [--depth 0|1|2]
 --   inbox [ROOT] NAME [--mark-read] [--depth 0|1|2]
 --   cursor [ROOT] get NAME
@@ -66,6 +67,14 @@ import Data.Text.IO qualified as TIO
 import FreeAgent.Bus (BPost', BusPost, OBusPost, decodeOPost, encodeRow, readSince, stamperGraph, stamperPosts)
 import FreeAgent.Bus.File (Flow (Continue), tailLog)
 import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
+import FreeAgent.Bus.Runner
+  ( CallbackResult (..),
+    RunnerNotification (..),
+    RunnerStart (..),
+    RunnerStop (..),
+    RunnerTail (..),
+    runRunnerTail,
+  )
 import FreeAgent.Bus.State
   ( BusState (..),
     loadBusState,
@@ -99,6 +108,7 @@ data Since = SinceId Natural | SinceCursor Text
 data BusCommand
   = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) [Natural]
   | WatchCommand FilePath [Text]
+  | NotifyCommand FilePath [Text] (Maybe Natural)
   | ReadCommand FilePath [Text] (Maybe Since) (Maybe Natural) Depth
   | InboxCommand FilePath Text Bool Depth
   | RetireCommand FilePath Text
@@ -205,6 +215,20 @@ postCmd =
 watchCmd :: Parser BusCommand
 watchCmd = WatchCommand <$> rootOpt <*> namesArg
 
+notifyCmd :: Parser BusCommand
+notifyCmd =
+  NotifyCommand
+    <$> rootOpt
+    <*> namesArg
+    <*> optional
+      ( option
+          auto
+          ( long "since"
+              <> metavar "ID"
+              <> help "Replay from next-post ID (default: start at the committed tip; 0 replays the log)"
+          )
+      )
+
 readCmd :: Parser BusCommand
 readCmd = do
   root <- rootOpt
@@ -276,6 +300,7 @@ busParser =
   subparser
     ( command "post" (info (postCmd <**> helper) (progDesc "Post flags or JSON; --edge carries reply ancestry; the content is --post or piped on stdin"))
         <> command "watch" (info (watchCmd <**> helper) (progDesc "Watch the log for posts addressed to NAMEs"))
+        <> command "notify" (info (notifyCmd <**> helper) (progDesc "Acknowledge runner notifications after printing them as JSONL; default to new posts, or replay with --since ID"))
         <> command "read" (info (readCmd <**> helper) (progDesc "Read posts addressed to NAMEs, or a thread by id"))
         <> command "inbox" (info (inboxCmd <**> helper) (progDesc "Print unread posts; --mark-read advances the saved cursor state"))
         <> command "retire" (info (retireCmd <**> helper) (progDesc "Record retirement in the saved bus state without signalling a process"))
@@ -291,6 +316,7 @@ runBusCommand :: BusCommand -> IO ()
 runBusCommand (PostCommand root mfrom mto mpost edgeIds) =
   runPost root mfrom mto mpost edgeIds
 runBusCommand (WatchCommand root names) = runWatch root names
+runBusCommand (NotifyCommand root names since) = runNotify root names since
 runBusCommand (ReadCommand root names since thr depth) = runRead root names since thr depth
 runBusCommand (InboxCommand root name markRead depth) = runInbox root name markRead depth
 runBusCommand (RetireCommand root name) = runRetire root name
@@ -414,6 +440,32 @@ runWatch root names = do
           )
   _ <- tailLog root names start watchAgent ([], committed)
   pure ()
+
+-- | Print runner notifications and acknowledge each only after stdout accepts
+-- the complete row. This is the stdout adapter; harness adapters use the same
+-- 'runRunnerTail' callback boundary.
+runNotify :: FilePath -> [Text] -> Maybe Natural -> IO ()
+runNotify root names since = do
+  root' <- resolveRoot root
+  requireBus root'
+  when (null names) $ do
+    TIO.putStrLn "🔴 notify requires at least one name"
+    exitFailure
+  committed <- loadLog root'
+  let start = maybe RunnerTip ReplayFrom since
+      callback (RunnerNotification entry) = do
+        TIO.putStrLn (encodeRow entry)
+        hFlush stdout
+        pure (CallbackAccepted Continue)
+  final <- runRunnerTail root' names start committed callback
+  case runnerStop final of
+    Just (RunnerFailed why) -> do
+      TIO.hPutStrLn stderr ("🔴 bus notify callback failed at cursor " <> T.pack (show (runnerCursor final)) <> ": " <> why)
+      exitFailure
+    Just (RunnerInterrupted why) -> do
+      TIO.hPutStrLn stderr ("⚠ bus notify interrupted at cursor " <> T.pack (show (runnerCursor final)) <> ": " <> why)
+      exitFailure
+    _ -> pure ()
 
 -- | Strictly decode the complete log. A malformed row is an error, never an
 -- empty view; the diagnostic carries its 1-based row and 0-based character

@@ -57,6 +57,7 @@ library
     FreeAgent.Bus
     FreeAgent.Bus.File
     FreeAgent.Bus.Log
+    FreeAgent.Bus.Runner
     FreeAgent.Bus.State
     FreeAgent.Cli.Bus
     FreeAgent.Cli.Config
@@ -110,6 +111,7 @@ executable free-agent-axioma
     Axioma.Protocol.BusFile
     Axioma.Protocol.Heartbeat
     Axioma.Protocol.Refresh
+    Axioma.Protocol.RunnerTail
     Axioma.Protocol.Runtime
     Axioma.Test
 

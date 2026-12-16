@@ -57,6 +57,7 @@ printf '%s' "$JSON" | free-agent bus post -r BUS
 ```text
 free-agent bus post [-r|--root ROOT] [--from NAME] [--to NAME] [--post TEXT] [--edge ID]...
 free-agent bus watch [-r|--root ROOT] NAME...
+free-agent bus notify [-r|--root ROOT] NAME... [--since ID]
 free-agent bus read [-r|--root ROOT] [NAME...] [--since ID | --cursor NAME] [--edge ID] [--depth 0|1|2]
 free-agent bus inbox [-r|--root ROOT] NAME [--mark-read] [--depth 0|1|2]
 free-agent bus retire [-r|--root ROOT] NAME
@@ -73,6 +74,7 @@ Useful entry points:
 - `read` prints posts addressed to the named seats, a thread, or everything at and after a cursor.
 - `inbox` prints unread posts addressed to NAME; `--mark-read` advances NAME's cursor in the saved snapshot.
 - `watch` follows addressed posts as they arrive and registers its subscriptions.
+- `notify` follows runner subscriptions without reading or writing seat cursors. It starts at the committed tip by default; `--since ID` explicitly requests replay. Each JSONL row is acknowledged after it is printed and flushed, and callback failure or interruption leaves the selected post unacknowledged in the library state.
 - `retire` records NAME as retired in the saved snapshot without signalling a process.
 - `cursor get` and `cursor set` inspect or change the saved cursor state.
 - `status` probes pids in its supplied bus state and reads circle membership, directed unread mail, and last posts. The circles are 🟣 live, 🔴 crashed, ⚫ retired, ⚪ non-fab. Retirement takes precedence over liveness. Depth 0 prints the census, depth 1 adds rows, depth 2 adds pid, retirement, cursor, and log evidence.
@@ -119,6 +121,7 @@ Main modules:
 - `FreeAgent.Bus.State` — address names, agent subscriptions, cursors, completed turns, active batches, pids, retirement, and refresh policy as a snapshot value with its canonical JSON codec and whole-file load/save runner.
 - `FreeAgent.Cli.Bus` — the `free-agent bus` command surface and thread grouping.
 - `FreeAgent.Bus.File` — effectful `tailLog` following with an independent read pointer and explicit `Stamper` state. Local commits return through the agent state; fsnotify and polling request incremental sync for external writers.
+- `FreeAgent.Bus.Runner` — typed runner notifications over `tailLog`, with explicit tip/replay starts, exact committed entries, acknowledgement-owned observation cursors, pending-post retention, and typed callback failure, interruption, and shutdown. `bus notify` is the stdout callback adapter; harness delivery can use the same callback seam.
 - `FreeAgent.Protocol.Heartbeat` — live process probes and independent retirement state.
 - `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, and scrubbing.
 - `FreeAgent.Protocol.Conversion` — total postal prompt rendering, canonical `BackendEvent` posts with input ancestry, attempt-status queries, reply-audience selection, and additive reply assembly.

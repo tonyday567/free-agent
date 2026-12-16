@@ -14,6 +14,7 @@ import Axioma.Protocol.Bus (busTopic)
 import Axioma.Protocol.BusFile (busFileTopic)
 import Axioma.Protocol.Heartbeat (heartbeatTopic)
 import Axioma.Protocol.Refresh (refreshTopic)
+import Axioma.Protocol.RunnerTail (runnerTailTopic)
 import Axioma.Protocol.Runtime (runtimeTopic)
 import Circuit.Axioma.Test (Topics, runAxioma)
 
@@ -24,6 +25,7 @@ topics =
     ("bus", "file-log kernel, decoding, and lock witnesses", busTopic),
     ("bus-cli", "bus CLI status, thread reading, and post projections", cliBusTopic),
     ("bus-file", "process-owned bus state and explicit-log following", busFileTopic),
+    ("runner-tail", "runner notification acknowledgement, replay, and interruption", runnerTailTopic),
     ("heartbeat", "pid-backed liveness and independent retirement state", heartbeatTopic),
     ("cli", "backend interruption and tool-iteration ceiling classifiers", cliTopic),
     ("backend", "native backend recipes, output projections, and command processes", backendTopic),
