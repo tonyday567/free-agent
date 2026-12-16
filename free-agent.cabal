@@ -54,13 +54,12 @@ library
     FreeAgent.Backend.Gateway
     FreeAgent.Backend.StdPorts
     FreeAgent.Backend.Usage
+    FreeAgent.Bus
+    FreeAgent.Bus.File
+    FreeAgent.Bus.Log
+    FreeAgent.Bus.State
     FreeAgent.Cli.Bus
     FreeAgent.Cli.Config
-    FreeAgent.Protocol.Bus
-    FreeAgent.Protocol.BusFile
-    FreeAgent.Protocol.BusLog
-    FreeAgent.Protocol.BusSnapshot
-    FreeAgent.Protocol.BusState
     FreeAgent.Protocol.Conversion
     FreeAgent.Protocol.Heartbeat
     FreeAgent.Protocol.Pipeline
@@ -98,6 +97,7 @@ executable free-agent-axioma
   ghc-options: -threaded
   other-modules:
     Axioma.Agent
+    Axioma.Backend
     Axioma.Backend.Acp
     Axioma.Backend.Activity
     Axioma.Backend.Cli
@@ -106,6 +106,7 @@ executable free-agent-axioma
     Axioma.Backend.Usage
     Axioma.Cli.Bus
     Axioma.Protocol.Bus
+    Axioma.Protocol.Bus.Codec
     Axioma.Protocol.BusFile
     Axioma.Protocol.Heartbeat
     Axioma.Protocol.Refresh

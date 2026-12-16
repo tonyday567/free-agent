@@ -17,7 +17,6 @@ module Main (main) where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
-import Circuit.Post.Bus (BusPost, OBusPost)
 import Control.Monad (forM_)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -28,10 +27,13 @@ import FreeAgent.Backend (Backend, BareConfig (..), acpBackend, commandBackend, 
 import FreeAgent.Backend.Acp (AcpConfig (..), defaultAcpConfig)
 import FreeAgent.Backend.Gateway (GatewayConfig (..), defaultGatewayConfig)
 import FreeAgent.Backend.Usage (readHermesUsage, readUsageIdentity, renderUsageIdentity)
+import FreeAgent.Bus (BusPost, OBusPost)
+import FreeAgent.Bus.State (loadBusState, saveBusState)
 import FreeAgent.Cli.Bus (BusCommand, Depth (..), busParser, depthOpt, runBusCommand, runStatus)
 import FreeAgent.Cli.Config
   ( AcpCliConfig (..),
     BackendConfig (..),
+    BackendTag (..),
     CommandConfig (..),
     DshAcpConfig (..),
     DshConfig (..),
@@ -39,6 +41,7 @@ import FreeAgent.Cli.Config
     HermesConfig (..),
     KimiConfig (..),
     LlmConfig (..),
+    defaultBackendTag,
     parseAcpConfig,
     parseCommandConfig,
     parseDshAcpConfig,
@@ -47,8 +50,7 @@ import FreeAgent.Cli.Config
     parseLlmConfig,
     swallowedSeatOption,
   )
-import FreeAgent.Protocol.BusSnapshot (loadBusState, saveBusState)
-import FreeAgent.Protocol.Conversion (busConversion, renderMail)
+import FreeAgent.Protocol.Conversion (busConversion, hermesPrompt, kimiPrompt)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
     RebootConfig (..),
@@ -90,9 +92,6 @@ data HermesUsageSource
 -- Backend tag for default agent command
 -- ---------------------------------------------------------------------------
 
-data BackendTag = HermesTag | KimiTag | GatewayTag
-  deriving (Show, Eq)
-
 backendFlag :: Parser BackendTag
 backendFlag =
   option
@@ -100,7 +99,7 @@ backendFlag =
     ( long "backend"
         <> short 'b'
         <> metavar "BACKEND"
-        <> value HermesTag
+        <> value defaultBackendTag
         <> showDefault
         <> help "Agent backend for the default seat: hermes | kimi | gateway"
     )
@@ -286,7 +285,7 @@ defaultSessionFile :: FilePath -> [Text] -> FilePath
 defaultSessionFile root names = root </> ".sessions" </> T.unpack (agentNameOf names) <> ".sid"
 
 mailCommit :: Text -> K IO ((), [BusPost]) Text
-mailCommit agentName = K (pure . commit (busConversion agentName))
+mailCommit agentName = K (pure . commit (busConversion agentName []))
 
 carryOnEmit :: K IO () (AfterTurn, [OBusPost])
 carryOnEmit = K (const (pure (CarryOn, [])))
@@ -305,10 +304,9 @@ hermesSeat cfg = do
       agentName = agentNameOf names
       root = hcRoot cfg
       sessionFile = fromMaybe (defaultSessionFile root names) (hcSessionFile cfg)
-      framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       backend = hermesBackend (hcModel cfg) (hcProvider cfg) (hcReasoning cfg) (hcYolo cfg) sessionFile
       promptFor ((), storedBatch) =
-        pure (framedPrompt <> "\n\nUser messages:\n" <> renderMail storedBatch)
+        pure (hermesPrompt agentName storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
   pure (Seat agentName names root, backend, Channel (K promptFor) carryOnEmit, sessionFile)
@@ -319,7 +317,7 @@ runKimi cfg = do
       agentName = agentNameOf names
       sessionFile = fromMaybe (defaultSessionFile (kcRoot cfg) names) (kcSessionFile cfg)
       backend = kimiBackend (kcModel cfg) (kcProvider cfg) sessionFile
-      promptFor ((), storedBatch) = pure ("\n\nUser messages:\n" <> renderMail storedBatch)
+      promptFor ((), storedBatch) = pure (kimiPrompt storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
   runCliSeat (kcRoot cfg) (Seat agentName names (kcRoot cfg)) backend (Channel (K promptFor) carryOnEmit)

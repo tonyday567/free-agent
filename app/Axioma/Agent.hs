@@ -10,11 +10,11 @@ import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel))
 import Circuit.Post
-import Circuit.Post.Bus (BusPost)
 import Control.Monad (when)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Text qualified as T
 import FreeAgent.Agent (PostAgent, circuitAgent, meeting, runPosts, tape)
+import FreeAgent.Bus (BusPost)
 import Numeric.Natural (Natural)
 
 agentTopic :: Verbosity -> IO [Bool]

@@ -7,51 +7,71 @@ module Axioma.Protocol.Bus
   )
 where
 
+import Axioma.Protocol.Bus.Codec (codecTopic)
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
-import Circuit.Parser.Framing (RowError (..))
+import Circuit.Category (K (..))
+import Circuit.Channel (Step (..))
 import Circuit.Post (OPost (..), Post (..))
-import Circuit.Post.Bus (BPost', BusPost)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, displayException, try)
-import Control.Monad (when)
+import Control.Monad (foldM, when)
 import Data.List (sort)
 import Data.Text qualified as T
-import FreeAgent.Protocol.Bus (StamperError (..), commitStamper, decodeLogStrict, fromCommitted)
-import FreeAgent.Protocol.BusLog (commitShared, initialiseSharedLog, postLocal, readLogStrict, readSharedLog, syncShared, withBusFiles)
+import Data.Time (UTCTime)
+import FreeAgent.Bus
+import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readLogStrict, syncLog, withBusLock)
 import System.Directory (removePathForcibly)
 import System.FilePath ((</>))
-import System.IO (IOMode (AppendMode), withFile)
 import System.Timeout (timeout)
+
+commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')
+commitOne root state open = runK (step (commitPost root)) (state, open)
 
 busTopic :: Verbosity -> IO [Bool]
 busTopic verbosity = do
+  when (verbosity == Axioms) $ putStrLn "canonical post and JSONL codec"
+  codecChecks <- codecTopic verbosity
   when (verbosity == Axioms) $ putStrLn "incremental JSONL stamper"
   incrementalChecks <- do
     root <- tempRoot "free-agent-incremental-stamper"
-    _ <- postLocal root (OPost ["seed"] ["seat"] [] "seed")
-    shared <- initialiseSharedLog root
-    _ <- commitShared shared (OPost ["alice"] ["seat"] [] "one")
-    committed <- readSharedLog shared
+    initial <- loadLog root
+    (seeded, _) <- commitOne root initial (OPost ["seed"] ["seat"] [] "seed")
+    (committed, _) <- commitOne root seeded (OPost ["alice"] ["seat"] [] "one")
     commitCheck <-
-      checkV verbosity "shared commits extend the committed entries and graph index" $
-        map (node . snd) committed == [0, 1]
-          && map (post . snd) committed == ["seed", "one"]
-    _ <- postLocal root (OPost ["external"] ["seat"] [] "external")
-    syncShared shared
-    refreshed <- readSharedLog shared
+      checkV verbosity "explicit commits extend the committed entries and graph index" $
+        map (node . snd) (stamperPosts committed) == [0, 1]
+          && map (post . snd) (stamperPosts committed) == ["seed", "one"]
+    external <- loadLog root
+    _ <- commitOne root external (OPost ["external"] ["seat"] [] "external")
+    refreshed <- syncLog root committed
     emitCheck <-
       checkV verbosity "sync reconciles an external append into the same committed log" $
-        map (node . snd) refreshed == [0, 1, 2]
-          && map (post . snd) refreshed == ["seed", "one", "external"]
-    _ <- commitShared shared (OPost ["bob"] ["seat"] [] "two")
-    final <- readSharedLog shared
+        map (node . snd) (stamperPosts refreshed) == [0, 1, 2]
+          && map (post . snd) (stamperPosts refreshed) == ["seed", "one", "external"]
+    (final, _) <- commitOne root refreshed (OPost ["bob"] ["seat"] [] "two")
     disk <- readLogStrict (root </> "log.jsonl")
     logCheck <-
-      checkV verbosity "the shared log and complete JSONL log agree" $
-        final == disk
+      checkV verbosity "the in-memory log and complete JSONL log agree" $
+        stamperPosts final == disk
     removePathForcibly root
     pure [commitCheck, emitCheck, logCheck]
+
+  streamChecks <- do
+    root <- tempRoot "free-agent-commit-stream"
+    initial <- loadLog root
+    (final, ()) <-
+      runK
+        (step (commitPosts root))
+        (initial, [OPost ["event"] ["seat"] [] (T.pack (show i)) | i <- [1 .. 925 :: Int]])
+    disk <- readLogStrict (root </> "log.jsonl")
+    streamCheck <-
+      checkV verbosity "one loaded log commits a Gateway-sized event stream in order" $
+        map (node . snd) (stamperPosts final) == [0 .. 924]
+          && stamperPosts final == disk
+          && length (readSince final ["seat"] 900) == 25
+    removePathForcibly root
+    pure [streamCheck]
 
   when (verbosity == Axioms) $ putStrLn "canonical stamping"
   let seed = Post ["seed"] ["seat"] 0 [] "seed" :: BusPost
@@ -65,11 +85,27 @@ busTopic verbosity = do
           Right (_, stored) -> fst stored == "next" && node (snd stored) == 1
           Left _ -> False
         Left _ -> False
+      constantAppend = case initial of
+        Right state -> case commitStamper "next" (state {stamperEntries = error "previous entries evaluated"}, OPost ["alice"] ["seat"] [0] "good") of
+          Right (next, stored) -> case stamperEntries next of
+            latest : _ -> latest == stored
+            [] -> False
+          Left _ -> False
+        Left _ -> False
+      boundedRead = case initial of
+        Right state -> case commitStamper "next" (state, OPost ["alice"] ["seat"] [0] "good") of
+          Right (next, stored) ->
+            let bounded = next {stamperEntries = take 2 (stamperEntries next) <> [error "history before the cursor evaluated"]}
+             in readSince bounded ["seat"] 1 == [stored]
+          Left _ -> False
+        Left _ -> False
   stampingChecks <-
     sequence
       [ checkV verbosity "one gateway allocates the next identity and attaches metadata" valid,
         checkV verbosity "forward ancestry is rejected before commitment" invalid,
-        checkV verbosity "duplicate committed identities are rejected" duplicate
+        checkV verbosity "duplicate committed identities are rejected" duplicate,
+        checkV verbosity "commit conses without evaluating previous entries" constantAppend,
+        checkV verbosity "cursor reads stop at the first older entry" boundedRead
       ]
   when (verbosity == Axioms) $ putStrLn "bus malformed-row decode"
   decodeChecks <- do
@@ -92,18 +128,19 @@ busTopic verbosity = do
   when (verbosity == Axioms) $ putStrLn "same-process bus-handle exclusion"
   handleChecks <- do
     root <- tempRoot "free-agent-handle-exclusion"
-    _ <- postLocal root (OPost ["seed"] ["seat"] [] "seed")
+    seedLog <- loadLog root
+    _ <- commitOne root seedLog (OPost ["seed"] ["seat"] [] "seed")
     started <- newEmptyMVar
     result <- newEmptyMVar
-    early <- withBusFiles $ withFile (root </> "log.jsonl") AppendMode $ \_ -> do
+    early <- withBusLock root $ do
       _ <- forkIO $ do
         putMVar started ()
-        r <- try @SomeException (postLocal root (OPost ["writer"] ["seat"] [] "held"))
+        r <- try @SomeException (loadLog root >>= \state -> commitOne root state (OPost ["writer"] ["seat"] [] "held"))
         putMVar result r
       takeMVar started
       threadDelay 50_000
       timeout 1_000_000 (takeMVar result)
-    earlyCheck <- checkV verbosity "a same-process bus writer waits for an open log handle" $
+    earlyCheck <- checkV verbosity "a same-process bus writer waits for the file lock" $
       case early of
         Nothing -> True
         Just _ -> False
@@ -136,14 +173,16 @@ busTopic verbosity = do
       mapM_
         ( \(w, done) ->
             forkIO $ do
-              ids <-
-                mapM
-                  ( \i ->
-                      node . snd
-                        <$> postLocal root (OPost ["w" <> T.pack (show w)] ["seat"] [] (T.pack (show (w, i))))
+              writerInitial <- loadLog root
+              (_, ids) <-
+                foldM
+                  ( \(state, ids) i -> do
+                      (next, stored) <- commitOne root state (OPost ["w" <> T.pack (show w)] ["seat"] [] (T.pack (show (w, i))))
+                      pure (next, node (snd stored) : ids)
                   )
+                  (writerInitial, [])
                   [1 .. iterations]
-              putMVar done ids
+              putMVar done (reverse ids)
         )
         (zip [1 :: Int ..] dones)
       mapM takeMVar dones
@@ -160,4 +199,4 @@ busTopic verbosity = do
         pure [idsCheck, postsCheck]
     removePathForcibly root
     pure checks
-  pure (concat [incrementalChecks, stampingChecks, decodeChecks, handleChecks, lockChecks])
+  pure (concat [codecChecks, incrementalChecks, streamChecks, stampingChecks, decodeChecks, handleChecks, lockChecks])

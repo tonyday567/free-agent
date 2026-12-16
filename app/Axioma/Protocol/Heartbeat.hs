@@ -9,7 +9,7 @@ where
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Control.Monad (when)
-import FreeAgent.Protocol.BusState (defaultBusState)
+import FreeAgent.Bus.State (defaultBusState)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), clearRetirement, readHeartbeat, readRetirement, recordPid, writeRetirement)
 import System.Directory (removePathForcibly)
 import System.Posix.Process (getProcessID)

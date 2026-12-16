@@ -3,6 +3,8 @@
 -- | CLI configuration types and parsers for the unified @free-agent@ executable.
 module FreeAgent.Cli.Config
   ( BackendConfig (..),
+    BackendTag (..),
+    defaultBackendTag,
     HermesConfig (..),
     KimiConfig (..),
     DshConfig (..),
@@ -35,6 +37,12 @@ import Options.Applicative
 -- ---------------------------------------------------------------------------
 -- Backend sum type
 -- ---------------------------------------------------------------------------
+
+data BackendTag = HermesTag | KimiTag | GatewayTag
+  deriving (Show, Eq)
+
+defaultBackendTag :: BackendTag
+defaultBackendTag = HermesTag
 
 data BackendConfig
   = BackendHermes HermesConfig

@@ -16,7 +16,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
 import FreeAgent.Agent (Agent, actionAgent)
-import FreeAgent.Protocol.BusState (defaultBusState, readCursorAll, writeCursor)
+import FreeAgent.Bus.State (defaultBusState, readCursorAll, writeCursor)
 import FreeAgent.Protocol.Refresh
   ( RefreshObservation (..),
     RefreshRequest (..),

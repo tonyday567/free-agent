@@ -18,13 +18,13 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
 import Circuit.Post (OPost (..))
-import Circuit.Post.Bus (OBusPost)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, formatTime)
 import FreeAgent.Agent (Agent, runAgent)
-import FreeAgent.Protocol.BusState (BusState, RefreshPolicy (..), readCursorAll)
+import FreeAgent.Bus (OBusPost)
+import FreeAgent.Bus.State (BusState, RefreshPolicy (..), readCursorAll)
 import System.Directory (renameFile)
 
 data RefreshRequest = RefreshRequest

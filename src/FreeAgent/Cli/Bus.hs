@@ -48,10 +48,10 @@ module FreeAgent.Cli.Bus
   )
 where
 
-import Circuit.Parser.Framing (decodeOPost, encodeRow)
+import Circuit.Category (K (..))
+import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Parser.Json (decodeJson)
-import Circuit.Post (OPost (..), Post (..), deliversTo)
-import Circuit.Post.Bus (BPost', BusPost, OBusPost)
+import Circuit.Post (OPost (..), Post (..), deliversTo, nextStamp)
 import Control.Monad (forM_, unless, when)
 import Data.Foldable (traverse_)
 import Data.List (minimumBy, sortOn)
@@ -63,20 +63,20 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
-import FreeAgent.Agent (actionAgent)
-import FreeAgent.Cli.Config (rootOpt)
-import FreeAgent.Protocol.Bus (readSince)
-import FreeAgent.Protocol.BusFile (Flow (Continue), tailLog)
-import FreeAgent.Protocol.BusLog (initialiseSharedLog, postLocal, readLogStrict, readSharedLog)
-import FreeAgent.Protocol.BusSnapshot (loadBusState, saveBusState)
-import FreeAgent.Protocol.BusState
+import FreeAgent.Bus (BPost', BusPost, OBusPost, decodeOPost, encodeRow, readSince, stamperGraph, stamperPosts)
+import FreeAgent.Bus.File (Flow (Continue), tailLog)
+import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
+import FreeAgent.Bus.State
   ( BusState (..),
+    loadBusState,
     readCursor,
     readCursorAll,
     readCursorMaybe,
     registerNames,
+    saveBusState,
     writeCursor,
   )
+import FreeAgent.Cli.Config (rootOpt)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)
 import Numeric.Natural (Natural)
 import Options.Applicative
@@ -315,7 +315,8 @@ resolveRoot root = do
 postChecked :: FilePath -> OBusPost -> IO BPost'
 postChecked root p = do
   requireBus root
-  postLocal root p
+  committed <- loadLog root
+  snd <$> runK (step (commitPost root)) (committed, p)
 
 -- | The one wrong-root refusal: a root with no @log.jsonl@ is not a bus.
 noBusMessage :: FilePath -> Text
@@ -401,18 +402,18 @@ runWatch root names = do
     exitFailure
   state <- loadState root
   saveState root (registerNames names state)
-  shared <- initialiseSharedLog root
-  posts <- readSharedLog shared
-  let start = case posts of
-        [] -> 0
-        _ -> highestId posts + 1
-  _ <- tailLog shared names start (actionAgent watchBatch) []
+  committed <- loadLog root
+  let start = nextStamp (stamperGraph committed)
+      watchAgent =
+        Channel
+          (K (\((_, current), batch) -> pure (batch, current)))
+          ( K $ \(batch, current) -> do
+              traverse_ (TIO.putStrLn . encodeRow) batch
+              hFlush stdout
+              pure ((batch, current), Continue)
+          )
+  _ <- tailLog root names start watchAgent ([], committed)
   pure ()
-  where
-    watchBatch batch = do
-      traverse_ (TIO.putStrLn . encodeRow) batch
-      hFlush stdout
-      pure Continue
 
 -- | Strictly decode the complete log. A malformed row is an error, never an
 -- empty view; the diagnostic carries its 1-based row and 0-based character
@@ -427,10 +428,9 @@ runRead :: FilePath -> [Text] -> Maybe Since -> Maybe Natural -> Depth -> IO ()
 runRead root names since mThread depth = do
   root' <- resolveRoot root
   requireBus root'
-  let path = root' </> "log.jsonl"
-  posts <- loadPosts path
+  committed <- loadLog root'
   case mThread of
-    Just tid -> runThreadView posts tid depth
+    Just tid -> runThreadView (stamperPosts committed) tid depth
     Nothing -> do
       when (null names) $ do
         TIO.putStrLn "🔴 read requires NAME(s) or --edge ID"
@@ -439,7 +439,7 @@ runRead root names since mThread depth = do
         Nothing -> pure 0
         Just (SinceId pid) -> pure pid
         Just (SinceCursor name) -> readCursorAll <$> loadState root' <*> pure name
-      traverse_ (TIO.putStrLn . renderWirePost depth) (readSince posts names sinceId)
+      traverse_ (TIO.putStrLn . renderWirePost depth) (readSince committed names sinceId)
 
 -- | Print NAME's unread mail from the loaded cursor state. With
 -- @--mark-read@, save one whole snapshot advanced past the highest post shown.
@@ -447,11 +447,10 @@ runInbox :: FilePath -> Text -> Bool -> Depth -> IO ()
 runInbox root name markRead depth = do
   root' <- resolveRoot root
   requireBus root'
-  let path = root' </> "log.jsonl"
-  posts <- loadPosts path
+  committed <- loadLog root'
   state <- loadState root'
   let sinceId = readCursorAll state name
-      shown = readSince posts [name] sinceId
+      shown = readSince committed [name] sinceId
   traverse_ (TIO.putStrLn . renderWirePost depth) shown
   when (markRead && not (null shown)) $
     saveState root' (writeCursor name (highestId shown + 1) state)

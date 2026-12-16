@@ -16,8 +16,8 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Body, Channel (Channel), Step (..), bodyAsStep)
 import Circuit.Post
-import Circuit.Post.Bus (BusPost, OBusPost)
 import Data.Text (Text)
+import FreeAgent.Bus (BusPost, OBusPost)
 import Numeric.Natural (Natural)
 
 -- | A body with explicit state and interface.

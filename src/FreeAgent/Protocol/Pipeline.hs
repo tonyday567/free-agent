@@ -10,11 +10,11 @@ module FreeAgent.Protocol.Pipeline
     TurnError (..),
     TurnInput (..),
     TurnResult (..),
-    TurnAdapter (..),
+    TurnAgents (..),
     turnChannel,
     runTurn,
     runPureTurn,
-    pureAdapter,
+    pureAgents,
     selectBatch,
   )
 where
@@ -22,14 +22,13 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..), bodyAsStep, emit)
 import Circuit.Post (Post (..))
-import Circuit.Post.Bus (BPost, OBusPost)
 import Control.Monad (foldM)
 import Data.Text (Text)
 import Data.Text qualified as T
 import FreeAgent.Backend (BackendAgent, BackendOutcome (..), BackendSession (..), FailureKind, SendError)
-import FreeAgent.Protocol.Bus (Stamper, StamperError, commitStamper)
-import FreeAgent.Protocol.BusState (BusState, claimActiveBatch, clearActiveBatch, readCursorAll, writeCursor, writeTransaction)
-import FreeAgent.Protocol.Conversion (busConversion)
+import FreeAgent.Bus (BPost, OBusPost, Stamper, StamperError, commitStamper)
+import FreeAgent.Bus.State (BusState, claimActiveBatch, clearActiveBatch, readCursorAll, writeCursor, writeTransaction)
+import FreeAgent.Protocol.Conversion (attemptStarted, busConversion, derivedReplies)
 import Numeric.Natural (Natural)
 
 -- | Storage, durable bus state, and the backend session used to interpret them.
@@ -61,6 +60,7 @@ selectBatch agentName = Step $ \(bus, ordinary) ->
 data TurnInput = TurnInput
   { inputName :: Text,
     inputClaim :: [Natural],
+    inputAudience :: [Text],
     inputCursor :: Natural,
     inputPrompt :: Text,
     inputSession :: BackendSession
@@ -87,30 +87,31 @@ data TurnResult completed = TurnResult
   }
   deriving (Eq, Show)
 
--- | Effectful edges around the canonical turn. Publication is ordered and
--- immediate; outcome observation precedes completion; finishing runs before
--- completed or terminal settlement and can supply posts to publish afterwards.
-data TurnAdapter m log session completed = TurnAdapter
+-- | Agent edges around the canonical turn. Attempt-start and native event
+-- publication is ordered and immediate; derived replies follow terminal events;
+-- outcome observation precedes completion; finishing runs before completed or
+-- terminal settlement and can supply posts to publish afterwards.
+data TurnAgents m log session completed = TurnAgents
   { turnBackend :: BackendAgent (K m) session,
     turnPublish :: Step (,) (,) log log (K m) [OBusPost] (),
-    turnObserve :: BackendOutcome -> m (),
-    turnFinish :: BackendOutcome -> Settlement -> Pipeline log session -> m (Pipeline log session, Maybe completed, [OBusPost])
+    turnObserve :: Step (,) (,) () () (K m) BackendOutcome (),
+    turnFinish :: Step (,) (,) (Pipeline log session) (Pipeline log session) (K m) (BackendOutcome, Settlement) (Maybe completed, [OBusPost])
   }
 
 -- | Run one turn through its diagonal commit/emit body.
 runTurn ::
   (Monad m) =>
   TurnInput ->
-  TurnAdapter m log session completed ->
+  TurnAgents m log session completed ->
   Pipeline log session ->
   m (Pipeline log session, Either TurnError (TurnResult completed))
-runTurn input adapter initial = do
-  ((final, _), result) <- runK (step (bodyAsStep (turnChannel adapter))) (initial, input)
+runTurn input agents initial = do
+  ((final, _), result) <- runK (step (bodyAsStep (turnChannel agents))) (initial, input)
   pure (final, result)
 
 turnChannel ::
   (Monad m) =>
-  TurnAdapter m log session completed ->
+  TurnAgents m log session completed ->
   Channel
     (,)
     (,)
@@ -121,7 +122,7 @@ turnChannel ::
     (K m)
     TurnInput
     (Either TurnError (TurnResult completed))
-turnChannel adapter = Channel (K start) (K emitTurn)
+turnChannel agents = Channel (K start) (K emitTurn)
   where
     start (initial, input) =
       let agentName = inputName input
@@ -130,31 +131,39 @@ turnChannel adapter = Channel (K start) (K emitTurn)
        in if not claimed
             then pure (initial, Left TurnAmbiguous)
             else do
-              accepted <- runK (commit (turnBackend adapter)) (pipelineSession claimedState, inputPrompt input)
+              accepted <- runK (commit (turnBackend agents)) (pipelineSession claimedState, inputPrompt input)
               case accepted of
                 Left err ->
                   pure
                     ( claimedState {pipelineBus = clearActiveBatch agentName bus},
                       Left (TurnRefused err)
                     )
-                Right session -> pure (claimedState {pipelineSession = session}, Right input)
+                Right session -> do
+                  (stored, ()) <-
+                    runK
+                      (step (turnPublish agents))
+                      (pipelineLog claimedState, [attemptStarted agentName (inputClaim input)])
+                  pure (claimedState {pipelineLog = stored, pipelineSession = session}, Right input)
 
     emitTurn (state, Left err) = pure ((state, Left err), Left err)
     emitTurn (state, Right input) = do
-      (final, result) <- drain state input
+      (final, result) <- drain state input []
       pure ((final, Right input), Right result)
 
-    drain state input = do
-      (session, event) <- runK (emit (turnBackend adapter)) (pipelineSession state)
-      let (outcome, open) = emit (busConversion (inputName input)) event
-      (stored, ()) <- runK (step (turnPublish adapter)) (pipelineLog state, open)
+    drain state input native = do
+      (session, event) <- runK (emit (turnBackend agents)) (pipelineSession state)
+      let (outcome, open) = emit (busConversion (inputName input) (inputClaim input)) event
+      (stored, ()) <- runK (step (turnPublish agents)) (pipelineLog state, open)
       let next = state {pipelineLog = stored, pipelineSession = session}
+          events = native <> open
       case outcome of
-        Nothing -> drain next input
-        Just result -> settle next input result
+        Nothing -> drain next input events
+        Just result -> do
+          (projected, ()) <- runK (step (turnPublish agents)) (pipelineLog next, derivedReplies (inputAudience input) events)
+          settle next {pipelineLog = projected} input result
 
     settle state input outcome = do
-      turnObserve adapter outcome
+      _ <- runK (step (turnObserve agents)) ((), outcome)
       let agentName = inputName input
           settlement = classifySettlement (inputSession input) outcome
           cleared = state {pipelineBus = clearAfterOutcome agentName outcome (pipelineBus state)}
@@ -164,9 +173,9 @@ turnChannel adapter = Channel (K start) (K emitTurn)
         _ -> pure (cleared, TurnResult outcome settlement Nothing)
 
     finish state input settlement outcome = do
-      (finished, completed, extra) <- turnFinish adapter outcome settlement state
+      (finished, (completed, extra)) <- runK (step (turnFinish agents)) (state, (outcome, settlement))
       let settled = finished {pipelineBus = settleBatch (inputName input) (inputCursor input) (pipelineBus finished)}
-      (stored, ()) <- runK (step (turnPublish adapter)) (pipelineLog settled, extra)
+      (stored, ()) <- runK (step (turnPublish agents)) (pipelineLog settled, extra)
       pure (settled {pipelineLog = stored}, TurnResult outcome settlement completed)
 
 settleBatch :: Text -> Natural -> BusState -> BusState
@@ -200,22 +209,22 @@ outcomeDetail kind why = T.pack (show kind) <> ": " <> why
 -- | Specialise the canonical turn to pure stamping.
 runPureTurn ::
   TurnInput ->
-  TurnAdapter (Either StamperError) (Stamper meta) session completed ->
+  TurnAgents (Either StamperError) (Stamper meta) session completed ->
   PurePipeline meta session ->
   Either StamperError (PurePipeline meta session, Either TurnError (TurnResult completed))
 runPureTurn = runTurn
 
-pureAdapter ::
+pureAgents ::
   meta ->
   BackendAgent (->) session ->
-  TurnAdapter (Either StamperError) (Stamper meta) session ()
-pureAdapter metadata backend =
-  TurnAdapter
+  TurnAgents (Either StamperError) (Stamper meta) session ()
+pureAgents metadata backend =
+  TurnAgents
     { turnBackend = liftBackend backend,
       turnPublish = publishPure metadata,
-      turnObserve = const (pure ()),
-      turnFinish = \_ settlement state ->
-        pure (state, if settlement == SettlementCompleted then Just () else Nothing, [])
+      turnObserve = Step $ K $ \((), _) -> pure ((), ()),
+      turnFinish = Step $ K $ \(state, (_, settlement)) ->
+        pure (state, (if settlement == SettlementCompleted then Just () else Nothing, []))
     }
 
 liftBackend :: (Monad m) => BackendAgent (->) session -> BackendAgent (K m) session

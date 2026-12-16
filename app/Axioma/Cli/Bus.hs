@@ -8,9 +8,9 @@ where
 
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
-import Circuit.Parser.Framing (decodeRow)
+import Circuit.Category (K (..))
+import Circuit.Channel (Step (..))
 import Circuit.Post (OPost (..), Post (..), closePost, deliversTo)
-import Circuit.Post.Bus (OBusPost)
 import Control.Exception (SomeException, bracket, try)
 import Control.Monad (when)
 import Data.Either (isLeft)
@@ -20,10 +20,10 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
+import FreeAgent.Bus (BPost', OBusPost, Stamper, decodeRow)
+import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
+import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, saveBusState, writeCursor)
 import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyEdgeFlag, busParser, checkEdgeId, runBusCommand, runStatus, seatCircle, threadComponents)
-import FreeAgent.Protocol.BusLog (postLocal, readFileStrict, readLogStrict)
-import FreeAgent.Protocol.BusSnapshot (loadBusState, saveBusState)
-import FreeAgent.Protocol.BusState (BusState (..), defaultBusState, readCursorAll, writeCursor)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, recordPid, writeRetirement)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info, renderFailure)
@@ -32,6 +32,9 @@ import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, hFlush, stdout, withFile)
 import System.Posix.Process (getProcessID)
 import System.Process (createProcess, getPid, proc, waitForProcess)
+
+commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')
+commitOne root state open = runK (step (commitPost root)) (state, open)
 
 parseTimeText :: Text -> Maybe UTCTime
 parseTimeText = parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S" . T.unpack
@@ -82,10 +85,17 @@ cliBusTopic verbosity = do
   when (verbosity == Axioms) $ putStrLn "bus unified status"
   statusChecks <- do
     root <- tempRoot "free-agent-unified-status"
-    _ <- postLocal root (OPost ["retired"] [] [] "retired historical evidence")
-    _ <- postLocal root (OPost ["participant"] [] [] "participant historical evidence")
-    _ <- postLocal root (OPost ["alice"] ["busy"] [] "old mail")
-    _ <- postLocal root (OPost ["alice"] ["busy"] [] "new mail")
+    initial <- loadLog root
+    _ <-
+      runK
+        (step (commitPosts root))
+        ( initial,
+          [ OPost ["retired"] [] [] "retired historical evidence",
+            OPost ["participant"] [] [] "participant historical evidence",
+            OPost ["alice"] ["busy"] [] "old mail",
+            OPost ["alice"] ["busy"] [] "new mail"
+          ]
+        )
     pid <- getProcessID
     let baseState =
           writeCursor "busy" 3
@@ -179,7 +189,8 @@ cliBusTopic verbosity = do
   when (verbosity == Axioms) $ putStrLn "bus post --edge"
   flagChecks <- do
     root <- tempRoot "free-agent-post-flags"
-    _ <- postLocal root (OPost ["human"] ["seat"] [] "parent")
+    initial <- loadLog root
+    _ <- commitOne root initial (OPost ["human"] ["seat"] [] "parent")
     let parseFlags = execParserPure defaultPrefs (info (busParser) mempty)
     parseChecks <-
       sequence
@@ -266,7 +277,8 @@ cliBusTopic verbosity = do
   when (verbosity == Axioms) $ putStrLn "glyph payload is text"
   glyphChecks <- do
     root <- tempRoot "free-agent-glyph-text"
-    _ <- postLocal root (OPost ["runner"] ["seat"] [] "🛑")
+    initial <- loadLog root
+    _ <- commitOne root initial (OPost ["runner"] ["seat"] [] "🛑")
     stored <- readLogStrict (root </> "log.jsonl")
     glyphCheck <- case map snd stored of
       [p] ->

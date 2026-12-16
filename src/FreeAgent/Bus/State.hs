@@ -1,9 +1,31 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | Canonical JSON codec and whole-snapshot file runner for pure 'BusState'.
-module FreeAgent.Protocol.BusSnapshot
-  ( busStatePath,
+-- | Bus and harness state as a snapshot value. Names are addresses, including
+-- topics; agents are identities with subscriptions. The canonical JSON codec
+-- and whole-snapshot file runner live beside the value and its transitions.
+module FreeAgent.Bus.State
+  ( BusState (..),
+    RefreshPolicy (..),
+    defaultBusState,
+    registerNames,
+    registerAgent,
+    readRefreshPolicy,
+    writeRefreshPolicy,
+    writeRefreshOverride,
+    clearRefreshOverride,
+    readCursor,
+    readCursorAll,
+    readCursorMaybe,
+    writeCursor,
+    readTransaction,
+    writeTransaction,
+    recoverTransaction,
+    readActiveBatch,
+    claimActiveBatch,
+    clearActiveBatch,
+    recoverCommittedActive,
+    busStatePath,
     encodeBusState,
     decodeBusState,
     loadBusState,
@@ -13,19 +35,111 @@ where
 
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Exception (IOException, try)
+import Data.Foldable (toList)
 import Data.Map (Map)
 import Data.Map qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Scientific (floatingOrInteger, toBoundedInteger)
+import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
-import FreeAgent.Protocol.BusState
 import Numeric.Natural (Natural)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
+import System.Posix.Types (CPid)
+
+data RefreshPolicy = RefreshPolicy
+  { policyTokens :: Int,
+    policyPreReboot :: Maybe Text,
+    policyPostReboot :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+data BusState = BusState
+  { busNames :: Set Text,
+    busAgents :: Map Text (Set Text),
+    busCursors :: Map Text Natural,
+    busTransactions :: Map Text Natural,
+    busPids :: Map Text CPid,
+    busRetirements :: Set Text,
+    busActiveBatches :: Map Text [Natural],
+    busRefreshDefault :: Maybe RefreshPolicy,
+    busRefreshOverrides :: Map Text (Maybe RefreshPolicy)
+  }
+  deriving (Eq, Show)
+
+defaultBusState :: BusState
+defaultBusState = BusState Set.empty Map.empty Map.empty Map.empty Map.empty Set.empty Map.empty Nothing Map.empty
+
+registerNames :: (Foldable f) => f Text -> BusState -> BusState
+registerNames names state = state {busNames = Set.union (busNames state) (Set.fromList (toList names))}
+
+registerAgent :: Text -> Set Text -> BusState -> BusState
+registerAgent agent subscriptions state =
+  (registerNames subscriptions state)
+    { busAgents = Map.insert agent subscriptions (busAgents state)
+    }
+
+readRefreshPolicy :: Text -> BusState -> Maybe RefreshPolicy
+readRefreshPolicy name state = fromMaybe (busRefreshDefault state) (Map.lookup name (busRefreshOverrides state))
+
+writeRefreshPolicy :: Maybe RefreshPolicy -> BusState -> BusState
+writeRefreshPolicy policy state = state {busRefreshDefault = policy}
+
+writeRefreshOverride :: Text -> Maybe RefreshPolicy -> BusState -> BusState
+writeRefreshOverride name policy state = state {busRefreshOverrides = Map.insert name policy (busRefreshOverrides state)}
+
+clearRefreshOverride :: Text -> BusState -> BusState
+clearRefreshOverride name state = state {busRefreshOverrides = Map.delete name (busRefreshOverrides state)}
+
+readCursor :: Natural -> BusState -> Text -> Natural
+readCursor tip state name = fromMaybe tip (readCursorMaybe state name)
+
+readCursorAll :: BusState -> Text -> Natural
+readCursorAll state = fromMaybe 0 . readCursorMaybe state
+
+readCursorMaybe :: BusState -> Text -> Maybe Natural
+readCursorMaybe state name = Map.lookup name (busCursors state)
+
+writeCursor :: Text -> Natural -> BusState -> BusState
+writeCursor name pid state = state {busCursors = Map.insert name pid (busCursors state)}
+
+readTransaction :: BusState -> Text -> Maybe Natural
+readTransaction state name = Map.lookup name (busTransactions state)
+
+writeTransaction :: Text -> Natural -> BusState -> BusState
+writeTransaction name pid state = state {busTransactions = Map.insert name pid (busTransactions state)}
+
+recoverTransaction :: Maybe Natural -> Maybe Natural -> Maybe Natural
+recoverTransaction completed current = do
+  pid <- completed
+  case current of
+    Nothing -> Just pid
+    Just cursor
+      | pid > cursor -> Just pid
+      | otherwise -> Nothing
+
+readActiveBatch :: BusState -> Text -> Maybe [Natural]
+readActiveBatch state name = Map.lookup name (busActiveBatches state)
+
+claimActiveBatch :: Text -> [Natural] -> BusState -> (Bool, BusState)
+claimActiveBatch name batchIds state
+  | Map.member name (busActiveBatches state) = (False, state)
+  | otherwise = (True, state {busActiveBatches = Map.insert name batchIds (busActiveBatches state)})
+
+clearActiveBatch :: Text -> BusState -> BusState
+clearActiveBatch name state = state {busActiveBatches = Map.delete name (busActiveBatches state)}
+
+recoverCommittedActive :: Text -> BusState -> BusState
+recoverCommittedActive name state =
+  case (readTransaction state name, readActiveBatch state name) of
+    (Just nextCursor, Just activeIds)
+      | all (< nextCursor) activeIds -> clearActiveBatch name state
+    _ -> state
 
 busStatePath :: FilePath -> FilePath
 busStatePath root = root </> "state.json"

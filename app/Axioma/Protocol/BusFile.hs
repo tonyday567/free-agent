@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Shared-log following and process-owned bus state witnesses.
+-- | Explicit-log following and process-owned bus state witnesses.
 module Axioma.Protocol.BusFile
   ( busFileTopic,
   )
@@ -9,23 +9,26 @@ where
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (..))
+import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Post (OPost (..), Post (..))
 import Control.Concurrent (forkIO, killThread, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, threadDelay)
 import Control.Monad (when)
 import Data.List (sort)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
-import FreeAgent.Protocol.Bus (readSince)
-import FreeAgent.Protocol.BusFile (Flow (..), tailLog)
-import FreeAgent.Protocol.BusLog (commitShared, initialiseSharedLog, postLocal, readSharedLog)
-import FreeAgent.Protocol.BusSnapshot (decodeBusState, encodeBusState, loadBusState, saveBusState)
-import FreeAgent.Protocol.BusState
+import Data.Time (UTCTime)
+import FreeAgent.Bus (BPost', OBusPost, Stamper, readSince, stamperPosts)
+import FreeAgent.Bus.File (Flow (..), tailLog)
+import FreeAgent.Bus.Log (commitPost, loadLog)
+import FreeAgent.Bus.State
   ( BusState (..),
     RefreshPolicy (..),
     claimActiveBatch,
     clearRefreshOverride,
+    decodeBusState,
     defaultBusState,
+    encodeBusState,
+    loadBusState,
     readActiveBatch,
     readCursor,
     readCursorAll,
@@ -34,6 +37,7 @@ import FreeAgent.Protocol.BusState
     recoverTransaction,
     registerAgent,
     registerNames,
+    saveBusState,
     writeCursor,
     writeRefreshOverride,
     writeRefreshPolicy,
@@ -43,45 +47,51 @@ import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
 import System.Directory (listDirectory, removePathForcibly)
 import System.Timeout (timeout)
 
+commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')
+commitOne root state open = runK (step (commitPost root)) (state, open)
+
 busFileTopic :: Verbosity -> IO [Bool]
 busFileTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "shared-log tailLog"
+  when (verbosity == Axioms) $ putStrLn "explicit-log tailLog"
   root <- tempRoot "free-agent-tail-axioma"
-  shared <- initialiseSharedLog root
+  initial <- loadLog root
   collected <- newMVar []
   let batchAgent = Channel (K commitBatch) (K emitBatch)
-      commitBatch ((n, _), storedBatch) = do
+      commitBatch (((n, _), committed), storedBatch) = do
         modifyMVar_ collected (pure . ((n, storedBatch) :))
-        pure (n + 1, storedBatch)
-      emitBatch (n, storedBatch) =
-        pure ((n, storedBatch), if any ((== "halt") . post . snd) storedBatch then Halt else Continue)
+        pure ((n + 1, storedBatch), committed)
+      emitBatch ((n, storedBatch), committed) =
+        pure (((n, storedBatch), committed), if any ((== "halt") . post . snd) storedBatch then Halt else Continue)
       bodies batches = map (post . snd) (concatMap snd batches)
       await wanted = do
         batches <- readMVar collected
         if wanted `elem` bodies batches
           then pure True
           else threadDelay 10_000 >> await wanted
-  _ <- commitShared shared (OPost ["human"] ["test"] [] "one")
+  (seeded, _) <- commitOne root initial (OPost ["human"] ["test"] [] "one")
   done <- newEmptyMVar
-  tid <- forkIO $ tailLog shared ["test"] 0 batchAgent (0 :: Int, []) >>= putMVar done
+  tid <- forkIO $ tailLog root ["test"] 0 batchAgent ((0 :: Int, []), seeded) >>= putMVar done
   observed <- timeout 5_000_000 $ do
     firstSeen <- await "one"
-    _ <- postLocal root (OPost ["human"] ["test"] [] "two")
+    external <- loadLog root
+    _ <- commitOne root external (OPost ["human"] ["test"] [] "two")
     secondSeen <- await "two"
-    _ <- commitShared shared (OPost ["human"] ["test"] [] "halt")
+    latest <- loadLog root
+    _ <- commitOne root latest (OPost ["human"] ["test"] [] "halt")
     finalState <- takeMVar done
     pure (firstSeen, secondSeen, finalState)
   case observed of
     Nothing -> killThread tid
     Just _ -> pure ()
   finalBatches <- reverse <$> readMVar collected
-  _ <- commitShared shared (OPost ["human"] ["test"] [] "four")
-  allPosts <- readSharedLog shared
+  latest <- loadLog root
+  (completed, _) <- commitOne root latest (OPost ["human"] ["test"] [] "four")
+  let allPosts = stamperPosts completed
   followChecks <- case observed of
-    Nothing -> sequence [checkV verbosity "shared-log follower completes" False]
-    Just (firstSeen, secondSeen, finalState) ->
+    Nothing -> sequence [checkV verbosity "explicit-log follower completes" False]
+    Just (firstSeen, secondSeen, (finalState, _)) ->
       sequence
-        [ checkV verbosity "a local commit wakes the follower without file rediscovery" $
+        [ checkV verbosity "the initial committed state is available to the follower" $
             firstSeen && take 1 (bodies finalBatches) == ["one"],
           checkV verbosity "an external commit syncs into the same follower sequence" $
             secondSeen && "two" `elem` bodies finalBatches,
@@ -92,13 +102,13 @@ busFileTopic verbosity = do
           checkV verbosity "history queries remain available after the follower halts" $
             map (post . snd) allPosts == ["one", "two", "halt", "four"]
         ]
-  secondFollower <- timeout 5_000_000 (tailLog shared ["test"] 2 batchAgent (0 :: Int, []))
+  secondFollower <- timeout 5_000_000 (tailLog root ["test"] 2 batchAgent ((0 :: Int, []), completed))
   pointerCheck <-
     checkV verbosity "followers have independent pointers and queries do not consume history" $
       case secondFollower of
-        Just (1, batch) ->
+        Just ((1, batch), _) ->
           map (post . snd) batch == ["halt", "four"]
-            && map (post . snd) (readSince allPosts ["test"] 3) == ["four"]
+            && map (post . snd) (readSince completed ["test"] 3) == ["four"]
         _ -> False
   when (verbosity == Axioms) $ putStrLn "transaction recovery"
   recoveryChecks <-

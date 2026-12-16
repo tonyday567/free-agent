@@ -1,6 +1,6 @@
--- | Effectful following of a shared committed log. File notifications are only
--- wake-ups for external writers; the shared stamper owns decoding and history.
-module FreeAgent.Protocol.BusFile
+-- | Effectful following of an explicit committed log. File notifications are
+-- wake-ups for external writers; the 'Stamper' owns decoding and history.
+module FreeAgent.Bus.File
   ( Flow (..),
     tailLog,
   )
@@ -8,7 +8,6 @@ where
 
 import Circuit.Category (K)
 import Circuit.Post (nextStamp)
-import Circuit.Post.Bus (BPost')
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM
   ( atomically,
@@ -17,9 +16,10 @@ import Control.Concurrent.STM
     tryPutTMVar,
   )
 import Data.Text (Text)
+import Data.Time (UTCTime)
 import FreeAgent.Agent (Agent, runAgent)
-import FreeAgent.Protocol.Bus (readSince, stamperGraph, stamperPosts)
-import FreeAgent.Protocol.BusLog (SharedLog, logChanged, sharedPath, sharedSnapshot, syncShared)
+import FreeAgent.Bus (BPost', Stamper, readSince, stamperGraph)
+import FreeAgent.Bus.Log (logPath, syncLog)
 import Numeric.Natural (Natural)
 import System.FSNotify (Event (..), watchDir, withManager)
 import System.FilePath (takeDirectory, takeFileName)
@@ -29,14 +29,14 @@ data Flow = Continue | Halt
   deriving (Eq, Show)
 
 tailLog ::
-  SharedLog ->
+  FilePath ->
   [Text] ->
   Natural ->
-  Agent (K IO) s [BPost'] Flow ->
-  s ->
-  IO s
-tailLog shared names startCursor agent initial = do
-  let path = sharedPath shared
+  Agent (K IO) (s, Stamper UTCTime) [BPost'] Flow ->
+  (s, Stamper UTCTime) ->
+  IO (s, Stamper UTCTime)
+tailLog root names startCursor agent initial = do
+  let path = logPath root
       logName = takeFileName path
       dir = takeDirectory path
   withManager $ \mgr -> do
@@ -46,22 +46,19 @@ tailLog shared names startCursor agent initial = do
       pure ()
     follow startCursor initial signal
   where
-    follow cursor state signal = do
-      (stamper, version) <- sharedSnapshot shared
+    follow cursor state@(_, stamper) signal = do
       let tip = nextStamp (stamperGraph stamper)
       if tip > cursor
         then do
-          let posts = readSince (stamperPosts stamper) names cursor
+          let posts = readSince stamper names cursor
           (next, halted) <- deliver state posts
           if halted
             then pure next
             else follow tip next signal
         else do
-          _ <-
-            timeout 1_000_000 $
-              atomically (logChanged shared version <|> takeTMVar signal)
-          syncShared shared
-          follow cursor state signal
+          _ <- timeout 1_000_000 (atomically (takeTMVar signal <|> pure ()))
+          synced <- syncLog root stamper
+          follow cursor (fst state, synced) signal
 
     deliver state [] = pure (state, False)
     deliver state posts = do

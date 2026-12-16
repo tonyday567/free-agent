@@ -25,6 +25,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8)
 import Network.HTTP.Client
 import Network.HTTP.Types (RequestHeaders)
+import Network.HTTP.Types.Status (statusCode)
 import System.Environment (lookupEnv)
 import Prelude
 
@@ -80,13 +81,16 @@ openGateway cfg = do
             requestBody = RequestBodyLBS (BL.fromStrict (encodeJson (JObject [("cwd", JString (T.pack (gwCwd cfg)))])))
           }
   resp <- httpLbs req mgr
-  case decodeJson (BL.toStrict (responseBody resp)) of
-    Left e -> throwIO (userError ("🔴 api_server session create: " <> e))
-    Right v -> do
-      let sid = textAt ["session", "id"] v
-      if T.null sid
-        then throwIO (userError "🔴 api_server session create: no session.id in response")
-        else pure (GatewayClient cfg mgr key sid)
+  let status = statusCode (responseStatus resp)
+  if status < 200 || status >= 300
+    then throwIO (userError ("🔴 api_server session create: HTTP " <> show status))
+    else case decodeJson (BL.toStrict (responseBody resp)) of
+      Left e -> throwIO (userError ("🔴 api_server session create: " <> e))
+      Right v -> do
+        let sid = textAt ["session", "id"] v
+        if T.null sid
+          then throwIO (userError "🔴 api_server session create: no session.id in response")
+          else pure (GatewayClient cfg mgr key sid)
 
 -- ---------------------------------------------------------------------------
 -- SSE framing

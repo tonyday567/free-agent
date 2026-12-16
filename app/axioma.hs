@@ -2,6 +2,7 @@
 module Main (main) where
 
 import Axioma.Agent (agentTopic)
+import Axioma.Backend (backendTopic)
 import Axioma.Backend.Acp (acpTopic)
 import Axioma.Backend.Activity (activityTopic)
 import Axioma.Backend.Cli (cliTopic)
@@ -22,9 +23,10 @@ topics =
     ("stdports", "process framing, death-as-content, merged stdio, and honest doubles (S1-S6)", stdPortsTopic),
     ("bus", "file-log kernel, decoding, and lock witnesses", busTopic),
     ("bus-cli", "bus CLI status, thread reading, and post projections", cliBusTopic),
-    ("bus-file", "process-owned bus state and shared-log following", busFileTopic),
+    ("bus-file", "process-owned bus state and explicit-log following", busFileTopic),
     ("heartbeat", "pid-backed liveness and independent retirement state", heartbeatTopic),
     ("cli", "backend interruption and tool-iteration ceiling classifiers", cliTopic),
+    ("backend", "native backend recipes, output projections, and command processes", backendTopic),
     ("gateway", "gateway SSE frame decoding", gatewayTopic),
     ("refresh", "live JSON policy, composable requests, and session preservation", refreshTopic),
     ("runtime", "channel-owned state and silent Either error boundaries", runtimeTopic),

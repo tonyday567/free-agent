@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | CLI invocation recipes and transcript evidence.
+-- | CLI invocation recipes.
 --
 -- A 'Cli' recipe describes how to invoke an external CLI agent (hermes, kimi,
 -- or any shell command). 'FreeAgent.Backend' owns execution and settlement.
@@ -11,6 +11,7 @@ module FreeAgent.Backend.Cli
     kimiCli,
     kimiText,
     dshCli,
+    dshText,
     hermesCli,
     parseSessionId,
     cleanCliOut,
@@ -18,19 +19,12 @@ module FreeAgent.Backend.Cli
     -- * Classification
     cliInterrupted,
     cliCeiling,
-
-    -- * Transcript
-    TranscriptOutcome (..),
-    TranscriptRecord (..),
-    encodeTranscriptLine,
   )
 where
 
-import Data.Char (chr, ord)
 import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Time.Clock (UTCTime)
 import System.Exit (ExitCode (..))
 import System.FilePath ((-<.>))
 
@@ -257,7 +251,7 @@ parseSessionId out =
 -- Exit 130 is SIGINT (128 + 2), and the CLI says so in words:
 -- @Operation interrupted: waiting for model response (N.Ns elapsed)@.
 -- The predicate names the outcome; 'FreeAgent.Backend' and its runtime own
--- recovery and cursor policy.
+-- outcome and cursor policy.
 cliInterrupted :: ExitCode -> Text -> Bool
 cliInterrupted code raw =
   code == ExitFailure 130 || "Operation interrupted" `T.isInfixOf` raw
@@ -350,69 +344,3 @@ hermesCli model provider reasoning yolo sessionFile =
     }
   where
     usageFile = sessionFile -<.> "usage.json"
-
-data TranscriptOutcome = TranscriptSettled | TranscriptCancelled | TranscriptFailed
-  deriving (Eq, Show)
-
--- | One transcript record, as JSONL appended to the transcript log.
--- A failed record carries the attempt number (1-based over all
--- invocations of the turn, initial included) and its raw evidence is
--- bounded — a crashed backend can stream unboundedly.
-data TranscriptRecord = TranscriptRecord
-  { trStamp :: Int,
-    trTimestamp :: UTCTime,
-    trExitCode :: Int,
-    trElapsedMs :: Int,
-    trOutcome :: TranscriptOutcome,
-    trAttempt :: Maybe Int,
-    trSessionId :: Maybe Text,
-    trRaw :: Text
-  }
-
--- | Encode a transcript record as a single JSON line (no trailing newline).
-encodeTranscriptLine :: TranscriptRecord -> Text
-encodeTranscriptLine r =
-  "{"
-    <> kv "post_id" (T.pack (show (trStamp r)))
-    <> ","
-    <> kv "ts" ("\"" <> escapeText (T.pack (show (trTimestamp r))) <> "\"")
-    <> ","
-    <> kv "exit_code" (T.pack (show (trExitCode r)))
-    <> ","
-    <> kv "elapsed_ms" (T.pack (show (trElapsedMs r)))
-    <> ","
-    <> kv
-      "outcome"
-      ( case trOutcome r of
-          TranscriptSettled -> "\"settled\""
-          TranscriptCancelled -> "\"cancelled\""
-          TranscriptFailed -> "\"failed\""
-      )
-    <> ","
-    <> kv "attempt" (maybe "null" (\n -> T.pack (show n)) (trAttempt r))
-    <> ","
-    <> kv "session_id" (maybe "null" (\t -> "\"" <> escapeText t <> "\"") (trSessionId r))
-    <> ","
-    <> kv "raw" ("\"" <> escapeText (trRaw r) <> "\"")
-    <> "}"
-  where
-    kv k v = "\"" <> k <> "\":" <> v
-
--- | Minimal JSON string escaping: backslash, double-quote, control chars.
-escapeText :: Text -> Text
-escapeText = T.concatMap escChar
-  where
-    escChar c
-      | c == '\\' = "\\\\"
-      | c == '\"' = "\\\""
-      | c == '\n' = "\\n"
-      | c == '\r' = "\\r"
-      | c == '\t' = "\\t"
-      | c < '\x20' = "\\u" <> T.justifyRight 4 '0' (T.pack (showHex (fromEnum c) ""))
-      | otherwise = T.singleton c
-    showHex n s = case n `divMod` 16 of
-      (0, d) -> hexDigit d : s
-      (q, d) -> showHex q (hexDigit d : s)
-    hexDigit d
-      | d < 10 = chr (ord '0' + d)
-      | otherwise = chr (ord 'a' + d - 10)

@@ -16,7 +16,7 @@ import Control.Exception (IOException, try)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
-import FreeAgent.Protocol.BusState (BusState, busPids, busRetirements)
+import FreeAgent.Bus.State (BusState, busPids, busRetirements)
 import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.Posix.Signals (nullSignal, signalProcess)
 import System.Posix.Types (CPid)
