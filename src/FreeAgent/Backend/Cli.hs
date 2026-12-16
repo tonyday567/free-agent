@@ -325,7 +325,7 @@ hermesCli model provider reasoning yolo sessionFile =
       cliArgv = \prompt mSid ->
         ["-z", T.unpack prompt]
           <> maybe [] (\m -> ["-m", T.unpack m]) model
-          <> maybe [] (\p -> ["-p", T.unpack p]) provider
+          <> maybe [] (\p -> ["--provider", T.unpack p]) provider
           <> maybe [] (\r -> ["--reasoning", T.unpack r]) reasoning
           <> ["--usage-file", usageFile]
           <> (if yolo then ["--yolo"] else [])

@@ -12,7 +12,7 @@ import Control.Monad (when)
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import FreeAgent.Backend
-import FreeAgent.Backend.Cli (cleanCliOut, dshText, kimiText)
+import FreeAgent.Backend.Cli (Cli (..), cleanCliOut, dshText, hermesCli, kimiText)
 import FreeAgent.Cli.Config (BackendTag (..), defaultBackendTag)
 import System.Timeout (timeout)
 
@@ -34,6 +34,22 @@ recipeWitnesses verbosity = do
   sequence
     [ checkV verbosity "the bare executable default selects Hermes" $
         defaultBackendTag == HermesTag,
+      checkV verbosity "the Hermes provider override uses the inference provider flag" $
+        cliArgv (hermesCli (Just "k3.1-pro") (Just "kimi2-coding") (Just "high") True "seat.sid") "prompt" (Just "session-1")
+          == [ "-z",
+               "prompt",
+               "-m",
+               "k3.1-pro",
+               "--provider",
+               "kimi2-coding",
+               "--reasoning",
+               "high",
+               "--usage-file",
+               "seat.usage.json",
+               "--yolo",
+               "--resume",
+               "session-1"
+             ],
       checkV verbosity "named process constructors expose one-shot file sessions" $
         hermesCaps == BackendCapabilities HermesBackend FileSessions OneShot True
           && kimiCaps == BackendCapabilities KimiBackend FileSessions OneShot True
@@ -110,4 +126,3 @@ drainEvents session = do
       case event of
         Output _ -> go (event : acc)
         Settled _ -> pure (reverse (event : acc))
-
