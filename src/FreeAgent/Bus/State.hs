@@ -2,8 +2,9 @@
 {-# LANGUAGE TypeApplications #-}
 
 -- | Bus and harness state as a snapshot value. Names are addresses, including
--- topics; agents are identities with subscriptions. The canonical JSON codec
--- and whole-snapshot file runner live beside the value and its transitions.
+-- topics; agents are identities with subscriptions. The canonical JSON codec,
+-- locked whole-snapshot operations, and owned checkpoint merge live beside the
+-- value and its transitions.
 module FreeAgent.Bus.State
   ( BusState (..),
     RefreshPolicy (..),
@@ -29,12 +30,16 @@ module FreeAgent.Bus.State
     encodeBusState,
     decodeBusState,
     loadBusState,
+    modifyBusState,
     saveBusState,
+    checkpointBusState,
   )
 where
 
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
+import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, try)
+import Control.Monad (void)
 import Data.Foldable (toList)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -48,8 +53,9 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
 import Numeric.Natural (Natural)
-import System.Directory (doesFileExist)
-import System.FilePath ((</>))
+import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.FileLock (SharedExclusive (Exclusive, Shared), withTryFileLock)
+import System.FilePath ((<.>), (</>))
 import System.Posix.Types (CPid)
 
 data RefreshPolicy = RefreshPolicy
@@ -146,6 +152,17 @@ busStatePath root = root </> "state.json"
 
 loadBusState :: FilePath -> IO (Either Text BusState)
 loadBusState root = do
+  exists <- doesFileExist (busStatePath root)
+  if not exists
+    then pure (Right defaultBusState)
+    else do
+      result <- try @IOException $ withBusStateLock root Shared $ readBusState root
+      pure $ case result of
+        Left err -> Left (readError root err)
+        Right loaded -> loaded
+
+readBusState :: FilePath -> IO (Either Text BusState)
+readBusState root = do
   let path = busStatePath root
   exists <- doesFileExist path
   if not exists
@@ -153,16 +170,94 @@ loadBusState root = do
     else do
       content <- try @IOException (TIO.readFile path)
       pure $ case content of
-        Left err -> Left ("Could not read bus state " <> T.pack path <> ": " <> T.pack (show err))
+        Left err -> Left (readError root err)
         Right raw -> decodeBusState raw
 
+readError :: FilePath -> IOException -> Text
+readError root err =
+  "Could not read bus state " <> T.pack (busStatePath root) <> ": " <> T.pack (show err)
+
+-- | Apply one pure transition to the latest snapshot while holding the
+-- exclusive state lock. The lock covers the complete read-modify-write, not
+-- merely the final write.
+modifyBusState :: FilePath -> (BusState -> BusState) -> IO (Either Text ())
+modifyBusState root transition = void <$> updateBusState root transition
+
+-- | Checkpoint one runner's owned rows onto the latest snapshot. Other seats
+-- and the global refresh default survive; names are append-only. An absent
+-- owned row clears that row, which is required for active-batch settlement.
+checkpointBusState :: FilePath -> Text -> BusState -> IO (Either Text ())
+checkpointBusState root name local =
+  void <$> updateBusState root (mergeCheckpoint name local)
+
+mergeCheckpoint :: Text -> BusState -> BusState -> BusState
+mergeCheckpoint name local current =
+  current
+    { busNames = Set.union (busNames current) (busNames local),
+      busAgents = own (busAgents local) (busAgents current),
+      busCursors = own (busCursors local) (busCursors current),
+      busTransactions = own (busTransactions local) (busTransactions current),
+      busPids = own (busPids local) (busPids current),
+      busRetirements = retire (busRetirements current),
+      busActiveBatches = own (busActiveBatches local) (busActiveBatches current),
+      busRefreshOverrides = own (busRefreshOverrides local) (busRefreshOverrides current)
+    }
+  where
+    own :: Map Text a -> Map Text a -> Map Text a
+    own localValues currentValues =
+      Map.alter (const (Map.lookup name localValues)) name currentValues
+    retire
+      | Set.member name (busRetirements local) = Set.insert name
+      | otherwise = Set.delete name
+
+updateBusState :: FilePath -> (BusState -> BusState) -> IO (Either Text BusState)
+updateBusState root transition = do
+  result <- try @IOException $ withBusStateLock root Exclusive $ do
+    loaded <- readBusState root
+    case loaded of
+      Left why -> pure (Left why)
+      Right current -> do
+        let next = transition current
+        writeBusState root next
+        pure (Right next)
+  pure $ case result of
+    Left err -> Left (saveError root err)
+    Right updated -> updated
+
+-- | Replace a snapshot explicitly. Production mutations use 'modifyBusState'
+-- or 'checkpointBusState'; this whole-snapshot operation remains useful for
+-- fixtures and initialisation and is serialized against their lock.
 saveBusState :: FilePath -> BusState -> IO (Either Text ())
 saveBusState root state = do
-  let path = busStatePath root
-  result <- try @IOException (TIO.writeFile path (encodeBusState state <> "\n"))
+  result <- try @IOException $ withBusStateLock root Exclusive $ writeBusState root state
   pure $ case result of
-    Left err -> Left ("Could not save bus state " <> T.pack path <> ": " <> T.pack (show err))
+    Left err -> Left (saveError root err)
     Right () -> Right ()
+
+writeBusState :: FilePath -> BusState -> IO ()
+writeBusState root state =
+  TIO.writeFile (busStatePath root) (encodeBusState state <> "\n")
+
+saveError :: FilePath -> IOException -> Text
+saveError root err =
+  "Could not save bus state " <> T.pack (busStatePath root) <> ": " <> T.pack (show err)
+
+withBusStateLock :: FilePath -> SharedExclusive -> IO a -> IO a
+withBusStateLock root mode action = do
+  createDirectoryIfMissing True root
+  go (20_000 :: Int)
+  where
+    lockPath = busStatePath root <.> "lock"
+    go 0 =
+      ioError
+        ( userError
+            ("FreeAgent.Bus.State: could not acquire " <> lockPath <> " within 10s; lock holder stuck?")
+        )
+    go n = do
+      result <- withTryFileLock lockPath mode (\_lock -> action)
+      case result of
+        Just value -> pure value
+        Nothing -> threadDelay 500 >> go (n - 1)
 
 encodeBusState :: BusState -> Text
 encodeBusState state =

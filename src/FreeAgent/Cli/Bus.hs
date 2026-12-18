@@ -19,8 +19,8 @@
 -- the caller states its own ancestry. Recipients are named by repeatable @--to@.
 --
 -- @inbox@ is an address's unread view over the cursor in 'BusState'. A missing
--- cursor starts at zero. Standalone commands load @state.json@ and save the
--- whole snapshot after a mutation.
+-- cursor starts at zero. Standalone mutations apply a transition to the latest
+-- @state.json@ under one exclusive read-modify-write lock.
 --
 -- @--since@ and @--cursor@ are alternatives, not a composition: both are
 -- accepted alone (@--since ID@, @--cursor NAME@) and naming both fails, so
@@ -78,11 +78,11 @@ import FreeAgent.Bus.Runner
 import FreeAgent.Bus.State
   ( BusState (..),
     loadBusState,
+    modifyBusState,
     readCursor,
     readCursorAll,
     readCursorMaybe,
     registerNames,
-    saveBusState,
     writeCursor,
   )
 import FreeAgent.Cli.Config (rootOpt)
@@ -363,9 +363,9 @@ loadState :: FilePath -> IO BusState
 loadState root =
   loadBusState root >>= either (\why -> TIO.hPutStrLn stderr ("🔴 " <> why) >> exitFailure) pure
 
-saveState :: FilePath -> BusState -> IO ()
-saveState root state =
-  saveBusState root state >>= either (\why -> TIO.hPutStrLn stderr ("🔴 " <> why) >> exitFailure) pure
+modifyState :: FilePath -> (BusState -> BusState) -> IO ()
+modifyState root transition =
+  modifyBusState root transition >>= either (\why -> TIO.hPutStrLn stderr ("🔴 " <> why) >> exitFailure) pure
 
 -- | One command on the act path: content as an option or on stdin, sender and
 -- recipients defaulted, edges optional.
@@ -409,8 +409,7 @@ runPost root mfrom mto mpost edgeIds = do
         exitFailure
       Right () -> pure ()
   stored <- postChecked root' (applyEdgeFlag edgeIds built)
-  state <- loadState root'
-  saveState root' (registerNames (from (snd stored) ++ to (snd stored)) state)
+  modifyState root' (registerNames (from (snd stored) ++ to (snd stored)))
   TIO.putStrLn (encodeRow stored)
   where
     invalidJson why = do
@@ -426,8 +425,7 @@ runWatch root names = do
   when (null names) $ do
     TIO.putStrLn "🔴 watch requires at least one name"
     exitFailure
-  state <- loadState root
-  saveState root (registerNames names state)
+  modifyState root (registerNames names)
   committed <- loadLog root
   let start = nextStamp (stamperGraph committed)
       watchAgent =
@@ -494,7 +492,7 @@ runRead root names since mThread depth = do
       traverse_ (TIO.putStrLn . renderWirePost depth) (readSince committed names sinceId)
 
 -- | Print NAME's unread mail from the loaded cursor state. With
--- @--mark-read@, save one whole snapshot advanced past the highest post shown.
+-- @--mark-read@, advance NAME's cursor in the latest locked snapshot.
 runInbox :: FilePath -> Text -> Bool -> Depth -> IO ()
 runInbox root name markRead depth = do
   root' <- resolveRoot root
@@ -505,7 +503,7 @@ runInbox root name markRead depth = do
       shown = readSince committed [name] sinceId
   traverse_ (TIO.putStrLn . renderWirePost depth) shown
   when (markRead && not (null shown)) $
-    saveState root' (writeCursor name (highestId shown + 1) state)
+    modifyState root' (writeCursor name (highestId shown + 1))
 
 -- | The highest id in a non-empty set of stored posts.
 highestId :: [BPost'] -> Natural
@@ -517,8 +515,7 @@ runRetire :: FilePath -> Text -> IO ()
 runRetire root name = do
   root' <- resolveRoot root
   requireBus root'
-  state <- loadState root'
-  saveState root' (writeRetirement name state)
+  modifyState root' (writeRetirement name)
   TIO.putStrLn ("⚫ " <> name <> " retired on " <> T.pack root')
 
 data ThreadRoot = ResolvedRoot Natural | UnresolvedParent Natural
@@ -592,9 +589,8 @@ runCursorGet root name = do
   TIO.putStrLn (T.pack (show (readCursor tip state name)))
 
 runCursorSet :: FilePath -> Text -> Natural -> IO ()
-runCursorSet root name pid = do
-  state <- loadState root
-  saveState root (writeCursor name pid state)
+runCursorSet root name pid =
+  modifyState root (writeCursor name pid)
 
 -- ---------------------------------------------------------------------------
 -- status

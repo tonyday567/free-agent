@@ -79,7 +79,7 @@ Useful entry points:
 - `cursor get` and `cursor set` inspect or change the saved cursor state.
 - `status` probes pids in its supplied bus state and reads circle membership, directed unread mail, and last posts. The circles are 🟣 live, 🔴 crashed, ⚫ retired, ⚪ non-fab. Retirement takes precedence over liveness. Depth 0 prints the census, depth 1 adds rows, depth 2 adds pid, retirement, cursor, and log evidence.
 
-Standalone CLI commands load `state.json`, defaulting to empty state when it is absent, and save the whole snapshot after a mutation. The executable's seat runner checkpoints the same file and retains the channel across refreshes. This supports later-process restart; it does not merge concurrent independent snapshots.
+Standalone CLI mutations apply a pure transition to the latest `state.json` under an exclusive read-modify-write lock, defaulting to empty state when it is absent. The executable's seat runner checkpoints only its own agent, cursor, transaction, pid, active, retirement, and refresh-override rows onto the latest locked snapshot; names are append-only and the global refresh default comes from that snapshot. The same channel is retained across refreshes. Concurrent independent seats therefore retain their state, and later-process restart still uses the ordinary snapshot codec.
 
 `busNames` is the address namespace, not a participant or human registry. Posting registers sender and recipient names on first use; watching registers its subscriptions. `busAgents` maps each agent identity to its subscriptions, and only those subscriptions are added to `busNames`. An agent identity need not itself be addressable, and a topic needs no same-named agent.
 
@@ -118,7 +118,7 @@ Main modules:
 
 - `FreeAgent.Bus` — concrete post types, their canonical JSON and JSONL codec, exact committed entries beside a graph index, metadata-general stamping, reconciliation, and addressed selection.
 - `FreeAgent.Bus.Log` — cold `loadLog`, explicit `commitPost`/`commitPosts` transitions, incremental `syncLog`, and the file lock, clock, and append effects around pure stamping.
-- `FreeAgent.Bus.State` — address names, agent subscriptions, cursors, completed turns, active batches, pids, retirement, and refresh policy as a snapshot value with its canonical JSON codec and whole-file load/save runner.
+- `FreeAgent.Bus.State` — address names, agent subscriptions, cursors, completed turns, active batches, pids, retirement, and refresh policy as a snapshot value with its canonical JSON codec, locked read-modify-write transitions, and per-seat checkpoint merge.
 - `FreeAgent.Cli.Bus` — the `free-agent bus` command surface and thread grouping.
 - `FreeAgent.Bus.File` — effectful `tailLog` following with an independent read pointer and explicit `Stamper` state. Local commits return through the agent state; fsnotify and polling request incremental sync for external writers.
 - `FreeAgent.Bus.Runner` — typed runner notifications over `tailLog`, with explicit tip/replay starts, exact committed entries, acknowledgement-owned observation cursors, pending-post retention, and typed callback failure, interruption, and shutdown. `bus notify` is the stdout callback adapter; harness delivery can use the same callback seam.

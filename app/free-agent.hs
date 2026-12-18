@@ -28,7 +28,7 @@ import FreeAgent.Backend.Acp (AcpConfig (..), defaultAcpConfig)
 import FreeAgent.Backend.Gateway (GatewayConfig (..), defaultGatewayConfig)
 import FreeAgent.Backend.Usage (readHermesUsage, readUsageIdentity, renderUsageIdentity)
 import FreeAgent.Bus (BusPost, OBusPost)
-import FreeAgent.Bus.State (loadBusState, saveBusState)
+import FreeAgent.Bus.State (checkpointBusState, loadBusState)
 import FreeAgent.Cli.Bus (BusCommand, Depth (..), busParser, depthOpt, runBusCommand, runStatus)
 import FreeAgent.Cli.Config
   ( AcpCliConfig (..),
@@ -249,10 +249,10 @@ runBackend (BackendGateway cfg) = runGateway cfg
 -- Shared seat configuration
 -- ---------------------------------------------------------------------------
 
-cliRuntimeAgents :: FilePath -> RuntimeAgents
-cliRuntimeAgents root =
+cliRuntimeAgents :: FilePath -> Seat -> RuntimeAgents
+cliRuntimeAgents root seat =
   RuntimeAgents
-    { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> saveBusState root bus)),
+    { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> checkpointBusState root (seatName seat) bus)),
       runtimeReport =
         Channel
           ( K $ \((), event) -> case event of
@@ -265,12 +265,12 @@ cliRuntimeAgents root =
 runCliSeat :: FilePath -> Seat -> Backend -> SeatAgent -> IO ()
 runCliSeat root seat backend agent = do
   loaded <- loadBusState root
-  runSeat (cliRuntimeAgents root) loaded seat backend agent >>= finishRuntime
+  runSeat (cliRuntimeAgents root seat) loaded seat backend agent >>= finishRuntime
 
 runCliRefreshedSeat :: FilePath -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO ()
 runCliRefreshedSeat root rebootConfig seat backend agent = do
   loaded <- loadBusState root
-  runRefreshedSeat (cliRuntimeAgents root) loaded rebootConfig seat backend agent >>= finishRuntime
+  runRefreshedSeat (cliRuntimeAgents root seat) loaded rebootConfig seat backend agent >>= finishRuntime
 
 finishRuntime :: Either RuntimeError () -> IO ()
 finishRuntime = \case

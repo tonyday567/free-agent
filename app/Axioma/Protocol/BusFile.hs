@@ -12,10 +12,12 @@ import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Post (OPost (..), Post (..))
 import Control.Concurrent (forkIO, killThread, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, threadDelay)
-import Control.Monad (when)
+import Control.Concurrent.Async (forConcurrently)
+import Control.Monad (forM, when)
 import Data.List (sort)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Data.Time (UTCTime)
 import FreeAgent.Bus (BPost', OBusPost, Stamper, readSince, stamperPosts)
 import FreeAgent.Bus.File (Flow (..), tailLog)
@@ -23,12 +25,15 @@ import FreeAgent.Bus.Log (commitPost, loadLog)
 import FreeAgent.Bus.State
   ( BusState (..),
     RefreshPolicy (..),
+    checkpointBusState,
     claimActiveBatch,
+    clearActiveBatch,
     clearRefreshOverride,
     decodeBusState,
     defaultBusState,
     encodeBusState,
     loadBusState,
+    modifyBusState,
     readActiveBatch,
     readCursor,
     readCursorAll,
@@ -43,12 +48,40 @@ import FreeAgent.Bus.State
     writeRefreshPolicy,
     writeTransaction,
   )
-import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
+import FreeAgent.Protocol.Heartbeat (clearRetirement, recordPid, writeRetirement)
 import System.Directory (listDirectory, removePathForcibly)
 import System.Timeout (timeout)
 
 commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')
 commitOne root state open = runK (step (commitPost root)) (state, open)
+
+seatWitness :: Int -> Text -> BusState -> BusState
+seatWitness n name base =
+  activeAndRetired
+    $ writeRefreshOverride name (Just policy)
+      . recordPid name (fromIntegral (1000 + n))
+      . writeTransaction name (fromIntegral (100 + n))
+      . writeCursor name (fromIntegral (10 + n))
+      . registerAgent name (Set.singleton (name <> "-topic"))
+    $ base
+  where
+    policy = RefreshPolicy (100000 + n) (Just ("pre-" <> name)) (Just ("post-" <> name))
+    claimSeat = snd . claimActiveBatch name [fromIntegral (200 + n), fromIntegral (300 + n)]
+    activeAndRetired
+      | even n = writeRetirement name . claimSeat
+      | otherwise = clearRetirement name . clearActiveBatch name
+
+seatWitnessMatches :: Int -> Text -> BusState -> Bool
+seatWitnessMatches n name actual =
+  let expected = seatWitness n name defaultBusState
+   in Map.lookup name (busAgents actual) == Map.lookup name (busAgents expected)
+        && Set.isSubsetOf (busNames expected) (busNames actual)
+        && Map.lookup name (busCursors actual) == Map.lookup name (busCursors expected)
+        && Map.lookup name (busTransactions actual) == Map.lookup name (busTransactions expected)
+        && Map.lookup name (busPids actual) == Map.lookup name (busPids expected)
+        && Set.member name (busRetirements actual) == Set.member name (busRetirements expected)
+        && Map.lookup name (busActiveBatches actual) == Map.lookup name (busActiveBatches expected)
+        && Map.lookup name (busRefreshOverrides actual) == Map.lookup name (busRefreshOverrides expected)
 
 busFileTopic :: Verbosity -> IO [Bool]
 busFileTopic verbosity = do
@@ -165,7 +198,39 @@ busFileTopic verbosity = do
         checkV verbosity "a snapshot without refresh state keeps refresh disabled" $
           decodeBusState "{\"names\":[],\"agents\":{},\"cursors\":{},\"transactions\":{},\"pids\":{},\"retired\":[],\"active\":{}}" == Right defaultBusState,
         checkV verbosity "one whole snapshot loads on a later runner" $
-          saved == Right () && loaded == Right snapshot && entries == ["log.jsonl", "log.jsonl.lock", "state.json"]
+          saved == Right () && loaded == Right snapshot && entries == ["log.jsonl", "log.jsonl.lock", "state.json", "state.json.lock"]
       ]
+  when (verbosity == Axioms) $ putStrLn "concurrent bus-state checkpoints"
+  concurrentRoot <- tempRoot "free-agent-concurrent-state"
+  let defaultPolicy = RefreshPolicy 50000 (Just "default-pre") (Just "default-post")
+      base = writeRefreshPolicy (Just defaultPolicy) defaultBusState
+      seats = ["checkfold", "chusem", "emitobs"]
+      numberedSeats = zip [0 ..] seats
+  baseSaved <- saveBusState concurrentRoot base
+  let completeState iteration results loadedState =
+        baseSaved == Right ()
+          && all (== Right ()) results
+          && case loadedState of
+            Left _ -> False
+            Right current ->
+              busRefreshDefault current == Just defaultPolicy
+                && all (\(n, name) -> seatWitnessMatches (iteration + n) name current) numberedSeats
+  controlledSaved <- forM numberedSeats $ \(n, name) ->
+    checkpointBusState concurrentRoot name (seatWitness n name base)
+  controlledLoaded <- loadBusState concurrentRoot
+  controlledCheck <-
+    checkV verbosity "stale concurrent checkpoints preserve every independent seat field" $
+      completeState 0 controlledSaved controlledLoaded
+  stressChecks <- forM [1 .. 30] $ \iteration -> do
+    results <- forConcurrently numberedSeats $ \(n, name) ->
+      if even iteration
+        then checkpointBusState concurrentRoot name (seatWitness (iteration + n) name base)
+        else modifyBusState concurrentRoot (seatWitness (iteration + n) name)
+    loadedState <- loadBusState concurrentRoot
+    pure (completeState iteration results loadedState)
+  stressCheck <-
+    checkV verbosity "thirty concurrent checkpoint and command-transition rounds retain every seat and the refresh default" $
+      and stressChecks
+  removePathForcibly concurrentRoot
   removePathForcibly root
-  pure (followChecks <> [pointerCheck] <> recoveryChecks <> stateChecks)
+  pure (followChecks <> [pointerCheck] <> recoveryChecks <> stateChecks <> [controlledCheck, stressCheck])
