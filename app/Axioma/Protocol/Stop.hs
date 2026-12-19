@@ -130,7 +130,33 @@ stopTopic verbosity = do
   _ <- try @IOException (terminateProcess liveHandle)
   _ <- waitForProcess liveHandle
   removePathForcibly liveRoot
-  pure [stopCheck, markerBlockCheck, resumedCheck, restartCheck, singleLiveCheck]
+
+  settledRoot <- tempRoot "free-agent-stop-settled"
+  TIO.writeFile (settledRoot </> "log.jsonl") ""
+  settledLog <- loadLog settledRoot
+  _ <- commitOne settledRoot settledLog (OPost ["probe"] ["seat"] [] "question")
+  (settledHandle, settledPid, _) <- spawnSleeping (settledRoot </> "pid") (settledRoot </> "childpid")
+  let settledState =
+        (recordPid "seat" settledPid defaultBusState)
+          { busCursors = Map.singleton "seat" 1,
+            busTransactions = Map.singleton "seat" 1
+          }
+  _ <- saveBusState settledRoot settledState
+  settledStop <- stopBus settledRoot Nothing
+  _ <- timeout 2_000_000 (waitForProcess settledHandle)
+  settledAfter <- loadBusState settledRoot
+  settledStored <- readLogStrict (settledRoot </> "log.jsonl")
+  settledCheck <-
+    checkV verbosity "stop with no in-flight batch leaves cursor, transaction and log untouched" $
+      case (settledStop, settledAfter) of
+        (Right report, Right current) ->
+          null (cancelledPosts report)
+            && readCursorAll current "seat" == 1
+            && readTransaction current "seat" == Just 1
+            && length settledStored == 1
+        _ -> False
+  removePathForcibly settledRoot
+  pure [stopCheck, markerBlockCheck, resumedCheck, restartCheck, singleLiveCheck, settledCheck]
 
 spawnSleeping :: FilePath -> FilePath -> IO (ProcessHandle, CPid, CPid)
 spawnSleeping pidFile childPidFile = do

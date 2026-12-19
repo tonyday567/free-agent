@@ -17,11 +17,12 @@ import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, try)
 import Control.Monad (foldM, forM_)
 import Data.Map qualified as Map
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time.Clock (getCurrentTime)
-import FreeAgent.Bus (Stamper, stamperPosts)
+import FreeAgent.Bus (stamperPosts)
 import FreeAgent.Bus.Log (commitPost, loadLog)
 import FreeAgent.Bus.State
   ( BusState (..),
@@ -71,22 +72,25 @@ stopBus root mname = do
       forM_ stopped (terminateSeat bus)
       committed <- loadLog rootAbs
       let posts = map snd (stamperPosts committed)
-          tip = max (readTip committed) (maximum (0 : map node posts) + 1)
+          inFlights name =
+            let cursor = readCursorAll bus name
+                subscriptions = Map.findWithDefault (Set.singleton name) name (busAgents bus)
+             in [ node p
+                | p <- posts,
+                  node p >= cursor,
+                  name `notElem` from p,
+                  any (`elem` Set.toList subscriptions) (to p)
+                ]
+          nextCursor name = case inFlights name of
+            [] -> readCursorAll bus name
+            ids -> maximum ids + 1
       (_, evidenceIds) <-
         foldM
-          ( \(logState, ids) name -> do
-              let cursor = readCursorAll bus name
-                  inFlight =
-                    [ node p
-                    | p <- posts,
-                      node p >= cursor,
-                      node p < tip,
-                      name `notElem` from p
-                    ]
-              if null inFlight
-                then pure (logState, ids)
-                else do
-                  let open = OPost [name] ["cancelled"] inFlight ""
+          ( \(logState, ids) name ->
+              case inFlights name of
+                [] -> pure (logState, ids)
+                inFlight -> do
+                  let open = OPost [name] ["cancelled"] (dedupe inFlight) ""
                   (nextLog, stored) <- runK (step (commitPost rootAbs)) (logState, open)
                   pure (nextLog, ids <> [node (snd stored)])
           )
@@ -94,7 +98,13 @@ stopBus root mname = do
           stopped
       let update busState =
             foldr
-              (\name -> writeRetirement name . writeTransaction name tip . writeCursor name tip)
+              ( \name ->
+                  writeRetirement name
+                    . ( if null (inFlights name)
+                          then id
+                          else writeTransaction name (nextCursor name) . writeCursor name (nextCursor name)
+                      )
+              )
               busState
               stopped
       saved <- timeout 5_000_000 (modifyBusState rootAbs update)
@@ -122,6 +132,9 @@ resumeBus root = do
       pure $ case removed of
         Left err -> Left ("could not remove " <> T.pack marker <> ": " <> T.pack (show err))
         Right () -> Right ()
+
+dedupe :: [Natural] -> [Natural]
+dedupe = foldr (\x acc -> if x `elem` acc then acc else x : acc) []
 
 readStateNoLock :: FilePath -> IO (Either Text BusState)
 readStateNoLock root = do
@@ -181,8 +194,3 @@ pidAlive pid = do
       | isDoesNotExistError err -> False
       | isPermissionError err -> True
       | otherwise -> False
-
-readTip :: Stamper a -> Natural
-readTip committed = case map snd (stamperPosts committed) of
-  [] -> 0
-  posts -> maximum (map node posts) + 1
