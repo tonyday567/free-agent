@@ -14,7 +14,6 @@ module FreeAgent.Protocol.Conversion
     attemptStatus,
     derivedReplies,
     withReplies,
-    replyAudience,
     hermesPrompt,
     kimiPrompt,
     renderMail,
@@ -192,16 +191,18 @@ eventKind p = case to p of
     | topic `elem` ["reply", "thought", "delta", "usage", "stdout", "stderr", "raw"] -> Just OutputEvent
   _ -> Nothing
 
--- | Add one @assembled@-topic projection for each contiguous native reply run.
-withReplies :: [Text] -> [OBusPost] -> [OBusPost]
-withReplies audience posts = posts <> derivedReplies audience posts
+-- | Add one @assembled@ observation for each contiguous native reply run.
+-- The projection is evidence only: it is addressed to the @assembled@ topic,
+-- never to a live seat or to the authors and destinations of its inputs.
+withReplies :: [OBusPost] -> [OBusPost]
+withReplies posts = posts <> derivedReplies posts
 
 -- | Assemble reply runs without replacing or reordering their native events.
-derivedReplies :: [Text] -> [OBusPost] -> [OBusPost]
-derivedReplies audience = fmap assemble . replyRuns
+derivedReplies :: [OBusPost] -> [OBusPost]
+derivedReplies = fmap assemble . replyRuns
   where
     assemble (OPost authors _ edges text :| rest) =
-      OPost authors (nub ("assembled" : audience)) edges (T.concat (text : [chunk | OPost _ _ _ chunk <- rest]))
+      OPost authors ["assembled"] edges (T.concat (text : [chunk | OPost _ _ _ chunk <- rest]))
 
 replyRuns :: [OBusPost] -> [NonEmpty OBusPost]
 replyRuns [] = []
@@ -214,11 +215,6 @@ replyRuns (p : rest)
 isReply :: OBusPost -> Bool
 isReply (OPost _ ["reply"] _ _) = True
 isReply _ = False
-
--- | Reply to every input author and destination except the responding seat.
-replyAudience :: Text -> [BusPost] -> [Text]
-replyAudience agentName parents =
-  nub [name | p <- parents, name <- from p <> to p, name /= agentName]
 
 -- | The default Hermes seat's complete prompt framing.
 hermesPrompt :: Text -> [BusPost] -> Text

@@ -75,7 +75,7 @@ import FreeAgent.Bus.State
     writeCursor,
     writeTransaction,
   )
-import FreeAgent.Protocol.Conversion (attemptStarted, convertEvent, entryPosts, replyAudience)
+import FreeAgent.Protocol.Conversion (attemptStarted, convertEvent, entryPosts)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), clearRetirement, readHeartbeat, recordPid, writeRetirement)
 import FreeAgent.Protocol.Pipeline
   ( Batch (..),
@@ -383,9 +383,6 @@ batchIds = map (node . snd) . batchPosts
 batchIdText :: Batch meta -> Text
 batchIdText = T.intercalate "," . map (T.pack . show) . batchIds
 
-batchAudience :: Text -> Batch meta -> [Text]
-batchAudience agentName = replyAudience agentName . entryPosts . batchPosts
-
 completedAfter :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) UTCTime CompletedTurn
 completedAfter context = Step $ K $ \(current, ended) -> case (contextRefreshMachine context, runtimeRefresh current) of
   (Just (machine, _), Just machineState) -> do
@@ -432,7 +429,7 @@ attemptDelivery context = Step $ K $ \(current, (batch, sessionChoice)) -> do
         if sessionChoice == AutomaticSession && not (null (footprintPublished prior))
           then recoveryNote <> rendered
           else rendered
-      input = TurnInput agentName (batchIds batch) (batchAudience agentName batch) (batchCursor batch) prompt sessionChoice
+      input = TurnInput agentName (batchIds batch) (batchCursor batch) prompt sessionChoice
       turnAgents = deliveryAgents context batch current sessionChoice
   (pipeline, result) <- runTurn input turnAgents (runtimePipeline current)
   let next = current {runtimePipeline = pipeline}
@@ -477,7 +474,7 @@ settleRuntimeBatch agentName cursor =
 recoverDelivery :: RuntimeContext -> Batch meta -> Step (,) (,) RuntimeState RuntimeState (K IO) () Bool
 recoverDelivery context batch = Step $ K $ \(current, ()) -> do
   let agentName = seatName (contextSeat context)
-      input = TurnInput agentName (batchIds batch) (batchAudience agentName batch) (batchCursor batch) "" AutomaticSession
+      input = TurnInput agentName (batchIds batch) (batchCursor batch) "" AutomaticSession
       turnAgents = (deliveryAgents context batch current AutomaticSession) {turnBackend = recoveryAgent}
   (pipeline, result) <- recoverTurn input turnAgents (runtimePipeline current)
   let next = current {runtimePipeline = pipeline}

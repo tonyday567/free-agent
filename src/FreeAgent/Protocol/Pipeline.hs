@@ -61,7 +61,6 @@ selectBatch agentName = Step $ \(bus, ordinary) ->
 data TurnInput = TurnInput
   { inputName :: Text,
     inputClaim :: [Natural],
-    inputAudience :: [Text],
     inputCursor :: Natural,
     inputPrompt :: Text,
     inputSession :: BackendSession
@@ -187,7 +186,7 @@ turnChannelFor mode agents = Channel (K start) (K emitTurn)
       case outcome of
         Nothing -> drain next input events
         Just result -> do
-          (projected, ()) <- runK (step (turnPublish agents)) (pipelineLog next, derivedReplies (inputAudience input) events)
+          (projected, ()) <- runK (step (turnPublish agents)) (pipelineLog next, derivedReplies events)
           settle next {pipelineLog = projected} input result
 
     settle state input outcome = do

@@ -41,7 +41,11 @@ stopTopic verbosity = do
   TIO.writeFile (root </> "log.jsonl") ""
   initial <- loadLog root
   (committed, (_, input)) <- commitOne root initial (OPost ["probe"] ["seat"] [] "question")
-  (handle, pid) <- spawnSleeping (root </> "pid")
+  let sessionFile = root </> "seat.sid"
+      cardFile = root </> "card.md"
+  TIO.writeFile sessionFile "session-1\n"
+  TIO.writeFile cardFile "card\n"
+  (handle, pid, childPid) <- spawnSleeping (root </> "pid") (root </> "childpid")
   let bus = recordPid "seat" pid defaultBusState {busCursors = Map.singleton "seat" 0}
   _ <- saveBusState root bus
   stopped <- stopBus root Nothing
@@ -49,7 +53,14 @@ stopTopic verbosity = do
   stoppedAt <- loadBusState root
   stored <- readLogStrict (root </> "log.jsonl")
   alive <- pidAlive pid
+  childAlive <- pidAlive childPid
   markerExists <- doesFileExist (stopMarkerPath root)
+  sessionsSaved <- doesFileExist sessionFile
+  cardSaved <- doesFileExist cardFile
+  first <- loadLog root
+  threadDelay 300_000
+  second <- loadLog root
+  let stable = length (stamperPosts first) == length (stamperPosts second)
   let cancelled = [p | p <- map snd stored, to p == ["cancelled"]]
       reportOk = case stopped of
         Right report ->
@@ -71,7 +82,11 @@ stopTopic verbosity = do
         && stateOk
         && evidenceOk
         && markerExists
+        && sessionsSaved
+        && cardSaved
+        && stable
         && not alive
+        && not childAlive
         && length (stamperPosts committed) == 1
 
   let blockedBackend = commandBackend "/bin/sh" ["-c", "printf invoked > '" <> root </> "invoked'"]
@@ -87,11 +102,19 @@ stopTopic verbosity = do
   resumedCheck <-
     checkV verbosity "stop --resume clears the marker" $
       resumed == Right () && not markerGone
+  committedAfter <- loadLog root
+  _ <- commitOne root committedAfter (OPost ["probe"] ["other"] [] "peer backlog")
+  let restartBackend = commandBackend "/bin/sh" ["-c", "printf invoked > '" <> root </> "restart-invoked'"]
+  restarted <- timeout 800_000 (runSeat (runtimeAgents root) stoppedAt (Seat "seat" ["seat"] root) restartBackend unitPromptAgent)
+  restartInvoked <- doesFileExist (root </> "restart-invoked")
+  restartCheck <-
+    checkV verbosity "restart after stop does not replay peer-only backlog into a model turn" $
+      restarted == Nothing && not restartInvoked
   removePathForcibly root
 
   liveRoot <- tempRoot "free-agent-single-live-seat"
   TIO.writeFile (liveRoot </> "log.jsonl") ""
-  (liveHandle, livePid) <- spawnSleeping (liveRoot </> "pid")
+  (liveHandle, livePid, _liveChild) <- spawnSleeping (liveRoot </> "pid") (liveRoot </> "childpid")
   let liveState = recordPid "seat" livePid defaultBusState
   _ <- saveBusState liveRoot liveState
   let liveBackend = commandBackend "/bin/sh" ["-c", "printf invoked > '" <> liveRoot </> "invoked'"]
@@ -107,18 +130,23 @@ stopTopic verbosity = do
   _ <- try @IOException (terminateProcess liveHandle)
   _ <- waitForProcess liveHandle
   removePathForcibly liveRoot
-  pure [stopCheck, markerBlockCheck, resumedCheck, singleLiveCheck]
+  pure [stopCheck, markerBlockCheck, resumedCheck, restartCheck, singleLiveCheck]
 
-spawnSleeping :: FilePath -> IO (ProcessHandle, CPid)
-spawnSleeping pidFile = do
+spawnSleeping :: FilePath -> FilePath -> IO (ProcessHandle, CPid, CPid)
+spawnSleeping pidFile childPidFile = do
   (_, _, _, handle) <-
     createProcess
-      (proc "/bin/sh" ["-c", "echo $$ > '" <> pidFile <> "'; sleep 30 & wait"])
+      (proc "/bin/sh" ["-c", "echo $$ > '" <> pidFile <> "'; sleep 30 & echo $! > '" <> childPidFile <> "'; wait"])
         { Process.create_group = True
         }
-  threadDelay 100_000
+  threadDelay 150_000
   raw <- T.strip <$> TIO.readFile pidFile
-  pure (handle, fromIntegral (read (T.unpack raw) :: Integer))
+  rawChild <- T.strip <$> TIO.readFile childPidFile
+  pure
+    ( handle,
+      fromIntegral (read (T.unpack raw) :: Integer),
+      fromIntegral (read (T.unpack rawChild) :: Integer)
+    )
 
 pidAlive :: CPid -> IO Bool
 pidAlive pid = do

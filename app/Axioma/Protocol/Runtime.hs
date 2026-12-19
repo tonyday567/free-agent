@@ -19,7 +19,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import FreeAgent.Backend (BackendAgent, BackendEvent (..), BackendEvidence (..), BackendOutcome (..), BackendOutput (..), BackendSession (..), FailureKind (..), OutputChannel (..), SendError (..), commandBackend)
-import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, fromCommitted, stamperGraph, stamperPosts)
+import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, fromCommitted, readSince, stamperGraph, stamperPosts)
 import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
 import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
 import FreeAgent.Protocol.Conversion
@@ -31,7 +31,6 @@ import FreeAgent.Protocol.Conversion
     convertEvent,
     derivedReplies,
     entryPosts,
-    replyAudience,
     withReplies,
   )
 import FreeAgent.Protocol.Pipeline
@@ -113,8 +112,8 @@ runtimeTopic :: Verbosity -> IO [Bool]
 runtimeTopic verbosity = do
   let conversion = busConversion "seat" [0, 1, 0]
       firstPost = Post ["alice"] ["seat"] 0 [] "one" :: BusPost
-      secondPost = Post ["bob", "carol"] ["seat", "alice"] 1 [0] "two"
-      channelPost = Post ["dora"] ["channel", "reply", "seat"] 2 [0, 1] "three"
+      secondPost = Post ["bob", "carol"] ["seat", "alice"] 1 [0] "two" :: BusPost
+      channelPost = Post ["dora"] ["channel", "reply", "seat"] 2 [0, 1] "three" :: BusPost
       channels = [ReplyOutput, ThoughtOutput, DeltaOutput, UsageOutput, StdoutOutput, StderrOutput, RawOutput]
       topics = ["reply", "thought", "delta", "usage", "stdout", "stderr", "raw"]
       evidence = BackendEvidence Nothing Nothing "" Nothing Nothing Nothing
@@ -192,29 +191,28 @@ runtimeTopic verbosity = do
             Output (BackendOutput ReplyOutput "next"),
             Settled outcome
           ]
-      audience = replyAudience "seat" [firstPost, secondPost, channelPost]
-      derived = derivedReplies audience native
+      derived = derivedReplies native
   assemblyCheck <-
-    checkV verbosity "reply assembly concatenates contiguous runs exactly and preserves native events" $
-      audience == ["alice", "bob", "carol", "dora", "channel", "reply"]
-        && derived
-          == [ OPost ["seat"] ["assembled", "alice", "bob", "carol", "dora", "channel", "reply"] [0, 1] "hello",
-               OPost ["seat"] ["assembled", "alice", "bob", "carol", "dora", "channel", "reply"] [0, 1] "next"
-             ]
-        && withReplies audience native == native <> derived
+    checkV verbosity "reply assembly concatenates contiguous runs exactly, preserves native events, and addresses only the observation topic" $
+      derived
+        == [ OPost ["seat"] ["assembled"] [0, 1] "hello",
+             OPost ["seat"] ["assembled"] [0, 1] "next"
+           ]
+        && all (\(OPost _ dests _ _) -> dests == ["assembled"]) derived
+        && withReplies native == native <> derived
   let stamp = zipWith closePost [20 ..]
       started = attemptStarted "seat" [0, 1, 0]
       silent = stamp [started]
       active = stamp [started, OPost ["seat"] ["thought"] [0, 1] "note"]
       completed = stamp (started : native)
-      completedWithReplies = stamp (withReplies audience (started : native))
+      completedWithReplies = stamp (withReplies (started : native))
       failedEvents =
         started
           : concatMap
             (convertEvent "seat" [0, 1])
             [Output (BackendOutput ReplyOutput "partial"), Settled (Failed ProcessFailure "bad" evidence)]
       failed = stamp failedEvents
-      failedWithReplies = stamp (withReplies audience failedEvents)
+      failedWithReplies = stamp (withReplies failedEvents)
       detached = stamp (started : convertEvent "seat" [0, 1] (Settled (Detached "lost" evidence)))
   statusCheck <-
     checkV verbosity "status distinguishes unstarted, active, detached, completed, and failed attempts" $
@@ -268,7 +266,7 @@ runtimeTopic verbosity = do
             Output (BackendOutput ThoughtOutput "note"),
             Settled outcome
           ]
-      input = TurnInput "seat" [node seedPost] ["probe"] 1 (commit conversion ((), entryPosts seedEntries)) AutomaticSession
+      input = TurnInput "seat" [node seedPost] 1 (commit conversion ((), entryPosts seedEntries)) AutomaticSession
       turnAgents = pureAgents "generated" scriptedAgent
       initialPipeline = Pipeline seedLog defaultBusState session
       pureResult = runPureTurn input turnAgents initialPipeline
@@ -284,7 +282,7 @@ runtimeTopic verbosity = do
           observed == outcome
             && map (node . snd) (stamperPosts stored) == [0, 1, 2, 3, 4, 5]
             && map (post . snd) (stamperPosts stored) == ["question", "", "answer", "note", "", "answer"]
-            && map (to . snd) (stamperPosts stored) == [["seat"], ["started"], ["reply"], ["thought"], ["completed"], ["assembled", "probe"]]
+            && map (to . snd) (stamperPosts stored) == [["seat"], ["started"], ["reply"], ["thought"], ["completed"], ["assembled"]]
             && map (edge . snd) (drop 1 (stamperPosts stored)) == replicate 5 [0]
             && map fst (stamperPosts stored) == ["seed", "generated", "generated", "generated", "generated", "generated"]
             && scriptedPrompts finished == ["[post 0] probe: question"]
@@ -310,7 +308,7 @@ runtimeTopic verbosity = do
           ("green", Post ["seat"] ["started"] 1 [0] ""),
           ("green", Post ["seat"] ["reply"] 2 [0] "🟢"),
           ("green", Post ["seat"] ["completed"] 3 [0] ""),
-          ("green", Post ["seat"] ["assembled", "probe"] 4 [0] "🟢")
+          ("green", Post ["seat"] ["assembled"] 4 [0] "🟢")
         ]
       expectedBus =
         defaultBusState
@@ -327,6 +325,24 @@ runtimeTopic verbosity = do
             && observed == outcome
             && emitted
         _ -> False
+  fanoutCheck <-
+    checkV verbosity "five scripted seats emitting idle replies produce only observation topics and no seat-addressed mail" $
+      let fanoutSeats = ["swarm0", "swarm1", "swarm2", "swarm3", "swarm4"]
+          fanoutSeed = Post ["deep"] ("assembled" : fanoutSeats) 0 [] "findings" :: BusPost
+          fanoutEntries = [("seed", fanoutSeed)] :: [(T.Text, BusPost)]
+          fanoutLog = either (error . show) id (fromCommitted fanoutEntries)
+          idleRun name (logState, count) =
+            case runPureTurn (TurnInput name [0] 1 "idle" AutomaticSession) (pureAgents "green" greenAgent) (Pipeline logState defaultBusState False) of
+              Right (Pipeline nextLog _ _, Right (TurnResult _ SettlementCompleted _)) -> (nextLog, count + 1 :: Int)
+              _ -> (logState, count)
+          (fanoutFinal, invocations) = foldl (\acc name -> idleRun name acc) (fanoutLog, 0) fanoutSeats
+          fanoutPosts = map snd (stamperPosts fanoutFinal)
+          newPosts = drop 1 fanoutPosts
+          seatAddressed = [p | p <- newPosts, any (`elem` ("deep" : fanoutSeats)) (to p)]
+       in invocations == length fanoutSeats
+            && length newPosts == 4 * length fanoutSeats
+            && null seatAddressed
+            && all (\p -> to p `elem` [["started"], ["reply"], ["completed"], ["assembled"]]) newPosts
   refusalCheck <-
     checkV verbosity "a refused send leaves the batch unsettled without a retained claim" $
       case runPureTurn input (pureAgents "generated" scriptedAgent) (Pipeline seedLog defaultBusState (ScriptedSession [] [])) of
@@ -457,19 +473,19 @@ runtimeTopic verbosity = do
                        ["started"],
                        ["reply"],
                        ["completed"],
-                       ["assembled", "probe"],
+                       ["assembled"],
                        ["seat"],
                        ["started"],
                        ["reply"],
                        ["completed"],
-                       ["assembled", "probe"],
+                       ["assembled"],
                        ["seat"],
                        ["started"],
                        ["reply"],
                        ["completed"],
-                       ["assembled", "refresh"]
+                       ["assembled"]
                      ]
-                && [post p | p <- posts, to p `elem` [["reply"], ["assembled", "probe"], ["assembled", "refresh"]]] == ["one", "one", "two", "two", "resume", "resume"]
+                && [post p | p <- posts, to p `elem` [["reply"], ["assembled"]]] == ["one", "one", "two", "two", "resume", "resume"]
                 && not transcriptExists
                 && not (T.isInfixOf "Completed (BackendEvidence" (T.concat (map post posts)))
         Nothing -> False
@@ -514,7 +530,7 @@ runtimeTopic verbosity = do
           Left _ -> False
   removePathForcibly restartRoot
 
-  pure [promptCheck, metadataCheck, outputCheck, settledCheck, boundedTerminalCheck, startCheck, routingCheck, nativeTextCheck, assemblyCheck, statusCheck, statusProjectionCheck, retryStatusCheck, selectionCheck, skipCheck, pipelineCheck, channelCheck, agentEdgesCheck, pureSmokeCheck, refusalCheck, settlementCheck, equivalenceCheck, verdict, deliveryVerdict, restartVerdict]
+  pure [promptCheck, metadataCheck, outputCheck, settledCheck, boundedTerminalCheck, startCheck, routingCheck, nativeTextCheck, assemblyCheck, fanoutCheck, statusCheck, statusProjectionCheck, retryStatusCheck, selectionCheck, skipCheck, pipelineCheck, channelCheck, agentEdgesCheck, pureSmokeCheck, refusalCheck, settlementCheck, equivalenceCheck, verdict, deliveryVerdict, restartVerdict]
 
 captureStderr :: FilePath -> IO a -> IO (a, T.Text)
 captureStderr root action = do
