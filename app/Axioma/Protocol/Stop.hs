@@ -23,7 +23,7 @@ import Data.Time (UTCTime)
 import FreeAgent.Backend (commandBackend)
 import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, stamperPosts)
 import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
-import FreeAgent.Bus.State (BusState (..), acquireSeat, defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
+import FreeAgent.Bus.State (BusState (..), acquireSeat, defaultBusState, loadBusState, readCursorAll, readTransaction, releaseSeat, saveBusState)
 import FreeAgent.Cli.Stop (StopReport (..), resumeBus, stopBus, stopMarkerPath)
 import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
 import FreeAgent.Protocol.Runtime (AfterTurn (..), RuntimeAgents (..), RuntimeError (..), Seat (..), runSeat)
@@ -141,6 +141,17 @@ stopTopic verbosity = do
         && length [() | Right (Left _) <- raceResults] == 1
   removePathForcibly raceRoot
 
+  let pidA = 4242 :: CPid
+      pidB = 4243 :: CPid
+      acquiredState = recordPid "seat" pidA defaultBusState
+  releaseChecks <-
+    sequence
+      [ checkV verbosity "releaseSeat removes the caller's own recorded pid" $
+          Map.lookup "seat" (busPids (releaseSeat "seat" pidA acquiredState)) == Nothing,
+        checkV verbosity "releaseSeat leaves a pid re-acquired by another process alone" $
+          Map.lookup "seat" (busPids (releaseSeat "seat" pidB acquiredState)) == Just pidA
+      ]
+
   settledRoot <- tempRoot "free-agent-stop-settled"
   TIO.writeFile (settledRoot </> "log.jsonl") ""
   settledLog <- loadLog settledRoot
@@ -182,7 +193,7 @@ stopTopic verbosity = do
   _ <- try @IOException (terminateProcess retiredHandle)
   _ <- waitForProcess retiredHandle
   removePathForcibly retiredRoot
-  pure [stopCheck, markerBlockCheck, resumedCheck, restartCheck, singleLiveCheck, acquisitionRaceCheck, settledCheck, retiredCheck]
+  pure ([stopCheck, markerBlockCheck, resumedCheck, restartCheck, singleLiveCheck, acquisitionRaceCheck] <> releaseChecks <> [settledCheck, retiredCheck])
 
 spawnSleeping :: FilePath -> FilePath -> IO (ProcessHandle, CPid, CPid)
 spawnSleeping pidFile childPidFile = do

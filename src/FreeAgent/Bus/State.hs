@@ -23,6 +23,7 @@ module FreeAgent.Bus.State
     writeTransaction,
     recoverTransaction,
     acquireSeat,
+    releaseSeat,
     busStatePath,
     encodeBusState,
     decodeBusState,
@@ -148,6 +149,15 @@ acquireSeat root initial name self alive = do
       let next = current {busPids = Map.insert name self (busPids current)}
       writeBusState root next
       pure (Right (Right next))
+
+-- | Release a recorded seat PID only when it still belongs to the caller.
+-- Use this to roll back a successful acquisition when a later check (such as
+-- the stop-marker recheck) aborts startup before the seat becomes live.
+releaseSeat :: Text -> CPid -> BusState -> BusState
+releaseSeat name self state =
+  case Map.lookup name (busPids state) of
+    Just pid | pid == self -> state {busPids = Map.delete name (busPids state)}
+    _ -> state
 
 busStatePath :: FilePath -> FilePath
 busStatePath root = root </> "state.json"

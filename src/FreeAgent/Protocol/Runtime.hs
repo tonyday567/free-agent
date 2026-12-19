@@ -68,12 +68,14 @@ import FreeAgent.Bus.Log (commitPosts, loadLog)
 import FreeAgent.Bus.State
   ( BusState,
     acquireSeat,
+    modifyBusState,
     readCursor,
     readCursorMaybe,
     readRefreshPolicy,
     readTransaction,
     recoverTransaction,
     registerAgent,
+    releaseSeat,
     writeCursor,
     writeTransaction,
   )
@@ -216,7 +218,11 @@ runSeatResult agents root seat backend agent initialBus refreshMachine = do
         Right (Right current) -> do
           stoppedAfterAcquire <- doesFileExist marker
           if stoppedAfterAcquire
-            then pure (Left (RuntimeStopped marker))
+            then do
+              -- A stop that landed after acquireSeat wrote our PID must not
+              -- leave that stale PID behind; release only our own entry.
+              _ <- modifyBusState root (releaseSeat (seatName seat) self)
+              pure (Left (RuntimeStopped marker))
             else do
               setEnv "FREE_AGENT_BUS_ROOT" root
               bracket (openBackend backend) closeSession $ \session ->

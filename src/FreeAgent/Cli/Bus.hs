@@ -6,7 +6,7 @@
 -- Subcommands:
 --
 --   post [ROOT] [--from NAME] [--to NAME]... [--post TEXT] [--edge ID]...
---   watch [ROOT] NAME [NAME...]
+--   watch [ROOT] [NAME...] [--to NAME]... [--from NAME]... [--read-only] [--since ID]
 --   notify [ROOT] NAME [NAME...] [--since ID]
 --   read [ROOT] [NAME...] [--since ID | --cursor NAME] [--edge ID] [--depth 0|1|2]
 --   inbox [ROOT] NAME [--mark-read] [--depth 0|1|2]
@@ -35,6 +35,7 @@
 -- log: circle membership, directed unread counts, and last-post anchors.
 module FreeAgent.Cli.Bus
   ( BusCommand (..),
+    WatchSpec (..),
     Since (..),
     Depth (..),
     SeatCircle (..),
@@ -55,7 +56,7 @@ import Circuit.Parser.Json (decodeJson)
 import Circuit.Post (OPost (..), Post (..), deliversTo, nextStamp)
 import Control.Monad (forM_, unless, when)
 import Data.Foldable (traverse_)
-import Data.List (minimumBy, sortOn)
+import Data.List (minimumBy, nub, sortOn)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Ord (Down (..), comparing)
@@ -105,9 +106,18 @@ newtype Depth = Depth Int
 data Since = SinceId Natural | SinceCursor Text
   deriving (Show)
 
+data WatchSpec = WatchSpec
+  { watchNames :: [Text],
+    watchTo :: [Text],
+    watchFrom :: [Text],
+    watchReadOnly :: Bool,
+    watchSince :: Maybe Natural
+  }
+  deriving (Eq, Show)
+
 data BusCommand
   = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) [Natural]
-  | WatchCommand FilePath [Text]
+  | WatchCommand FilePath WatchSpec
   | NotifyCommand FilePath [Text] (Maybe Natural)
   | ReadCommand FilePath [Text] (Maybe Since) (Maybe Natural) Depth
   | InboxCommand FilePath Text Bool Depth
@@ -213,7 +223,36 @@ postCmd =
     <*> edgesOpt
 
 watchCmd :: Parser BusCommand
-watchCmd = WatchCommand <$> rootOpt <*> namesArg
+watchCmd = do
+  root <- rootOpt
+  names <- many (argument (T.pack <$> str) (metavar "NAME..." <> help "Subscriber name(s) for the legacy registering form"))
+  toNames <-
+    many
+      ( option
+          recipientReader
+          (long "to" <> metavar "NAME" <> help "Audience name (repeatable; composes with positional NAME...)")
+      )
+  fromNames <-
+    many
+      ( option
+          recipientReader
+          (long "from" <> metavar "NAME" <> help "Author filter (repeatable; absent accepts every author)")
+      )
+  readOnly <-
+    switch
+      ( long "read-only"
+          <> help "Observe without writing state.json (skip subscription registration)"
+      )
+  since <-
+    optional
+      ( option
+          auto
+          ( long "since"
+              <> metavar "ID"
+              <> help "Replay from next-post ID (default: start at the committed tip; 0 replays the log)"
+          )
+      )
+  pure (WatchCommand root (WatchSpec names toNames fromNames readOnly since))
 
 notifyCmd :: Parser BusCommand
 notifyCmd =
@@ -299,7 +338,7 @@ busParser :: Parser BusCommand
 busParser =
   subparser
     ( command "post" (info (postCmd <**> helper) (progDesc "Post flags or JSON; --edge carries reply ancestry; the content is --post or piped on stdin"))
-        <> command "watch" (info (watchCmd <**> helper) (progDesc "Watch the log for posts addressed to NAMEs"))
+        <> command "watch" (info (watchCmd <**> helper) (progDesc "Observe posts addressed to NAME(s) or --to NAME; legacy positional watch registers names, --read-only writes no state"))
         <> command "notify" (info (notifyCmd <**> helper) (progDesc "Acknowledge runner notifications after printing them as JSONL; default to new posts, or replay with --since ID"))
         <> command "read" (info (readCmd <**> helper) (progDesc "Read posts addressed to NAMEs, or a thread by id"))
         <> command "inbox" (info (inboxCmd <**> helper) (progDesc "Print unread posts; --mark-read advances the saved cursor state"))
@@ -315,7 +354,7 @@ busParser =
 runBusCommand :: BusCommand -> IO ()
 runBusCommand (PostCommand root mfrom mto mpost edgeIds) =
   runPost root mfrom mto mpost edgeIds
-runBusCommand (WatchCommand root names) = runWatch root names
+runBusCommand (WatchCommand root spec) = runWatch root spec
 runBusCommand (NotifyCommand root names since) = runNotify root names since
 runBusCommand (ReadCommand root names since thr depth) = runRead root names since thr depth
 runBusCommand (InboxCommand root name markRead depth) = runInbox root name markRead depth
@@ -414,23 +453,34 @@ runPost root mfrom mto mpost edgeIds = do
 -- watch
 -- ---------------------------------------------------------------------------
 
-runWatch :: FilePath -> [Text] -> IO ()
-runWatch root names = do
-  when (null names) $ do
+runWatch :: FilePath -> WatchSpec -> IO ()
+runWatch root spec = do
+  root' <- resolveRoot root
+  when (watchReadOnly spec) $ requireBus root'
+  let audience = nub (watchNames spec ++ watchTo spec)
+      authors = watchFrom spec
+      accepted stored
+        | null authors = True
+        | otherwise = any (`elem` authors) (from (snd stored))
+      selectBatch batch
+        | null authors = batch
+        | otherwise = filter accepted batch
+  when (null audience) $ do
     TIO.putStrLn "🔴 watch requires at least one name"
     exitFailure
-  modifyState root (registerNames names)
-  committed <- loadLog root
-  let start = nextStamp (stamperGraph committed)
+  unless (watchReadOnly spec) $ modifyState root' (registerNames audience)
+  committed <- loadLog root'
+  let start = fromMaybe (nextStamp (stamperGraph committed)) (watchSince spec)
       watchAgent =
         Channel
-          (K (\((_, current), batch) -> pure (batch, current)))
+          (K (\((_, current), batch) -> pure (selectBatch batch, current)))
           ( K $ \(batch, current) -> do
-              traverse_ (TIO.putStrLn . encodeRow) batch
-              hFlush stdout
+              forM_ batch $ \stored -> do
+                TIO.putStrLn (encodeRow stored)
+                hFlush stdout
               pure ((batch, current), Continue)
           )
-  _ <- tailLog root names start watchAgent ([], committed)
+  _ <- tailLog root' audience start watchAgent ([], committed)
   pure ()
 
 -- | Print runner notifications and acknowledge each only after stdout accepts

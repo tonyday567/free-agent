@@ -11,8 +11,10 @@ import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
 import Circuit.Post (OPost (..), Post (..), closePost, deliversTo)
-import Control.Exception (SomeException, bracket, try)
+import Control.Concurrent (forkIO, killThread, newEmptyMVar, takeMVar, threadDelay, tryPutMVar)
+import Control.Exception (SomeException, bracket, displayException, try)
 import Control.Monad (when)
+import Data.ByteString qualified as BS
 import Data.Either (isLeft)
 import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Set qualified as Set
@@ -20,18 +22,19 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
-import FreeAgent.Bus (BPost', OBusPost, Stamper, decodeRow)
+import FreeAgent.Bus (BPost', OBusPost, Stamper, decodeRow, encodeRow)
 import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
 import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, saveBusState, writeCursor)
-import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), applyEdgeFlag, busParser, checkEdgeId, runBusCommand, runStatus, seatCircle, threadComponents)
+import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), WatchSpec (..), applyEdgeFlag, busParser, checkEdgeId, runBusCommand, runStatus, seatCircle, threadComponents)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, recordPid, writeRetirement)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info, renderFailure)
-import System.Directory (removePathForcibly)
+import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
-import System.IO (IOMode (WriteMode), hClose, hFlush, stdout, withFile)
+import System.IO (IOMode (WriteMode), hClose, hFlush, openFile, stdout, withFile)
 import System.Posix.Process (getProcessID)
 import System.Process (createProcess, getPid, proc, waitForProcess)
+import System.Timeout (timeout)
 
 commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')
 commitOne root state open = runK (step (commitPost root)) (state, open)
@@ -288,4 +291,273 @@ cliBusTopic verbosity = do
     removePathForcibly root
     pure [glyphCheck]
 
-  pure (concat [decodeChecks, heartbeatChecks, statusChecks, threadChecks, flagChecks, glyphChecks])
+  when (verbosity == Axioms) $ putStrLn "bus watch read-only observation"
+  watchChecks <- watchWitnesses verbosity
+
+  pure (concat [decodeChecks, heartbeatChecks, statusChecks, threadChecks, flagChecks, glyphChecks, watchChecks])
+
+-- ---------------------------------------------------------------------------
+-- watch witnesses
+-- ---------------------------------------------------------------------------
+
+decodeWatchLines :: Text -> Maybe [BPost']
+decodeWatchLines raw = traverse (either (const Nothing) Just . decodeRow) (T.lines raw)
+
+watchLines :: FilePath -> IO [Text]
+watchLines path = do
+  exists <- doesFileExist path
+  if not exists
+    then pure []
+    else do
+      outcome <- try @SomeException (readFileStrict path)
+      pure $ case outcome of
+        Right content -> T.lines content
+        Left _ -> []
+
+pollWatchLines :: FilePath -> ([Text] -> Bool) -> IO [Text]
+pollWatchLines path ready = go (500 :: Int)
+  where
+    go 0 = watchLines path
+    go n = do
+      ls <- watchLines path
+      if ready ls then pure ls else threadDelay 10_000 >> go (n - 1)
+
+-- | Run a watch command in a background thread with stdout redirected to a
+-- scratch file. The follower is cancelled after @during@; the result carries
+-- the follower's outcome and the complete captured stdout.
+captureWatch :: FilePath -> BusCommand -> IO a -> IO (a, Maybe (Either SomeException ()), Text)
+captureWatch scratch cmd during = do
+  let outPath = scratch </> "watch.out"
+  hFlush stdout
+  saved <- hDuplicate stdout
+  h <- openFile outPath WriteMode
+  hDuplicateTo h stdout
+  -- Closing the original handle releases GHC's in-process file lock while the
+  -- duplicated stdout descriptor keeps writing to the same file.
+  hClose h
+  done <- newEmptyMVar
+  tid <- forkIO $ do
+    outcome <- try @SomeException (runBusCommand cmd)
+    _ <- tryPutMVar done outcome
+    pure ()
+  value <- during
+  killThread tid
+  outcome <- timeout 3_000_000 (takeMVar done)
+  case outcome of
+    Just _ -> pure ()
+    Nothing -> killThread tid
+  hFlush stdout
+  hDuplicateTo saved stdout
+  hClose saved
+  content <- readFileStrict outPath
+  pure (value, outcome, content)
+
+watchWitnesses :: Verbosity -> IO [Bool]
+watchWitnesses verbosity = do
+  parserChecks <- watchParserWitness verbosity
+  readOnlyChecks <- watchReadOnlyWitness verbosity
+  replayChecks <- watchReplayWitness verbosity
+  malformedChecks <- watchMalformedWitness verbosity
+  legacyChecks <- watchLegacyWitness verbosity
+  pure (parserChecks <> readOnlyChecks <> replayChecks <> malformedChecks <> legacyChecks)
+
+watchParserWitness :: Verbosity -> IO [Bool]
+watchParserWitness verbosity = do
+  when (verbosity == Axioms) $ putStrLn "bus watch CLI parser"
+  let parseFlags = execParserPure defaultPrefs (info busParser mempty)
+  sequence
+    [ checkV verbosity "the read-only filtered watch parses the designed pattern" $
+        case parseFlags ["watch", "--root", "scratch", "--read-only", "--from", "deep", "--to", "hermes-tui"] of
+          Success (WatchCommand "scratch" (WatchSpec [] ["hermes-tui"] ["deep"] True Nothing)) -> True
+          _ -> False,
+      checkV verbosity "watch composes positional audience with repeated --to and --from" $
+        case parseFlags ["watch", "--root", "scratch", "ops", "--to", "a", "--to", "b", "--from", "x", "--from", "y"] of
+          Success (WatchCommand "scratch" (WatchSpec ["ops"] ["a", "b"] ["x", "y"] False Nothing)) -> True
+          _ -> False,
+      checkV verbosity "watch --since parses a next-post replay cursor" $
+        case parseFlags ["watch", "--root", "scratch", "--read-only", "ops", "--since", "4"] of
+          Success (WatchCommand "scratch" (WatchSpec ["ops"] [] [] True (Just 4))) -> True
+          _ -> False,
+      checkV verbosity "watch help separates read-only observation from registration" $
+        case parseFlags ["watch", "--help"] of
+          Failure f ->
+            let msg = T.pack (fst (renderFailure f "free-agent"))
+             in all (`T.isInfixOf` msg) ["--read-only", "--from", "--to", "--since", "registers", "writes no state"]
+          _ -> False
+    ]
+
+watchReadOnlyWitness :: Verbosity -> IO [Bool]
+watchReadOnlyWitness verbosity = do
+  when (verbosity == Axioms) $ putStrLn "bus watch read-only filtered observation"
+  root <- tempRoot "free-agent-watch-readonly"
+  TIO.writeFile (root </> "log.jsonl") ""
+  initial <- loadLog root
+  (h1, _) <- commitOne root initial (OPost ["deep"] ["hermes-tui"] [] "old deep match")
+  (h2, _) <- commitOne root h1 (OPost ["other"] ["hermes-tui"] [] "old other match")
+  let seeded = writeCursor "spectator" 7 defaultBusState
+  saved <- saveBusState root seeded
+  beforeBytes <- BS.readFile (root </> "state.json")
+  let spec = WatchSpec [] ["hermes-tui"] ["deep"] True Nothing
+      out = root </> "watch.out"
+  (mid, outcome, content) <-
+    captureWatch root (WatchCommand root spec) $ do
+      threadDelay 400_000
+      (n1, _) <- commitOne root h2 (OPost ["deep"] ["hermes-tui"] [] "new deep match")
+      afterFirst <- pollWatchLines out (\ls -> length ls >= 1)
+      (n2, _) <- commitOne root n1 (OPost ["deep"] ["other"] [] "wrong audience")
+      (n3, _) <- commitOne root n2 (OPost ["other"] ["hermes-tui"] [] "wrong author")
+      (n4, _) <- commitOne root n3 (OPost ["alice", "bob"] ["hermes-tui"] [] "both wrong")
+      threadDelay 300_000
+      quiet <- watchLines out
+      (n5, _) <- commitOne root n4 (OPost ["deep"] ["hermes-tui"] [] "second deep match")
+      _ <- pollWatchLines out (\ls -> length ls >= 2)
+      threadDelay 100_000
+      finalOut <- watchLines out
+      pure (afterFirst, quiet, finalOut, n5)
+  afterBytes <- BS.readFile (root </> "state.json")
+  afterState <- loadBusState root
+  stored <- readLogStrict (root </> "log.jsonl")
+  let newMatches = [s | s <- stored, post (snd s) `elem` ["new deep match", "second deep match"]]
+      (afterFirst, quiet, finalOut, _) = mid
+      bodies ls = map (post . snd) <$> decodeWatchLines (T.unlines ls)
+  checks <-
+    sequence
+      [ checkV verbosity "the filtered watch emits only newly appended deep->hermes-tui posts in committed order" $
+          T.lines content == map encodeRow newMatches
+            && bodies (T.lines content) == Just ["new deep match", "second deep match"],
+        checkV verbosity "history is not replayed at the committed tip" $
+          not ("old deep match" `T.isInfixOf` content)
+            && not ("old other match" `T.isInfixOf` content),
+        checkV verbosity "author and audience mismatches remain silent" $
+          bodies afterFirst == Just ["new deep match"]
+            && bodies quiet == Just ["new deep match"]
+            && bodies finalOut == Just ["new deep match", "second deep match"]
+            && all (\needle -> not (needle `T.isInfixOf` content)) ["wrong audience", "wrong author", "both wrong"],
+        checkV verbosity "the first selected row is flushed while the watch is still running and cancellation is clean" $
+          not (null afterFirst)
+            && case outcome of
+              Just (Left _) -> True
+              _ -> False,
+        checkV verbosity "read-only writes identical state.json bytes and performs no registration" $
+          saved == Right ()
+            && beforeBytes == afterBytes
+            && afterState == Right seeded
+      ]
+  removePathForcibly root
+  pure checks
+
+watchReplayWitness :: Verbosity -> IO [Bool]
+watchReplayWitness verbosity = do
+  when (verbosity == Axioms) $ putStrLn "bus watch explicit replay"
+  root <- tempRoot "free-agent-watch-replay"
+  TIO.writeFile (root </> "log.jsonl") ""
+  s0 <- loadLog root
+  (s1, _) <- commitOne root s0 (OPost ["deep"] ["hermes-tui"] [] "zero")
+  (s2, _) <- commitOne root s1 (OPost ["deep"] ["hermes-tui"] [] "one")
+  (s3, _) <- commitOne root s2 (OPost ["deep"] ["hermes-tui"] [] "two")
+  (s4, _) <- commitOne root s3 (OPost ["other"] ["hermes-tui"] [] "skip author")
+  _ <- commitOne root s4 (OPost ["deep"] ["other"] [] "skip audience")
+  let out = root </> "watch.out"
+  (_, outcome1, content1) <-
+    captureWatch root (WatchCommand root (WatchSpec [] ["hermes-tui"] ["deep"] True (Just 1))) $ do
+      _ <- pollWatchLines out (\ls -> length ls >= 2)
+      threadDelay 150_000
+      pure ()
+  stateAfter1 <- doesFileExist (root </> "state.json")
+  (_, outcome0, content0) <-
+    captureWatch root (WatchCommand root (WatchSpec [] ["hermes-tui"] ["deep"] True (Just 0))) $ do
+      _ <- pollWatchLines out (\ls -> length ls >= 3)
+      threadDelay 150_000
+      pure ()
+  stateAfter0 <- doesFileExist (root </> "state.json")
+  stored <- readLogStrict (root </> "log.jsonl")
+  let bodies raw = map (post . snd) <$> decodeWatchLines raw
+      expectedRemaining = [s | s <- stored, node (snd s) >= 1 && node (snd s) <= 2]
+  checks <-
+    sequence
+      [ checkV verbosity "explicit --since replay starts at its next-post cursor and keeps committed order" $
+          bodies content1 == Just ["one", "two"]
+            && T.lines content1 == map encodeRow expectedRemaining,
+        checkV verbosity "--since replay still applies author and audience filters" $
+          all (\needle -> not (needle `T.isInfixOf` content1)) ["zero", "skip author", "skip audience"],
+        checkV verbosity "--since 0 replays the whole matching history" $
+          bodies content0 == Just ["zero", "one", "two"],
+        checkV verbosity "read-only replay leaves no state.json behind" $
+          not stateAfter1 && not stateAfter0,
+        checkV verbosity "replay watch is cancellable and leaves the log untouched" $
+          length stored == 5
+            && case (outcome1, outcome0) of
+              (Just (Left _), Just (Left _)) -> True
+              _ -> False
+      ]
+  removePathForcibly root
+  pure checks
+
+watchMalformedWitness :: Verbosity -> IO [Bool]
+watchMalformedWitness verbosity = do
+  when (verbosity == Axioms) $ putStrLn "bus watch malformed log"
+  root <- tempRoot "free-agent-watch-malformed"
+  TIO.writeFile
+    (root </> "log.jsonl")
+    "{\"id\":0,\"ts\":\"BROKEN\",\"from\":[\"a\"],\"to\":[\"b\"],\"edge\":[],\"post\":\"x\"}\n"
+  let seeded = writeCursor "spectator" 3 defaultBusState
+  saved <- saveBusState root seeded
+  beforeBytes <- BS.readFile (root </> "state.json")
+  let spec = WatchSpec [] ["b"] [] True Nothing
+  (_, outcome, content) <-
+    captureWatch root (WatchCommand root spec) (threadDelay 200_000)
+  afterBytes <- BS.readFile (root </> "state.json")
+  check <-
+    checkV verbosity "a malformed log makes read-only watch fail loudly without output or state writes" $
+      saved == Right ()
+        && ( case outcome of
+               Just (Left err) -> "malformed JSONL row" `T.isInfixOf` T.pack (displayException err)
+               _ -> False
+           )
+        && T.null (T.strip content)
+        && beforeBytes == afterBytes
+  removePathForcibly root
+  pure [check]
+
+watchLegacyWitness :: Verbosity -> IO [Bool]
+watchLegacyWitness verbosity = do
+  when (verbosity == Axioms) $ putStrLn "bus watch legacy registration"
+  root <- tempRoot "free-agent-watch-legacy"
+  TIO.writeFile (root </> "log.jsonl") ""
+  let out = root </> "watch.out"
+      spec = WatchSpec ["listener"] ["topic"] [] False Nothing
+  (_, outcome, content) <-
+    captureWatch root (WatchCommand root spec) $ do
+      let awaitRegistered 0 = pure ()
+          awaitRegistered n = do
+            loaded <- loadBusState root
+            case loaded of
+              Right st
+                | Set.fromList ["listener", "topic"] `Set.isSubsetOf` busNames st -> pure ()
+              _ -> threadDelay 10_000 >> awaitRegistered (n - 1)
+      awaitRegistered (500 :: Int)
+      threadDelay 300_000
+      current <- loadLog root
+      _ <- commitOne root current (OPost ["sender"] ["listener"] [] "legacy note")
+      _ <- pollWatchLines out (\ls -> length ls >= 1)
+      threadDelay 100_000
+      pure ()
+  afterState <- loadBusState root
+  stored <- readLogStrict (root </> "log.jsonl")
+  let registeredNames = case afterState of
+        Right st -> Just (busNames st)
+        Left _ -> Nothing
+  checks <-
+    sequence
+      [ checkV verbosity "legacy watch registers positional and --to audience names" $
+          registeredNames == Just (Set.fromList ["listener", "topic"]),
+        checkV verbosity "legacy watch still streams canonical JSONL rows for new posts" $
+          decodeWatchLines content == Just stored
+            && T.lines content == map encodeRow stored,
+        checkV verbosity "legacy follower is cancellable" $
+          case outcome of
+            Just (Left _) -> True
+            _ -> False
+      ]
+  removePathForcibly root
+  pure checks

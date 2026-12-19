@@ -56,7 +56,7 @@ printf '%s' "$JSON" | free-agent bus post -r BUS
 
 ```text
 free-agent bus post [-r|--root ROOT] [--from NAME] [--to NAME] [--post TEXT] [--edge ID]...
-free-agent bus watch [-r|--root ROOT] NAME...
+free-agent bus watch [-r|--root ROOT] [NAME...] [--to NAME]... [--from NAME]... [--read-only] [--since ID]
 free-agent bus notify [-r|--root ROOT] NAME... [--since ID]
 free-agent bus read [-r|--root ROOT] [NAME...] [--since ID | --cursor NAME] [--edge ID] [--depth 0|1|2]
 free-agent bus inbox [-r|--root ROOT] NAME [--mark-read] [--depth 0|1|2]
@@ -73,16 +73,16 @@ Useful entry points:
 - `post` submits flag posts with optional edge ancestry; JSON posts carry the caller's edge ancestry. Content comes from `--post` or is piped on stdin.
 - `read` prints posts addressed to the named seats, a thread, or everything at and after a cursor.
 - `inbox` prints unread posts addressed to NAME; `--mark-read` advances NAME's cursor in the saved snapshot.
-- `watch` follows addressed posts as they arrive and registers its subscriptions.
+- `watch` follows addressed posts as they arrive. Positional `NAME...` and repeatable `--to NAME` form the audience; repeatable `--from NAME` filters by post authors and composes with the audience. It starts at the committed tip; `--since ID` explicitly replays from a next-post ID, and each selected row is printed as canonical JSONL and flushed. Legacy positional `watch NAME...` registers its subscriptions in `state.json`; `watch --read-only` writes nothing to `state.json` (no registration, cursors, transactions, PIDs, retirement, or refresh state), which is the spectator form. Use `--read-only` for observation while seats are being rebuilt.
 - `notify` follows runner subscriptions without reading or writing seat cursors. It starts at the committed tip by default; `--since ID` explicitly requests replay. Each JSONL row is acknowledged after it is printed and flushed, and callback failure or interruption leaves the selected post unacknowledged in the library state.
 - `retire` records NAME as retired in the saved snapshot without signalling a process.
-- `free-agent stop --root ROOT [--name NAME]` is the red stop button: it writes `ROOT/stopped`, sends TERM then KILL to each live seat process group, publishes a `cancelled` event for the in-flight batch, advances that seat past it, and retires the seat. `--resume` clears the marker. Seat startup refuses while the marker exists.
+- `free-agent stop --root ROOT [--name NAME]` is the red stop button: it writes `ROOT/stopped`, sends TERM then KILL to each live seat process group, publishes a `cancelled` event for the in-flight batch, advances that seat past it, and retires the seat. `--resume` clears the marker. Seat startup refuses while the marker exists. Stop deliberately skips a seat whose name is already retired even if its recorded PID is still live: retirement is evidence that the name is no longer a seat, so terminate such a process by PID explicitly.
 - `cursor get` and `cursor set` inspect or change the saved cursor state.
-- `status` probes pids in its supplied bus state and reads circle membership, directed unread mail, and last posts. The circles are 🟣 live, 🔴 crashed, ⚫ retired, ⚪ non-fab. Retirement takes precedence over liveness. Depth 0 prints the census, depth 1 adds rows, depth 2 adds pid, retirement, cursor, and log evidence.
+- `status` probes pids in its supplied bus state and reads circle membership, directed unread mail, and last posts. The circles are 🟣 live, 🔴 crashed, ⚫ retired, ⚪ non-fab. Retirement takes precedence over liveness. Depth 0 prints the census, depth 1 adds rows, depth 2 adds pid, retirement, cursor, and log evidence. PID probes treat unreaped zombies as dead, so immediate relaunch after stop is not refused while the old process awaits reap; a recycled PID is not distinguished because state records only the PID.
 
 Standalone CLI mutations apply a pure transition to the latest `state.json` under an exclusive read-modify-write lock, defaulting to empty state when it is absent. The executable's seat runner checkpoints only its own agent, cursor, transaction, pid, retirement, and refresh-override rows onto the latest locked snapshot; names are append-only and the global refresh default comes from that snapshot. The same channel is retained across refreshes. Concurrent independent seats therefore retain their state, and later-process restart still uses the ordinary snapshot codec.
 
-`busNames` is the address namespace, not a participant or human registry. Posting registers sender and recipient names on first use; watching registers its subscriptions. `busAgents` maps each agent identity to its subscriptions, and only those subscriptions are added to `busNames`. An agent identity need not itself be addressable, and a topic needs no same-named agent.
+`busNames` is the address namespace, not a participant or human registry. Posting registers sender and recipient names on first use; legacy `watch` registers its positional and `--to` subscriptions, while `watch --read-only` registers nothing and writes no state. `busAgents` maps each agent identity to its subscriptions, and only those subscriptions are added to `busNames`. An agent identity need not itself be addressable, and a topic needs no same-named agent.
 
 ## Delivery and publication
 
@@ -121,7 +121,7 @@ Main modules:
 
 - `FreeAgent.Bus` — concrete post types, their canonical JSON and JSONL codec, exact committed entries beside a graph index, metadata-general stamping, reconciliation, and addressed selection.
 - `FreeAgent.Bus.Log` — cold `loadLog`, explicit `commitPost`/`commitPosts` transitions, incremental `syncLog`, and the file lock, clock, and append effects around pure stamping.
-- `FreeAgent.Bus.State` — address names, agent subscriptions, cursors, completed turns, pids, retirement, and refresh policy as a snapshot value with its canonical JSON codec, locked read-modify-write transitions, and per-seat checkpoint merge.
+- `FreeAgent.Bus.State` — address names, agent subscriptions, cursors, completed turns, pids, retirement, and refresh policy as a snapshot value with its canonical JSON codec, locked read-modify-write transitions, transactional seat acquisition/release, and per-seat checkpoint merge.
 - `FreeAgent.Cli.Bus` — the `free-agent bus` command surface and thread grouping.
 - `FreeAgent.Cli.Stop` — the red stop button: marker, process-group termination, cancelled evidence, and cursor/retirement update.
 - `FreeAgent.Bus.File` — effectful `tailLog` following with an independent read pointer and explicit `Stamper` state. Local commits return through the agent state; fsnotify and polling request incremental sync for external writers.
