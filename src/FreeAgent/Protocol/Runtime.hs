@@ -11,15 +11,15 @@
 -- and the refresh machine.
 --
 -- Pure @Step@s perform startup and after-turn control. The shared @runTurn@
--- claims batches, converts and publishes backend events, classifies outcomes,
--- and settles completed and terminal batches. @TurnAgents@ supplies explicit
--- publication, observation, and finishing agents; production steps publish open
--- posts through @commitPost@, deliver notices, and compose after-turn
--- completion with refresh. @batchAgent@ remains a @Body@ because its @Flow@
--- observes the fresh runtime channel. @SeatAgent@ has independent prompt and
--- completion legs; addressed posts commit to a backend prompt, and its emit
--- returns @AfterTurn@ with open posts. Refresh supervision publishes its
--- handoff as an addressed open post for ordinary delivery to the fresh session.
+-- converts and publishes backend events, classifies outcomes, and settles every
+-- observed outcome. @TurnAgents@ supplies explicit publication, observation,
+-- and finishing agents; production steps publish open posts through
+-- @commitPost@, deliver notices, and compose after-turn completion with
+-- refresh. @batchAgent@ remains a @Body@ because its @Flow@ observes the fresh
+-- runtime channel. @SeatAgent@ has independent prompt and completion legs;
+-- addressed posts commit to a backend prompt, and its emit returns @AfterTurn@
+-- with open posts. Refresh supervision publishes its handoff as an addressed
+-- open post for ordinary delivery to the fresh session.
 --
 -- 'runSeat' and 'runRefreshedSeat' are effectful runners. They acquire process
 -- and log state, open and close the backend, drain backend events, watch the
@@ -28,11 +28,12 @@
 -- while reporting is an @Agent@. The executable chooses snapshot files and
 -- terminal rendering; fatal failures remain typed 'RuntimeError' values.
 --
--- An ordinary session runs startup, checkpoint, addressed batches, retirement,
--- and a final checkpoint. A delivered batch commits its prompt and active claim,
--- stores attempt-start and native event posts, adds derived replies, completes
--- and settles the turn, and checkpoints the resulting channel. Refresh supervision
--- carries the resulting bus and refresh state into the next session.
+-- An ordinary session acquires its seat, runs startup and checkpoint, processes
+-- addressed batches, retires, and writes a final checkpoint. A delivered batch
+-- commits its prompt, stores attempt-start and native event posts, adds derived
+-- replies, completes and settles the turn, and checkpoints the resulting
+-- channel. Refresh supervision carries the resulting bus and refresh state into
+-- the next session.
 module FreeAgent.Protocol.Runtime
   ( Seat (..),
     SeatAgent,
@@ -66,6 +67,7 @@ import FreeAgent.Bus.File (Flow (..), tailLog)
 import FreeAgent.Bus.Log (commitPosts, loadLog)
 import FreeAgent.Bus.State
   ( BusState,
+    acquireSeat,
     readCursor,
     readCursorMaybe,
     readRefreshPolicy,
@@ -76,7 +78,7 @@ import FreeAgent.Bus.State
     writeTransaction,
   )
 import FreeAgent.Protocol.Conversion (attemptStarted, convertEvent, entryPosts)
-import FreeAgent.Protocol.Heartbeat (Heartbeat (..), clearRetirement, readHeartbeat, recordPid, writeRetirement)
+import FreeAgent.Protocol.Heartbeat (clearRetirement, probePid, recordPid, writeRetirement)
 import FreeAgent.Protocol.Pipeline
   ( Batch (..),
     BatchSelection (..),
@@ -142,9 +144,6 @@ data RuntimeError
   = RuntimeLoadError Text
   | RuntimeCheckpointError Text
   | RuntimeBackendStartup BackendOutcome
-  | RuntimeBackendUnavailable Text
-  | RuntimeBackendFailed Text
-  | RuntimeBackendDetached Text
   | RuntimeStopped FilePath
   | RuntimeSeatLive Text CPid
   deriving (Eq, Show, Generic)
@@ -154,16 +153,8 @@ renderRuntimeError = \case
   RuntimeLoadError why -> "bus state load failed: " <> why
   RuntimeCheckpointError why -> "bus state checkpoint failed: " <> why
   RuntimeBackendStartup outcome -> "backend startup failed: " <> T.pack (show outcome)
-  RuntimeBackendUnavailable why -> "backend unavailable: " <> why <> "; input left unsettled"
-  RuntimeBackendFailed why -> "backend failed: " <> why <> "; input left unsettled"
-  RuntimeBackendDetached why -> "backend detached: " <> why <> "; session and input retained for reconciliation"
   RuntimeStopped marker -> "bus is stopped (" <> T.pack marker <> "); clear it with `free-agent stop --resume --root ...`"
   RuntimeSeatLive name pid -> "seat " <> name <> " is already live (pid " <> T.pack (show pid) <> "); refusing a second writer"
-
-newtype BatchFootprint = BatchFootprint
-  { footprintPublished :: [Natural]
-  }
-  deriving (Eq, Show, Generic)
 
 type RefreshMachine =
   ( Step (,) (,) RefreshState RefreshState (K IO) (UTCTime, Maybe RefreshPolicy, ()) (CompletedTurn, RefreshObservation),
@@ -176,8 +167,7 @@ data RuntimeState = RuntimeState
     runtimeNote :: Maybe Text,
     runtimeFlow :: Flow,
     runtimeError :: Maybe RuntimeError,
-    runtimeRefresh :: Maybe RefreshState,
-    runtimeContinuations :: Int
+    runtimeRefresh :: Maybe RefreshState
   }
   deriving (Generic)
 
@@ -219,17 +209,20 @@ runSeatResult agents root seat backend agent initialBus refreshMachine = do
     then pure (Left (RuntimeStopped marker))
     else do
       self <- getProcessID
-      existing <- readHeartbeat initialBus (seatName seat)
-      case existing of
-        Just heartbeat
-          | heartbeatPid heartbeat /= self && heartbeatAlive heartbeat == Just True ->
-              pure (Left (RuntimeSeatLive (seatName seat) (heartbeatPid heartbeat)))
-        _ -> do
-          setEnv "FREE_AGENT_BUS_ROOT" root
-          bracket (openBackend backend) closeSession $ \session ->
-            case sessionStartupFailure session of
-              Just outcome -> pure (Left (RuntimeBackendStartup outcome))
-              Nothing -> runSession (RuntimeContext agents root seat agent refreshMachine) session initialBus
+      acquired <- acquireSeat root initialBus (seatName seat) self (fmap (== Just True) . probePid)
+      case acquired of
+        Left why -> pure (Left (RuntimeCheckpointError why))
+        Right (Left pid) -> pure (Left (RuntimeSeatLive (seatName seat) pid))
+        Right (Right current) -> do
+          stoppedAfterAcquire <- doesFileExist marker
+          if stoppedAfterAcquire
+            then pure (Left (RuntimeStopped marker))
+            else do
+              setEnv "FREE_AGENT_BUS_ROOT" root
+              bracket (openBackend backend) closeSession $ \session ->
+                case sessionStartupFailure session of
+                  Just outcome -> pure (Left (RuntimeBackendStartup outcome))
+                  Nothing -> runSession (RuntimeContext agents root seat agent refreshMachine) session current
 
 runSession :: RuntimeContext -> Session -> BusState -> IO (Either RuntimeError SeatResult)
 runSession context session initialBus = do
@@ -291,8 +284,7 @@ initialRuntimeState refreshState bus shared session =
       runtimeNote = Nothing,
       runtimeFlow = Continue,
       runtimeError = Nothing,
-      runtimeRefresh = refreshState,
-      runtimeContinuations = 0
+      runtimeRefresh = refreshState
     }
 
 runtimeBus :: RuntimeState -> BusState
@@ -375,7 +367,7 @@ runBatch context = Step $ K $ \(state, posts) ->
 
 deliverBatch :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) (Batch meta) ()
 deliverBatch context = Step $ K $ \(state, batch) ->
-  runK (step (attemptDelivery context)) (state, (batch, AutomaticSession))
+  runK (step (attemptDelivery context)) (state, (batch, AutomaticSession, True))
 
 batchIds :: Batch meta -> [Natural]
 batchIds = map (node . snd) . batchPosts
@@ -417,16 +409,16 @@ recoveryNote =
   "(Recovery round: a previous round for these posts may have completed. "
     <> "Check what already exists; finish or report; do not redo completed work.)\n\n"
 
-attemptDelivery :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) (Batch meta, BackendSession) ()
-attemptDelivery context = Step $ K $ \(current, (batch, sessionChoice)) -> do
+attemptDelivery :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) (Batch meta, BackendSession, Bool) ()
+attemptDelivery context = Step $ K $ \(current, (batch, sessionChoice, allowContinuation)) -> do
   rendered <-
     runK
       (commit (contextSeatAgent context))
       ((), entryPosts (batchPosts batch))
   let agentName = seatName (contextSeat context)
-      prior = readBatchFootprint (runtimeLog current) (runtimeBus current) agentName (batchIds batch)
+      prior = readBatchFootprint (runtimeLog current) agentName (batchIds batch)
       prompt =
-        if sessionChoice == AutomaticSession && not (null (footprintPublished prior))
+        if sessionChoice == AutomaticSession && not (null prior)
           then recoveryNote <> rendered
           else rendered
       input = TurnInput agentName (batchIds batch) (batchCursor batch) prompt sessionChoice
@@ -444,12 +436,12 @@ attemptDelivery context = Step $ K $ \(current, (batch, sessionChoice)) -> do
         Nothing -> pure next {runtimeFlow = Continue}
       SettlementDetached _why -> do
         (recovered, needsContinuation) <- runK (step (recoverDelivery context batch)) (next, ())
-        if needsContinuation && runtimeContinuations recovered < 1
+        if needsContinuation && allowContinuation
           then
             fst
               <$> runK
                 (step (attemptDelivery context))
-                (recovered {runtimeContinuations = runtimeContinuations recovered + 1}, (batch, AutomaticSession))
+                (recovered, (batch, AutomaticSession, False))
           else
             if needsContinuation
               then pure recovered {runtimeFlow = Continue}
@@ -457,7 +449,7 @@ attemptDelivery context = Step $ K $ \(current, (batch, sessionChoice)) -> do
       SettlementRetry why -> do
         report context . RuntimeWarning $
           "🟡 " <> agentName <> " stale session on posts " <> batchIdText batch <> "; one fresh attempt: " <> T.take 200 why
-        fst <$> runK (step (attemptDelivery context)) (next, (batch, FreshSession))
+        fst <$> runK (step (attemptDelivery context)) (next, (batch, FreshSession, allowContinuation))
       SettlementCancelled -> pure next {runtimeFlow = Continue}
       SettlementFailed _ -> pure next {runtimeFlow = Continue}
       SettlementTerminal {} -> pure next {runtimeFlow = Continue}
@@ -617,14 +609,11 @@ runRefreshedSeat agents loaded rebootConfig seat backend agent = do
           _ <- runK (step (commitPosts root)) (committed, rebootHandoff (seatName seat) (policyPostReboot (requestPolicy request)) note archive)
           supervise root nextBus next {refreshPending = Nothing}
 
-readBatchFootprint :: Stamper UTCTime -> BusState -> Text -> [Natural] -> BatchFootprint
-readBatchFootprint committed _bus agentName ids =
-  BatchFootprint published
-  where
-    published =
-      [ node (snd stored)
-      | stored <- stamperPosts committed,
-        let post = snd stored,
-        agentName `elem` from post,
-        any (`elem` ids) (edge post)
-      ]
+readBatchFootprint :: Stamper UTCTime -> Text -> [Natural] -> [Natural]
+readBatchFootprint committed agentName ids =
+  [ node (snd stored)
+  | stored <- stamperPosts committed,
+    let post = snd stored,
+    agentName `elem` from post,
+    any (`elem` ids) (edge post)
+  ]

@@ -10,10 +10,11 @@ import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
-import Circuit.Post (OPost (..), Post (..), edge, post, to)
+import Circuit.Post (OPost (..), Post (..), edge, node, post, to)
 import Control.Concurrent (Chan, newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, wait, withAsync)
 import Control.Monad (when)
+import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, getCurrentTime)
@@ -39,7 +40,7 @@ recoveryTopic verbosity = do
       script = root </> "fake-hermes.sh"
       backend = fakeBackend script sessionFile usageFile (Just (\sid -> [script, "recover", T.unpack sid, usageFile]))
       seat = Seat "seat" ["seat"] root
-  TIO.writeFile script (fakeCli True)
+  TIO.writeFile script fakeCli
   checkpoints <- newChan
   outcome <- timeout 10_000_000 $ withAsync (runSeat (runtimeAgents root checkpoints) (Right defaultBusState) seat backend stopAgent) $ \running -> do
     link running
@@ -68,7 +69,7 @@ recoveryTopic verbosity = do
       outcome == Just (Right ())
         && settled
         && session == "session-1"
-        && calls == ["prompt:fresh", "recover:session-1"]
+        && calls == ["prompt:fresh:original", "recover:session-1"]
         && native "started" == [""]
         && native "reply" == ["late answer"]
         && assembled == ["late answer"]
@@ -86,34 +87,43 @@ recoveryTopic verbosity = do
       contScript = contRoot </> "fake-hermes.sh"
       contBackend = fakeBackend contScript contSessionFile contUsage Nothing
       contSeat = Seat "seat" ["seat"] contRoot
-  TIO.writeFile contScript (fakeCli False)
+  TIO.writeFile contScript fakeCli
   contCheckpoints <- newChan
-  contOutcome <- timeout 10_000_000 $ withAsync (runSeat (runtimeAgents contRoot contCheckpoints) (Right defaultBusState) contSeat contBackend stopAgent) $ \running -> do
+  completedCount <- newIORef 0
+  contResult <- timeout 10_000_000 $ withAsync (runSeat (runtimeAgents contRoot contCheckpoints) (Right defaultBusState) contSeat contBackend (stopAfterTwo completedCount)) $ \running -> do
     link running
     awaitCursor contCheckpoints 0
     initial <- loadLog contRoot
     _ <- commitOne contRoot initial (OPost ["probe"] ["seat"] [] "original")
-    wait running
+    awaitCursor contCheckpoints 1
+    next <- loadLog contRoot
+    (_, (_, secondInput)) <- commitOne contRoot next (OPost ["probe"] ["seat"] [] "second")
+    result <- wait running
+    pure (result, node secondInput + 1)
   contState <- loadBusState contRoot
   contStored <- readLogStrict (contRoot </> "log.jsonl")
   contCalls <- readCalls contRoot
   let contPosts = map snd contStored
       contReplies = [post p | p <- contPosts, to p == ["reply"]]
-      contSettled = case contState of
-        Right bus ->
-          readCursorAll bus "seat" == 1
-            && readTransaction bus "seat" == Just 1
-        Left _ -> False
+      contOutcome = fmap fst contResult
+      contSettled = case (contResult, contState) of
+        (Just (_, cursor), Right bus) ->
+          readCursorAll bus "seat" == cursor
+            && readTransaction bus "seat" == Just cursor
+        _ -> False
+      callText = T.intercalate "\n" contCalls
       continuedPrompt =
-        T.isInfixOf "prompt:fresh" (T.intercalate "\n" contCalls)
-          && T.isInfixOf "prompt:session-1:(Recovery round" (T.intercalate "\n" contCalls)
-          && length (filter ("prompt:" `T.isPrefixOf`) contCalls) == 2
+        T.isInfixOf "prompt:fresh" callText
+          && T.count "(Recovery round" callText == 2
+          && length (filter ("prompt:" `T.isPrefixOf`) contCalls) == 4
   continuationCheck <-
-    checkV verbosity "no recovery recipe continues in the same session with a recovery round" $
+    checkV verbosity "no recovery recipe continues each detached batch in its saved session" $
       contOutcome == Just (Right ())
         && contSettled
         && continuedPrompt
-        && contReplies == ["continued answer"]
+        && contReplies == ["continued answer", "continued answer"]
+        && length [p | p <- contPosts, to p == ["detached"]] == 2
+        && length [p | p <- contPosts, to p == ["completed"]] == 2
   removePathForcibly contRoot
   pure [reattachCheck, continuationCheck]
 
@@ -141,10 +151,10 @@ fakeBackend script sessionFile usageFile recovery =
         cliRecoveryArgv = recovery
       }
 
--- | With recovery: prompt detaches, recover completes. Without recovery:
--- first prompt detaches, second prompt (session-2) continues and completes.
-fakeCli :: Bool -> T.Text
-fakeCli hasRecovery =
+-- | Original prompts detach. A no-prompt recovery or a marked continuation
+-- completes, so repeated batches exercise the same boundary.
+fakeCli :: T.Text
+fakeCli =
   T.unlines
     [ "#!/bin/sh",
       "set -eu",
@@ -152,10 +162,6 @@ fakeCli hasRecovery =
       "mode=$1",
       "sid=$2",
       "if [ \"$mode\" = recover ]; then value=; usage=$3; else value=$3; usage=$4; fi",
-      "detached() {",
-      "  printf '%s\\n' '{\"session_id\":\"session-1\",\"completed\":false,\"partial\":false,\"interrupted\":false,\"failed\":true}' > \"$usage\"",
-      "  printf '%s\\n' 'Error: Gateway disconnected; turn outcome is unknown; do not resend the work.' >&2",
-      "}",
       "case $mode in",
       "  recover)",
       "    printf 'recover:%s\\n' \"$sid\" >> \"$root/calls\"",
@@ -164,24 +170,19 @@ fakeCli hasRecovery =
       "    exit 0",
       "    ;;",
       "  prompt)",
-      "    if [ \"$sid\" = \"session-2\" ]; then",
-      "      printf 'prompt:%s:%s\\n' \"$sid\" \"$value\" >> \"$root/calls\"",
-      "      printf '%s\\n' '{\"session_id\":\"session-2\",\"completed\":true,\"partial\":false,\"interrupted\":false,\"failed\":false}' > \"$usage\"",
-      "      printf 'continued answer\\n'",
-      "      exit 0",
-      "    fi",
-      "    if [ -f \"$root/first-done\" ]; then",
-      "      if [ \"" <> (if hasRecovery then "1" else "0") <> "\" = \"0\" ]; then",
-      "        printf 'prompt:%s:%s\\n' \"$sid\" \"$value\" >> \"$root/calls\"",
+      "    printf 'prompt:%s:%s\\n' \"$sid\" \"$value\" >> \"$root/calls\"",
+      "    case \"$value\" in",
+      "      *\"(Recovery round\"*)",
       "        printf '%s\\n' '{\"session_id\":\"session-2\",\"completed\":true,\"partial\":false,\"interrupted\":false,\"failed\":false}' > \"$usage\"",
       "        printf 'continued answer\\n'",
       "        exit 0",
-      "      fi",
-      "    fi",
-      "    : > \"$root/first-done\"",
-      "    printf 'prompt:%s\\n' \"$sid\" >> \"$root/calls\"",
-      "    detached",
-      "    exit 1",
+      "        ;;",
+      "      *)",
+      "        printf '%s\\n' '{\"session_id\":\"session-1\",\"completed\":false,\"partial\":false,\"interrupted\":false,\"failed\":true}' > \"$usage\"",
+      "        printf '%s\\n' 'Error: Gateway disconnected; turn outcome is unknown; do not resend the work.' >&2",
+      "        exit 1",
+      "        ;;",
+      "    esac",
       "    ;;",
       "esac"
     ]
@@ -217,6 +218,19 @@ stopAgent =
     ( K $ \() -> do
         ended <- getCurrentTime
         pure (StopAfter (RefreshRequest ended 0 (RefreshPolicy 0 Nothing Nothing)), [])
+    )
+
+stopAfterTwo :: IORef Int -> SeatAgent
+stopAfterTwo count =
+  Channel
+    (K (\(_, posts) -> pure (T.intercalate "\n" (map post posts))))
+    ( K $ \() -> do
+        completed <- atomicModifyIORef' count (\n -> let next = n + 1 in (next, next))
+        if completed == 2
+          then do
+            ended <- getCurrentTime
+            pure (StopAfter (RefreshRequest ended 0 (RefreshPolicy 0 Nothing Nothing)), [])
+          else pure (CarryOn, [])
     )
 
 readCalls :: FilePath -> IO [T.Text]

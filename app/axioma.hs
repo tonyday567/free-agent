@@ -34,7 +34,7 @@ topics =
     ("gateway", "gateway SSE frame decoding", gatewayTopic),
     ("refresh", "live JSON policy, composable requests, and session preservation", refreshTopic),
     ("runtime", "channel-owned state and silent Either error boundaries", runtimeTopic),
-    ("recovery", "detached process reconciliation without prompt replay", recoveryTopic),
+    ("recovery", "detached process recovery through reattachment or continuation", recoveryTopic),
     ("stop", "red stop button, marker, and single live seat", stopTopic),
     ("acp", "ACP scripted protocol and body witnesses", acpTopic),
     ("activity", "independent activity sampling", activityTopic),

@@ -22,6 +22,7 @@ module FreeAgent.Bus.State
     readTransaction,
     writeTransaction,
     recoverTransaction,
+    acquireSeat,
     busStatePath,
     encodeBusState,
     decodeBusState,
@@ -123,6 +124,30 @@ recoverTransaction completed current = do
     Just cursor
       | pid > cursor -> Just pid
       | otherwise -> Nothing
+
+-- | Atomically acquire one seat name across OS processes. A live recorded PID
+-- wins; a dead or absent PID is replaced while holding the exclusive lock.
+acquireSeat :: FilePath -> BusState -> Text -> CPid -> (CPid -> IO Bool) -> IO (Either Text (Either CPid BusState))
+acquireSeat root initial name self alive = do
+  result <- try @IOException $ withBusStateLock root Exclusive $ do
+    exists <- doesFileExist (busStatePath root)
+    loaded <- if exists then readBusState root else pure (Right initial)
+    case loaded of
+      Left why -> pure (Left why)
+      Right current -> case Map.lookup name (busPids current) of
+        Just pid
+          | pid /= self -> do
+              live <- alive pid
+              if live then pure (Right (Left pid)) else acquire current
+        _ -> acquire current
+  pure $ case result of
+    Left err -> Left (saveError root err)
+    Right acquired -> acquired
+  where
+    acquire current = do
+      let next = current {busPids = Map.insert name self (busPids current)}
+      writeBusState root next
+      pure (Right (Right next))
 
 busStatePath :: FilePath -> FilePath
 busStatePath root = root </> "state.json"

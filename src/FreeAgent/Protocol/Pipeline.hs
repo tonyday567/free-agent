@@ -60,7 +60,7 @@ selectBatch agentName = Step $ \(bus, ordinary) ->
 
 data TurnInput = TurnInput
   { inputName :: Text,
-    inputClaim :: [Natural],
+    inputIds :: [Natural],
     inputCursor :: Natural,
     inputPrompt :: Text,
     inputSession :: BackendSession
@@ -111,7 +111,7 @@ runTurn input agents initial = do
   pure (final, result)
 
 -- | Drain an existing detached attempt through a no-prompt recovery commit.
--- This path neither publishes attempt-start evidence nor claims the batch.
+-- This path does not publish another attempt-start event.
 recoverTurn ::
   (Monad m) =>
   TurnInput ->
@@ -164,7 +164,7 @@ turnChannelFor mode agents = Channel (K start) (K emitTurn)
             (stored, ()) <-
               runK
                 (step (turnPublish agents))
-                (pipelineLog initial, [attemptStarted (inputName input) (inputClaim input)])
+                (pipelineLog initial, [attemptStarted (inputName input) (inputIds input)])
             pure (initial {pipelineLog = stored, pipelineSession = session}, Right input)
       RecoverAttempt -> do
         accepted <- runK (commit (turnBackend agents)) (pipelineSession initial, inputPrompt input)
@@ -179,7 +179,7 @@ turnChannelFor mode agents = Channel (K start) (K emitTurn)
 
     drain state input native = do
       (session, event) <- runK (emit (turnBackend agents)) (pipelineSession state)
-      let (outcome, open) = emit (busConversion (inputName input) (inputClaim input)) event
+      let (outcome, open) = emit (busConversion (inputName input) (inputIds input)) event
       (stored, ()) <- runK (step (turnPublish agents)) (pipelineLog state, open)
       let next = state {pipelineLog = stored, pipelineSession = session}
           events = native <> open

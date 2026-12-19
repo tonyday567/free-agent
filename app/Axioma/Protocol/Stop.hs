@@ -12,6 +12,7 @@ import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Post (OPost (..), Post (..), edge, from, node, post, to)
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (forConcurrently)
 import Control.Exception (IOException, try)
 import Control.Monad (when)
 import Data.Map qualified as Map
@@ -22,9 +23,9 @@ import Data.Time (UTCTime)
 import FreeAgent.Backend (commandBackend)
 import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, stamperPosts)
 import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
-import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
+import FreeAgent.Bus.State (BusState (..), acquireSeat, defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
 import FreeAgent.Cli.Stop (StopReport (..), resumeBus, stopBus, stopMarkerPath)
-import FreeAgent.Protocol.Heartbeat (recordPid)
+import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
 import FreeAgent.Protocol.Runtime (AfterTurn (..), RuntimeAgents (..), RuntimeError (..), Seat (..), runSeat)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
@@ -131,6 +132,15 @@ stopTopic verbosity = do
   _ <- waitForProcess liveHandle
   removePathForcibly liveRoot
 
+  raceRoot <- tempRoot "free-agent-seat-acquisition-race"
+  raceResults <- forConcurrently [1, 2] $ \candidatePid ->
+    acquireSeat raceRoot defaultBusState "seat" candidatePid (const (pure True))
+  acquisitionRaceCheck <-
+    checkV verbosity "simultaneous seat acquisition has exactly one winner" $
+      length [() | Right (Right _) <- raceResults] == 1
+        && length [() | Right (Left _) <- raceResults] == 1
+  removePathForcibly raceRoot
+
   settledRoot <- tempRoot "free-agent-stop-settled"
   TIO.writeFile (settledRoot </> "log.jsonl") ""
   settledLog <- loadLog settledRoot
@@ -156,7 +166,23 @@ stopTopic verbosity = do
             && length settledStored == 1
         _ -> False
   removePathForcibly settledRoot
-  pure [stopCheck, markerBlockCheck, resumedCheck, restartCheck, singleLiveCheck, settledCheck]
+
+  retiredRoot <- tempRoot "free-agent-stop-retired"
+  TIO.writeFile (retiredRoot </> "log.jsonl") ""
+  (retiredHandle, retiredPid, _) <- spawnSleeping (retiredRoot </> "pid") (retiredRoot </> "childpid")
+  let retiredState = writeRetirement "seat" (recordPid "seat" retiredPid defaultBusState)
+  _ <- saveBusState retiredRoot retiredState
+  retiredStop <- stopBus retiredRoot Nothing
+  retiredAlive <- pidAlive retiredPid
+  retiredCheck <-
+    checkV verbosity "stop leaves a retired seat's live PID untouched" $
+      case retiredStop of
+        Right report -> null (stoppedSeats report) && null (cancelledPosts report) && retiredAlive
+        Left _ -> False
+  _ <- try @IOException (terminateProcess retiredHandle)
+  _ <- waitForProcess retiredHandle
+  removePathForcibly retiredRoot
+  pure [stopCheck, markerBlockCheck, resumedCheck, restartCheck, singleLiveCheck, acquisitionRaceCheck, settledCheck, retiredCheck]
 
 spawnSleeping :: FilePath -> FilePath -> IO (ProcessHandle, CPid, CPid)
 spawnSleeping pidFile childPidFile = do

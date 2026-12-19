@@ -6,6 +6,7 @@ module FreeAgent.Protocol.Heartbeat
   ( Heartbeat (..),
     recordPid,
     readHeartbeat,
+    probePid,
     readRetirement,
     writeRetirement,
     clearRetirement,
@@ -31,10 +32,10 @@ recordPid :: Text -> CPid -> BusState -> BusState
 recordPid name pid state = state {busPids = Map.insert name pid (busPids state)}
 
 readHeartbeat :: BusState -> Text -> IO (Maybe Heartbeat)
-readHeartbeat state name = traverse (\pid -> Heartbeat pid <$> pidAlive pid) (Map.lookup name (busPids state))
+readHeartbeat state name = traverse (\pid -> Heartbeat pid <$> probePid pid) (Map.lookup name (busPids state))
 
-pidAlive :: CPid -> IO (Maybe Bool)
-pidAlive pid = do
+probePid :: CPid -> IO (Maybe Bool)
+probePid pid = do
   result <- try @IOException (signalProcess nullSignal pid)
   pure $ case result of
     Right () -> Just True

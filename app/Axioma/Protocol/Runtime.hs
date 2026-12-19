@@ -19,7 +19,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import FreeAgent.Backend (BackendAgent, BackendEvent (..), BackendEvidence (..), BackendOutcome (..), BackendOutput (..), BackendSession (..), FailureKind (..), OutputChannel (..), SendError (..), commandBackend)
-import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, fromCommitted, readSince, stamperGraph, stamperPosts)
+import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, fromCommitted, stamperGraph, stamperPosts)
 import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
 import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
 import FreeAgent.Protocol.Conversion
@@ -113,7 +113,6 @@ runtimeTopic verbosity = do
   let conversion = busConversion "seat" [0, 1, 0]
       firstPost = Post ["alice"] ["seat"] 0 [] "one" :: BusPost
       secondPost = Post ["bob", "carol"] ["seat", "alice"] 1 [0] "two" :: BusPost
-      channelPost = Post ["dora"] ["channel", "reply", "seat"] 2 [0, 1] "three" :: BusPost
       channels = [ReplyOutput, ThoughtOutput, DeltaOutput, UsageOutput, StdoutOutput, StderrOutput, RawOutput]
       topics = ["reply", "thought", "delta", "usage", "stdout", "stderr", "raw"]
       evidence = BackendEvidence Nothing Nothing "" Nothing Nothing Nothing
@@ -272,9 +271,9 @@ runtimeTopic verbosity = do
       pureResult = runPureTurn input turnAgents initialPipeline
       channel = turnChannel turnAgents
       channelResult = do
-        claimedStart <- runK (commit channel) (Pipeline seedLog defaultBusState session, input)
-        finished <- runK (emit channel) claimedStart
-        pure (claimedStart, finished)
+        acceptedStart <- runK (commit channel) (Pipeline seedLog defaultBusState session, input)
+        finished <- runK (emit channel) acceptedStart
+        pure (acceptedStart, finished)
   pipelineCheck <-
     checkV verbosity "a pure backend pipeline records prompts and appends ordered posts with metadata" $
       case pureResult of
@@ -293,9 +292,9 @@ runtimeTopic verbosity = do
   channelCheck <-
     checkV verbosity "turn channel legs compose through their diagonal state" $
       case channelResult of
-        Right ((claimed, Right returnedInput), ((finished, Right _), result)) ->
+        Right ((accepted, Right returnedInput), ((finished, Right _), result)) ->
           returnedInput == input
-            && pipelineBus claimed == defaultBusState
+            && pipelineBus accepted == defaultBusState
             && Right (finished, result) == pureResult
         _ -> False
   agentEdgesCheck <-
@@ -344,7 +343,7 @@ runtimeTopic verbosity = do
             && null seatAddressed
             && all (\p -> to p `elem` [["started"], ["reply"], ["completed"], ["assembled"]]) newPosts
   refusalCheck <-
-    checkV verbosity "a refused send leaves the batch unsettled without a retained claim" $
+    checkV verbosity "a pure refused send leaves the batch unsettled" $
       case runPureTurn input (pureAgents "generated" scriptedAgent) (Pipeline seedLog defaultBusState (ScriptedSession [] [])) of
         Right (Pipeline _ bus _, Left (TurnRefused SendClosed)) ->
           readCursorAll bus "seat" == 0

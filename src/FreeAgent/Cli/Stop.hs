@@ -33,7 +33,7 @@ import FreeAgent.Bus.State
     writeCursor,
     writeTransaction,
   )
-import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, writeRetirement)
+import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)
 import Numeric.Natural (Natural)
 import System.Directory (doesFileExist, makeAbsolute, removeFile)
 import System.FilePath ((</>))
@@ -59,6 +59,14 @@ stopMarkerPath root = root </> "stopped"
 stopBus :: FilePath -> Maybe Text -> IO (Either Text StopReport)
 stopBus root mname = do
   rootAbs <- makeAbsolute root
+  now <- getCurrentTime
+  marked <- try @IOException $ TIO.writeFile (stopMarkerPath rootAbs) ("stopped at " <> T.pack (show now) <> "\n")
+  case marked of
+    Left err -> pure (Left ("could not write " <> T.pack (stopMarkerPath rootAbs) <> ": " <> T.pack (show err)))
+    Right () -> stopMarkedBus rootAbs mname
+
+stopMarkedBus :: FilePath -> Maybe Text -> IO (Either Text StopReport)
+stopMarkedBus rootAbs mname = do
   busResult <- readStateNoLock rootAbs
   case busResult of
     Left why -> pure (Left why)
@@ -67,8 +75,6 @@ stopBus root mname = do
             Just n -> [n]
             Nothing -> Map.keys (busPids bus)
       stopped <- liveSeats bus candidates
-      now <- getCurrentTime
-      TIO.writeFile (stopMarkerPath rootAbs) ("stopped at " <> T.pack (show now) <> "\n")
       forM_ stopped (terminateSeat bus)
       committed <- loadLog rootAbs
       let posts = map snd (stamperPosts committed)
@@ -153,11 +159,13 @@ liveSeats bus names = do
   checks <- traverse isLive names
   pure [name | (name, True) <- zip names checks]
   where
-    isLive name = do
-      heartbeat <- readHeartbeat bus name
-      pure $ case heartbeat of
-        Just hb | heartbeatAlive hb == Just True -> True
-        _ -> False
+    isLive name
+      | readRetirement bus name = pure False
+      | otherwise = do
+          heartbeat <- readHeartbeat bus name
+          pure $ case heartbeat of
+            Just hb | heartbeatAlive hb == Just True -> True
+            _ -> False
 
 terminateSeat :: BusState -> Text -> IO ()
 terminateSeat bus name = case Map.lookup name (busPids bus) of
