@@ -375,13 +375,7 @@ runPost root mfrom mto mpost edgeIds = do
   built <- case mfrom of
     Just fromName -> do
       postText <- case mpost of
-        Just content -> do
-          tty <- hIsTerminalDevice stdin
-          piped <- if tty then pure "" else T.strip <$> TIO.getContents
-          unless (T.null piped) $ do
-            TIO.hPutStrLn stderr "🔴 post: stdin and --post both name post content — pass one"
-            exitFailure
-          pure content
+        Just content -> pure content
         Nothing -> do
           tty <- hIsTerminalDevice stdin
           if tty

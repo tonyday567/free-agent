@@ -89,6 +89,7 @@ eventText = \case
 outcomeText :: BackendOutcome -> Text
 outcomeText = \case
   Completed _ -> ""
+  Detached why _ -> why
   Cancelled _ -> ""
   Failed kind why _ -> T.pack (show kind) <> ": " <> why
   Stale why _ -> why
@@ -113,6 +114,7 @@ outcomeTopic = terminalTopic . terminalKind
 terminalTopic :: TerminalKind -> Text
 terminalTopic = \case
   CompletedTerminal -> "completed"
+  DetachedTerminal -> "detached"
   CancelledTerminal -> "cancelled"
   FailedTerminal -> "failed"
   StaleTerminal -> "stale"
@@ -124,6 +126,7 @@ terminalTopic = \case
 terminalKind :: BackendOutcome -> TerminalKind
 terminalKind = \case
   Completed _ -> CompletedTerminal
+  Detached _ _ -> DetachedTerminal
   Cancelled _ -> CancelledTerminal
   Failed {} -> FailedTerminal
   Stale {} -> StaleTerminal
@@ -134,6 +137,7 @@ terminalKind = \case
 
 data TerminalKind
   = CompletedTerminal
+  | DetachedTerminal
   | CancelledTerminal
   | FailedTerminal
   | StaleTerminal
@@ -146,6 +150,7 @@ data TerminalKind
 data AttemptStatus
   = AttemptUnstarted
   | AttemptActive (Maybe BusPost)
+  | AttemptDetached BusPost
   | AttemptTerminal TerminalKind BusPost
   deriving (Eq, Show)
 
@@ -161,6 +166,7 @@ attemptStatus agentName inputs = foldl advance AttemptUnstarted . filter relevan
     advance status p = case eventKind p of
       Just StartedEvent -> AttemptActive Nothing
       Just OutputEvent -> AttemptActive (Just p)
+      Just (TerminalEvent DetachedTerminal) -> AttemptDetached p
       Just (TerminalEvent kind) -> AttemptTerminal kind p
       Nothing -> status
 
@@ -174,6 +180,7 @@ eventKind :: BusPost -> Maybe EventKind
 eventKind p = case to p of
   ["started"] -> Just StartedEvent
   ["completed"] -> Just (TerminalEvent CompletedTerminal)
+  ["detached"] -> Just (TerminalEvent DetachedTerminal)
   ["cancelled"] -> Just (TerminalEvent CancelledTerminal)
   ["failed"] -> Just (TerminalEvent FailedTerminal)
   ["stale"] -> Just (TerminalEvent StaleTerminal)

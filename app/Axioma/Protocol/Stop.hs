@@ -1,0 +1,147 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | Red stop button, stop marker, and single-live-seat witnesses.
+module Axioma.Protocol.Stop
+  ( stopTopic,
+  )
+where
+
+import Axioma.Test (tempRoot)
+import Circuit.Axioma.Test (Verbosity (..), checkV)
+import Circuit.Category (K (..))
+import Circuit.Channel (Channel (..), Step (..))
+import Circuit.Post (OPost (..), Post (..), edge, from, node, post, to)
+import Control.Concurrent (threadDelay)
+import Control.Exception (IOException, try)
+import Control.Monad (when)
+import Data.Map qualified as Map
+import Data.Set qualified as Set
+import Data.Text qualified as T
+import Data.Text.IO qualified as TIO
+import Data.Time (UTCTime)
+import FreeAgent.Backend (commandBackend)
+import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, stamperPosts)
+import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
+import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
+import FreeAgent.Cli.Stop (StopReport (..), resumeBus, stopBus, stopMarkerPath)
+import FreeAgent.Protocol.Heartbeat (recordPid)
+import FreeAgent.Protocol.Runtime (AfterTurn (..), RuntimeAgents (..), RuntimeError (..), Seat (..), runSeat)
+import System.Directory (doesFileExist, removePathForcibly)
+import System.FilePath ((</>))
+import System.Posix.Signals (nullSignal, signalProcess)
+import System.Posix.Types (CPid)
+import System.Process (ProcessHandle, createProcess, proc, terminateProcess, waitForProcess)
+import System.Process qualified as Process
+import System.Timeout (timeout)
+
+stopTopic :: Verbosity -> IO [Bool]
+stopTopic verbosity = do
+  when (verbosity == Axioms) $ putStrLn "red stop button and single live seat"
+  root <- tempRoot "free-agent-stop"
+  TIO.writeFile (root </> "log.jsonl") ""
+  initial <- loadLog root
+  (committed, (_, input)) <- commitOne root initial (OPost ["probe"] ["seat"] [] "question")
+  (handle, pid) <- spawnSleeping (root </> "pid")
+  let bus = recordPid "seat" pid defaultBusState {busCursors = Map.singleton "seat" 0}
+  _ <- saveBusState root bus
+  stopped <- stopBus root Nothing
+  _ <- timeout 2_000_000 (waitForProcess handle)
+  stoppedAt <- loadBusState root
+  stored <- readLogStrict (root </> "log.jsonl")
+  alive <- pidAlive pid
+  markerExists <- doesFileExist (stopMarkerPath root)
+  let cancelled = [p | p <- map snd stored, to p == ["cancelled"]]
+      reportOk = case stopped of
+        Right report ->
+          stoppedSeats report == ["seat"]
+            && length (cancelledPosts report) == 1
+        Left _ -> False
+      stateOk = case stoppedAt of
+        Right state ->
+          readCursorAll state "seat" >= 1
+            && readTransaction state "seat" == Just (readCursorAll state "seat")
+            && Set.member "seat" (busRetirements state)
+        Left _ -> False
+      evidenceOk = case cancelled of
+        [p] -> from p == ["seat"] && edge p == [node input]
+        _ -> False
+  stopCheck <-
+    checkV verbosity "stop kills the seat process group, cancels its batch, writes the marker and advances the cursor" $
+      reportOk
+        && stateOk
+        && evidenceOk
+        && markerExists
+        && not alive
+        && length (stamperPosts committed) == 1
+
+  let blockedBackend = commandBackend "/bin/sh" ["-c", "printf invoked > '" <> root </> "invoked'"]
+  blocked <- timeout 5_000_000 (runSeat (runtimeAgents root) (Right bus) (Seat "seat" ["seat"] root) blockedBackend unitPromptAgent)
+  invoked <- doesFileExist (root </> "invoked")
+  markerBlockCheck <-
+    checkV verbosity "the stop marker blocks seat startup before any backend invocation" $
+      case blocked of
+        Just (Left (RuntimeStopped _)) -> not invoked
+        _ -> False
+  resumed <- resumeBus root
+  markerGone <- doesFileExist (stopMarkerPath root)
+  resumedCheck <-
+    checkV verbosity "stop --resume clears the marker" $
+      resumed == Right () && not markerGone
+  removePathForcibly root
+
+  liveRoot <- tempRoot "free-agent-single-live-seat"
+  TIO.writeFile (liveRoot </> "log.jsonl") ""
+  (liveHandle, livePid) <- spawnSleeping (liveRoot </> "pid")
+  let liveState = recordPid "seat" livePid defaultBusState
+  _ <- saveBusState liveRoot liveState
+  let liveBackend = commandBackend "/bin/sh" ["-c", "printf invoked > '" <> liveRoot </> "invoked'"]
+  liveRefused <- timeout 5_000_000 (runSeat (runtimeAgents liveRoot) (Right liveState) (Seat "seat" ["seat"] liveRoot) liveBackend unitPromptAgent)
+  liveInvoked <- doesFileExist (liveRoot </> "invoked")
+  liveStateAfter <- loadBusState liveRoot
+  singleLiveCheck <-
+    checkV verbosity "a second start with a live pid refuses without invoking the backend or writing state" $
+      case liveRefused of
+        Just (Left (RuntimeSeatLive "seat" _)) ->
+          not liveInvoked && liveStateAfter == Right liveState
+        _ -> False
+  _ <- try @IOException (terminateProcess liveHandle)
+  _ <- waitForProcess liveHandle
+  removePathForcibly liveRoot
+  pure [stopCheck, markerBlockCheck, resumedCheck, singleLiveCheck]
+
+spawnSleeping :: FilePath -> IO (ProcessHandle, CPid)
+spawnSleeping pidFile = do
+  (_, _, _, handle) <-
+    createProcess
+      (proc "/bin/sh" ["-c", "echo $$ > '" <> pidFile <> "'; sleep 30 & wait"])
+        { Process.create_group = True
+        }
+  threadDelay 100_000
+  raw <- T.strip <$> TIO.readFile pidFile
+  pure (handle, fromIntegral (read (T.unpack raw) :: Integer))
+
+pidAlive :: CPid -> IO Bool
+pidAlive pid = do
+  result <- try @IOException (signalProcess nullSignal pid)
+  pure $ case result of
+    Right () -> True
+    Left _ -> False
+
+commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')
+commitOne root state open = runK (step (commitPost root)) (state, open)
+
+runtimeAgents :: FilePath -> RuntimeAgents
+runtimeAgents root =
+  RuntimeAgents
+    { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> saveBusState root bus)),
+      runtimeReport =
+        Channel
+          (K (\((), _) -> pure ()))
+          (K (\() -> pure ((), ())))
+    }
+
+unitPromptAgent :: Channel (,) (,) () T.Text () AfterTurn (K IO) [BusPost] [OBusPost]
+unitPromptAgent =
+  Channel
+    (K (\(_, posts) -> pure (T.intercalate "\n" (map post posts))))
+    (K (\() -> pure (CarryOn, [])))

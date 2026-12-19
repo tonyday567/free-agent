@@ -18,6 +18,7 @@ module FreeAgent.Backend.Cli
 
     -- * Classification
     cliInterrupted,
+    cliDetached,
     cliCeiling,
   )
 where
@@ -63,7 +64,10 @@ data Cli = Cli
     -- before each invocation and read afterwards; its id is appended only to
     -- the raw evidence, where 'cliSessionId' can recover it without exposing
     -- bookkeeping in the reply body.
-    cliSessionReport :: Maybe FilePath
+    cliSessionReport :: Maybe FilePath,
+    -- | Optional no-prompt reattachment argv for a detached session. The
+    -- argument is the stored session id; no user text is supplied on stdin.
+    cliRecoveryArgv :: Maybe (Text -> [String])
   }
 
 -- | stderr routing for a CLI agent's output channels.
@@ -107,7 +111,8 @@ kimiCli model provider sessionFile =
       cliStderr = StderrDrop,
       -- Interiority log: NAME.sid -> NAME.stderr.log
       cliStderrTee = Just (sessionFile -<.> "stderr.log"),
-      cliSessionReport = Nothing
+      cliSessionReport = Nothing,
+      cliRecoveryArgv = Nothing
     }
 
 -- | Scrape the @To resume this session: kimi -r \<id\>@ hint line.
@@ -207,7 +212,8 @@ dshCli mCard basePatch mModelPatch sessionFile =
       cliScrub = dshText,
       cliStderr = StderrMerge,
       cliStderrTee = Nothing,
-      cliSessionReport = Nothing
+      cliSessionReport = Nothing,
+      cliRecoveryArgv = Nothing
     }
   where
     taskFor mSid prompt = case (mCard, mSid) of
@@ -255,6 +261,15 @@ parseSessionId out =
 cliInterrupted :: ExitCode -> Text -> Bool
 cliInterrupted code raw =
   code == ExitFailure 130 || "Operation interrupted" `T.isInfixOf` raw
+
+-- | Did the transport lose an accepted turn without establishing its result?
+-- Hermes names this case explicitly; it is not a terminal backend failure and
+-- must never authorise prompt replay.
+cliDetached :: ExitCode -> Text -> Bool
+cliDetached code raw =
+  code /= ExitSuccess
+    && "Gateway disconnected" `T.isInfixOf` raw
+    && "turn outcome is unknown" `T.isInfixOf` raw
 
 -- | Was this invocation stopped at the host's own tool-iteration budget?
 --
@@ -340,7 +355,10 @@ hermesCli model provider reasoning yolo sessionFile =
       cliScrub = cleanCliOut,
       cliStderr = StderrMerge,
       cliStderrTee = Nothing,
-      cliSessionReport = Just usageFile
+      cliSessionReport = Just usageFile,
+      -- Hermes exposes session.resume and prompt.receipt through gateway RPC,
+      -- but no no-prompt CLI reattachment. Do not synthesise one with -z.
+      cliRecoveryArgv = Nothing
     }
   where
     usageFile = sessionFile -<.> "usage.json"

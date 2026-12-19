@@ -13,9 +13,11 @@ import Axioma.Cli.Bus (cliBusTopic)
 import Axioma.Protocol.Bus (busTopic)
 import Axioma.Protocol.BusFile (busFileTopic)
 import Axioma.Protocol.Heartbeat (heartbeatTopic)
+import Axioma.Protocol.Recovery (recoveryTopic)
 import Axioma.Protocol.Refresh (refreshTopic)
 import Axioma.Protocol.RunnerTail (runnerTailTopic)
 import Axioma.Protocol.Runtime (runtimeTopic)
+import Axioma.Protocol.Stop (stopTopic)
 import Circuit.Axioma.Test (Topics, runAxioma)
 
 topics :: Topics
@@ -32,6 +34,8 @@ topics =
     ("gateway", "gateway SSE frame decoding", gatewayTopic),
     ("refresh", "live JSON policy, composable requests, and session preservation", refreshTopic),
     ("runtime", "channel-owned state and silent Either error boundaries", runtimeTopic),
+    ("recovery", "detached process reconciliation without prompt replay", recoveryTopic),
+    ("stop", "red stop button, marker, and single live seat", stopTopic),
     ("acp", "ACP scripted protocol and body witnesses", acpTopic),
     ("activity", "independent activity sampling", activityTopic),
     ("usage", "Hermes latest-prompt usage anchor", usageTopic)

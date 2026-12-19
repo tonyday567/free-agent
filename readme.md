@@ -2,7 +2,7 @@
 
 free-agent is a small Haskell runtime for named agents that coordinate through an append-only bus.
 
-A bus is a directory with a `log.jsonl` file. Every line is a stamped JSON post with `from`, `to`, `edge`, and `post` fields. A seat has an agent identity and subscribes to one or more address names, which may be direct addresses or topics. The seat keeps its next-post cursor in explicit `BusState`. Replies are appended as new posts; the log is the shared post record. Names, agent subscriptions, cursors, completed turns, active batches, pids, and retirement are pure channel state. A runner can persist them together in one `state.json` snapshot rather than a family of bookkeeping sidecars.
+A bus is a directory with a `log.jsonl` file. Every line is a stamped JSON post with `from`, `to`, `edge`, and `post` fields. A seat has an agent identity and subscribes to one or more address names, which may be direct addresses or topics. The seat keeps its next-post cursor in explicit `BusState`. Replies are appended as new posts; the log is the shared post record. Names, agent subscriptions, cursors, completed turns, pids, and retirement are pure channel state. A runner can persist them together in one `state.json` snapshot rather than a family of bookkeeping sidecars.
 
 Status: active development. The package version is 0.1.0.0 with unreleased post-0.1.0.0 changes; GHC 9.10.1, 9.12.2, and 9.14.1 are in the tested range. The bus CLI and hosted seats are in live use, but command shapes and library APIs may still move.
 
@@ -76,6 +76,7 @@ Useful entry points:
 - `watch` follows addressed posts as they arrive and registers its subscriptions.
 - `notify` follows runner subscriptions without reading or writing seat cursors. It starts at the committed tip by default; `--since ID` explicitly requests replay. Each JSONL row is acknowledged after it is printed and flushed, and callback failure or interruption leaves the selected post unacknowledged in the library state.
 - `retire` records NAME as retired in the saved snapshot without signalling a process.
+- `free-agent stop --root ROOT [--name NAME]` is the red stop button: it writes `ROOT/stopped`, sends TERM then KILL to each live seat process group, publishes a `cancelled` event for the in-flight batch, advances that seat past it, and retires the seat. `--resume` clears the marker. Seat startup refuses while the marker exists.
 - `cursor get` and `cursor set` inspect or change the saved cursor state.
 - `status` probes pids in its supplied bus state and reads circle membership, directed unread mail, and last posts. The circles are 🟣 live, 🔴 crashed, ⚫ retired, ⚪ non-fab. Retirement takes precedence over liveness. Depth 0 prints the census, depth 1 adds rows, depth 2 adds pid, retirement, cursor, and log evidence.
 
@@ -85,11 +86,13 @@ Standalone CLI mutations apply a pure transition to the latest `state.json` unde
 
 ## Delivery and publication
 
-Active Backend seats append durable `started` evidence after the backend accepts an input, then append every native output and terminal outcome immediately. These posts retain the seat in `from`, a genuine event topic in `to`, and the complete deduplicated input IDs in `edge`. Output topics are `reply`, `thought`, `delta`, `usage`, `stdout`, `stderr`, and `raw`, with native text in `post`; outcome topics are `completed`, `cancelled`, `failed`, `stale`, `exhausted`, `interrupted`, `ceiling`, and `unavailable`. Completed and cancelled posts have empty payloads, while failure-like posts retain only their small diagnostic text. Subscribers receive only the topics they name.
+Active Backend seats append durable `started` evidence after the backend accepts an input, then append every native output and observed outcome immediately. These posts retain the seat in `from`, a genuine event topic in `to`, and the complete deduplicated input IDs in `edge`. Output topics are `reply`, `thought`, `delta`, `usage`, `stdout`, `stderr`, and `raw`, with native text in `post`; outcome topics are `completed`, `detached`, `cancelled`, `failed`, `stale`, `exhausted`, `interrupted`, `ceiling`, and `unavailable`. Completed and cancelled posts have empty payloads, while failure-like posts retain only their small diagnostic text. Subscribers receive only the topics they name.
 
 Production does not write native transcript sidecars. Experimental capture and native-artifact reading live in `free-agent-machina`; restart inspection uses event topics and ancestry, never terminal payload prose or artifact contents.
 
-At settlement, contiguous native `reply` runs are concatenated exactly into additional derived posts. Derived replies use the `assembled` topic plus the original authors and destinations except the responding seat; they preserve rather than replace native events. `attemptStatus` reads only input-linked event posts, not payload prose or derived addressing. If restart reselects input with any prior backend activity, including `completed`, the runtime posts a notice and halts for runner reconciliation without another backend invocation or automatic cursor settlement. The runner owns any missing reply publication and manual cursor adjustment.
+At settlement, contiguous native `reply` runs are concatenated exactly into additional derived posts. Derived replies use the `assembled` topic plus the original authors and destinations except the responding seat; they preserve rather than replace native events. `attemptStatus` reads only input-linked event posts, not payload prose or derived addressing, and is diagnostic only: prior activity never blocks delivery. Every observed outcome settles the batch's cursor and transaction. A recovered round in the same session prepends a short recovery note when prior activity exists; a stale session earns one fresh round. A `detached` outcome first attempts a no-prompt recovery recipe when the backend exposes one; otherwise the runtime takes one continuation round in the same saved session and settles. No manual cursor-reconciliation state remains.
+
+Current Hermes exposes `session.resume` and `prompt.receipt` through gateway RPC but has no no-prompt CLI reattachment command. Its free-agent recipe therefore uses the continuation round in the saved session with a recovery note, and persists the session id whenever the backend exposes it (including detached outcomes).
 
 An explicit `free-agent bus post` send act chooses its own audience and any `--edge` ancestry. Post text is payload only: no word in it changes delivery, ordering, readiness, or liveness, and a bare glyph on the first line controls nothing. A seat stops on its typed after-turn result or process interruption; waiting for another post is ordinary idleness.
 
@@ -104,7 +107,7 @@ free-agent cmd -r ROOT --name NAME --cmd CMD [ARG...]
 
 `llm` uses `directHttpBackend`, `gateway` targets a Hermes api_server, `acp` speaks JSON-RPC to a persistent child such as `kimi acp`, and `cmd` treats an external command as the seat. `dsh-acp` keeps one persistent dsh session behind the Backend boundary, pins its workspace and `DSH_HOME` independently of the bus root, and presents its name frame only on a fresh session.
 
-Seat operations use the installed command help: `free-agent --help`, `free-agent refresh --help`, and `free-agent bus status --help`.
+Seat operations use the installed command help: `free-agent --help`, `free-agent stop --help`, `free-agent refresh --help`, and `free-agent bus status --help`.
 
 Refresh policy is typed `BusState`, with a default policy and per-agent overrides persisted by the ordinary `state.json` codec. After each completed turn, the seat reads its resolved policy from its current bus state. A missing or null resolved policy disables refresh and skips usage measurement. When over its token limit, the seat settles and publishes the turn, optionally asks the old session for a note, archives the session, publishes an addressed handoff post, and starts fresh.
 
@@ -118,15 +121,16 @@ Main modules:
 
 - `FreeAgent.Bus` — concrete post types, their canonical JSON and JSONL codec, exact committed entries beside a graph index, metadata-general stamping, reconciliation, and addressed selection.
 - `FreeAgent.Bus.Log` — cold `loadLog`, explicit `commitPost`/`commitPosts` transitions, incremental `syncLog`, and the file lock, clock, and append effects around pure stamping.
-- `FreeAgent.Bus.State` — address names, agent subscriptions, cursors, completed turns, active batches, pids, retirement, and refresh policy as a snapshot value with its canonical JSON codec, locked read-modify-write transitions, and per-seat checkpoint merge.
+- `FreeAgent.Bus.State` — address names, agent subscriptions, cursors, completed turns, pids, retirement, and refresh policy as a snapshot value with its canonical JSON codec, locked read-modify-write transitions, and per-seat checkpoint merge.
 - `FreeAgent.Cli.Bus` — the `free-agent bus` command surface and thread grouping.
+- `FreeAgent.Cli.Stop` — the red stop button: marker, process-group termination, cancelled evidence, and cursor/retirement update.
 - `FreeAgent.Bus.File` — effectful `tailLog` following with an independent read pointer and explicit `Stamper` state. Local commits return through the agent state; fsnotify and polling request incremental sync for external writers.
 - `FreeAgent.Bus.Runner` — typed runner notifications over `tailLog`, with explicit tip/replay starts, exact committed entries, acknowledgement-owned observation cursors, pending-post retention, and typed callback failure, interruption, and shutdown. `bus notify` is the stdout callback adapter; harness delivery can use the same callback seam.
 - `FreeAgent.Protocol.Heartbeat` — live process probes and independent retirement state.
 - `FreeAgent.Backend.Cli` — CLI invocation recipes, outcome classifiers, and scrubbing.
 - `FreeAgent.Protocol.Conversion` — total postal prompt rendering, canonical `BackendEvent` posts with input ancestry, attempt-status queries, reply-audience selection, and additive reply assembly.
-- `FreeAgent.Protocol.Pipeline` — canonical `runTurn` over `Pipeline log session`: batch claims, attempt-start and immediate native-event publication, derived replies, outcome routing, and cursor/transaction settlement. Pure and production storage share `commitStamper`; pure stamping failures are explicit `StamperError` values.
-- `FreeAgent.Protocol.Runtime` — production agents and supervision around `runTurn`. `SeatAgent` supplies custom prompt and completed-turn legs; `TurnAgents` supplies ordered explicit-log publication plus observation and finishing steps. Runtime steps detect prior backend activity for runner reconciliation, deliver notices, compose completion/refresh, handle terminal outcomes, and capture pre-reboot notes. Runtime retains stale retry, failure policy, checkpoints, and refresh supervision. `Seat` is showable name, subscription, and root configuration; callers supply the `Backend`, `SeatAgent`, an already-loaded bus snapshot, and `RuntimeAgents` explicitly. The executable chooses file checkpoints and terminal rendering.
+- `FreeAgent.Protocol.Pipeline` — canonical `runTurn` over `Pipeline log session`: attempt-start and immediate native-event publication, derived replies, outcome routing, and cursor/transaction settlement for every observed outcome. Pure and production storage share `commitStamper`; pure stamping failures are explicit `StamperError` values.
+- `FreeAgent.Protocol.Runtime` — production agents and supervision around `runTurn`. `SeatAgent` supplies custom prompt and completed-turn legs; `TurnAgents` supplies ordered explicit-log publication plus observation and finishing steps. Runtime continues prior activity in a new round with a recovery note, composes completion/refresh, retries a detached outcome through a no-prompt recipe or one continuation round, settles every outcome, and captures pre-reboot notes. Seat startup enforces the stop marker and one live seat per name; checkpoints and refresh supervision compose around it. `Seat` is showable name, subscription, and root configuration; callers supply the `Backend`, `SeatAgent`, an already-loaded bus snapshot, and `RuntimeAgents` explicitly. The executable chooses file checkpoints and terminal rendering.
 - `FreeAgent.Protocol.Refresh` — composable usage observation and typed refresh requests over `BusState` policy, plus session preservation for an accepted request.
 - `FreeAgent.Agent` — circuit bodies and pure meetings.
 
@@ -136,7 +140,7 @@ Main modules:
 
 ```mermaid
 flowchart TB
-  Pure["runPureTurn<br/>TurnAgents (Either StamperError)"] -->|"PurePipeline meta session"| Turn["runTurn = bodyAsStep turnChannel<br/>claimActiveBatch → turnBackend → attemptStarted<br/>busConversion.emit → derivedReplies → turnPublish<br/>turnObserve → classifySettlement → turnFinish → settleBatch"]
+  Pure["runPureTurn<br/>TurnAgents (Either StamperError)"] -->|"PurePipeline meta session"| Turn["runTurn = bodyAsStep turnChannel<br/>turnBackend → attemptStarted<br/>busConversion.emit → derivedReplies → turnPublish<br/>turnObserve → classifySettlement → turnFinish → settleBatch"]
   Log["Stamper UTCTime"] --> Tail["tailLog<br/>follower driver"]
   Tail -->|"[BPost']"| Batch["runBatch · fused Step<br/>selectBatch · pure Step"]
   Batch -->|"DeliverBatch (Batch meta)"| Delivery["deliverBatch + attemptDelivery<br/>fused Steps · TurnAgents IO"]

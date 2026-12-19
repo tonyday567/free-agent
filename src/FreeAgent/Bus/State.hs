@@ -22,10 +22,6 @@ module FreeAgent.Bus.State
     readTransaction,
     writeTransaction,
     recoverTransaction,
-    readActiveBatch,
-    claimActiveBatch,
-    clearActiveBatch,
-    recoverCommittedActive,
     busStatePath,
     encodeBusState,
     decodeBusState,
@@ -72,14 +68,13 @@ data BusState = BusState
     busTransactions :: Map Text Natural,
     busPids :: Map Text CPid,
     busRetirements :: Set Text,
-    busActiveBatches :: Map Text [Natural],
     busRefreshDefault :: Maybe RefreshPolicy,
     busRefreshOverrides :: Map Text (Maybe RefreshPolicy)
   }
   deriving (Eq, Show)
 
 defaultBusState :: BusState
-defaultBusState = BusState Set.empty Map.empty Map.empty Map.empty Map.empty Set.empty Map.empty Nothing Map.empty
+defaultBusState = BusState Set.empty Map.empty Map.empty Map.empty Map.empty Set.empty Nothing Map.empty
 
 registerNames :: (Foldable f) => f Text -> BusState -> BusState
 registerNames names state = state {busNames = Set.union (busNames state) (Set.fromList (toList names))}
@@ -129,24 +124,6 @@ recoverTransaction completed current = do
       | pid > cursor -> Just pid
       | otherwise -> Nothing
 
-readActiveBatch :: BusState -> Text -> Maybe [Natural]
-readActiveBatch state name = Map.lookup name (busActiveBatches state)
-
-claimActiveBatch :: Text -> [Natural] -> BusState -> (Bool, BusState)
-claimActiveBatch name batchIds state
-  | Map.member name (busActiveBatches state) = (False, state)
-  | otherwise = (True, state {busActiveBatches = Map.insert name batchIds (busActiveBatches state)})
-
-clearActiveBatch :: Text -> BusState -> BusState
-clearActiveBatch name state = state {busActiveBatches = Map.delete name (busActiveBatches state)}
-
-recoverCommittedActive :: Text -> BusState -> BusState
-recoverCommittedActive name state =
-  case (readTransaction state name, readActiveBatch state name) of
-    (Just nextCursor, Just activeIds)
-      | all (< nextCursor) activeIds -> clearActiveBatch name state
-    _ -> state
-
 busStatePath :: FilePath -> FilePath
 busStatePath root = root </> "state.json"
 
@@ -185,7 +162,7 @@ modifyBusState root transition = void <$> updateBusState root transition
 
 -- | Checkpoint one runner's owned rows onto the latest snapshot. Other seats
 -- and the global refresh default survive; names are append-only. An absent
--- owned row clears that row, which is required for active-batch settlement.
+-- owned row clears that row.
 checkpointBusState :: FilePath -> Text -> BusState -> IO (Either Text ())
 checkpointBusState root name local =
   void <$> updateBusState root (mergeCheckpoint name local)
@@ -199,7 +176,6 @@ mergeCheckpoint name local current =
       busTransactions = own (busTransactions local) (busTransactions current),
       busPids = own (busPids local) (busPids current),
       busRetirements = retire (busRetirements current),
-      busActiveBatches = own (busActiveBatches local) (busActiveBatches current),
       busRefreshOverrides = own (busRefreshOverrides local) (busRefreshOverrides current)
     }
   where
@@ -274,12 +250,6 @@ encodeBusState state =
         ("transactions", encodeNaturals (busTransactions state)),
         ("pids", JObject [(name, JNumber (fromIntegral pid)) | (name, pid) <- Map.toList (busPids state)]),
         ("retired", encodeTexts (Set.toList (busRetirements state))),
-        ( "active",
-          JObject
-            [ (name, JArray (V.fromList (JNumber . fromIntegral <$> ids)))
-            | (name, ids) <- Map.toList (busActiveBatches state)
-            ]
-        ),
         ("refresh", encodeRefreshPolicies state)
       ]
 
@@ -324,17 +294,11 @@ decodeBusState raw = do
   pidFields <- field "pids" fields >>= object "pids"
   pids <- Map.fromList <$> traverse decodePid pidFields
   retired <- field "retired" fields >>= texts "retired"
-  activeFields <- field "active" fields >>= object "active"
-  active <- Map.fromList <$> traverse decodeActive activeFields
   (refreshDefault, refreshOverrides) <- decodeRefreshPolicies (lookup "refresh" fields)
-  pure (BusState (Set.fromList names) agents cursors transactions pids (Set.fromList retired) active refreshDefault refreshOverrides)
+  pure (BusState (Set.fromList names) agents cursors transactions pids (Set.fromList retired) refreshDefault refreshOverrides)
   where
     decodeAgent (agent, json) = (,) agent . Set.fromList <$> texts "agent subscriptions" json
     decodePid (name, json) = (,) name . fromIntegral <$> natural json
-    decodeActive (name, json) = do
-      values <- array "active batch" json
-      ids <- traverse natural values
-      pure (name, ids)
 
 decodeRefreshPolicies :: Maybe Json -> Either Text (Maybe RefreshPolicy, Map Text (Maybe RefreshPolicy))
 decodeRefreshPolicies Nothing = Right (Nothing, Map.empty)

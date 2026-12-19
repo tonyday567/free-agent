@@ -8,7 +8,7 @@ where
 
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Control.Monad (when)
-import FreeAgent.Backend.Cli (cliCeiling, cliInterrupted)
+import FreeAgent.Backend.Cli (cliCeiling, cliDetached, cliInterrupted)
 import System.Exit (ExitCode (..))
 
 cliTopic :: Verbosity -> IO [Bool]
@@ -22,6 +22,11 @@ cliTopic verbosity = do
     checkV verbosity "Z1b an ordinary failure is not an interruption" $
       not (cliInterrupted (ExitFailure 1) "transient backend error")
         && not (cliInterrupted (ExitFailure 143) "killed")
+  z1c <-
+    checkV verbosity "Z1c only an explicit unknown gateway outcome is detached" $
+      cliDetached (ExitFailure 1) "Error: Gateway disconnected; turn outcome is unknown. Do not resend the work."
+        && not (cliDetached (ExitFailure 1) "Gateway disconnected before the request was sent; nothing was sent.")
+        && not (cliDetached ExitSuccess "Gateway disconnected; turn outcome is unknown")
 
   when (verbosity == Axioms) $ putStrLn "tool-iteration ceiling classification"
   z3a <-
@@ -35,4 +40,4 @@ cliTopic verbosity = do
       not (cliCeiling (ExitFailure 130) "turn_partial:true")
         && not (cliCeiling (ExitFailure 1) "turn_partial:true")
         && not (cliCeiling ExitSuccess "turn_partial:true")
-  pure [z1a, z1b, z3a, z3b, z3c]
+  pure [z1a, z1b, z1c, z3a, z3b, z3c]

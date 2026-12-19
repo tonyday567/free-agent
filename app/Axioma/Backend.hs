@@ -9,7 +9,7 @@ where
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Control.Exception (bracket)
 import Control.Monad (when)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Text qualified as T
 import FreeAgent.Backend
 import FreeAgent.Backend.Cli (Cli (..), cleanCliOut, dshText, hermesCli, kimiText)
@@ -50,6 +50,8 @@ recipeWitnesses verbosity = do
                "--resume",
                "session-1"
              ],
+      checkV verbosity "Hermes has no fake no-prompt recovery command" $
+        isNothing (cliRecoveryArgv (hermesCli Nothing Nothing Nothing False "seat.sid")),
       checkV verbosity "named process constructors expose one-shot file sessions" $
         hermesCaps == BackendCapabilities HermesBackend FileSessions OneShot True
           && kimiCaps == BackendCapabilities KimiBackend FileSessions OneShot True

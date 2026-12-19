@@ -26,19 +26,16 @@ import FreeAgent.Bus.State
   ( BusState (..),
     RefreshPolicy (..),
     checkpointBusState,
-    claimActiveBatch,
-    clearActiveBatch,
     clearRefreshOverride,
     decodeBusState,
     defaultBusState,
     encodeBusState,
     loadBusState,
     modifyBusState,
-    readActiveBatch,
     readCursor,
     readCursorAll,
     readRefreshPolicy,
-    recoverCommittedActive,
+    readTransaction,
     recoverTransaction,
     registerAgent,
     registerNames,
@@ -48,7 +45,7 @@ import FreeAgent.Bus.State
     writeRefreshPolicy,
     writeTransaction,
   )
-import FreeAgent.Protocol.Heartbeat (clearRetirement, recordPid, writeRetirement)
+import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
 import System.Directory (listDirectory, removePathForcibly)
 import System.Timeout (timeout)
 
@@ -57,19 +54,14 @@ commitOne root state open = runK (step (commitPost root)) (state, open)
 
 seatWitness :: Int -> Text -> BusState -> BusState
 seatWitness n name base =
-  activeAndRetired
-    $ writeRefreshOverride name (Just policy)
-      . recordPid name (fromIntegral (1000 + n))
-      . writeTransaction name (fromIntegral (100 + n))
-      . writeCursor name (fromIntegral (10 + n))
-      . registerAgent name (Set.singleton (name <> "-topic"))
+  writeRefreshOverride name (Just policy)
+    . recordPid name (fromIntegral (1000 + n))
+    . writeTransaction name (fromIntegral (100 + n))
+    . writeCursor name (fromIntegral (10 + n))
+    . registerAgent name (Set.singleton (name <> "-topic"))
     $ base
   where
     policy = RefreshPolicy (100000 + n) (Just ("pre-" <> name)) (Just ("post-" <> name))
-    claimSeat = snd . claimActiveBatch name [fromIntegral (200 + n), fromIntegral (300 + n)]
-    activeAndRetired
-      | even n = writeRetirement name . claimSeat
-      | otherwise = clearRetirement name . clearActiveBatch name
 
 seatWitnessMatches :: Int -> Text -> BusState -> Bool
 seatWitnessMatches n name actual =
@@ -80,7 +72,6 @@ seatWitnessMatches n name actual =
         && Map.lookup name (busTransactions actual) == Map.lookup name (busTransactions expected)
         && Map.lookup name (busPids actual) == Map.lookup name (busPids expected)
         && Set.member name (busRetirements actual) == Set.member name (busRetirements expected)
-        && Map.lookup name (busActiveBatches actual) == Map.lookup name (busActiveBatches expected)
         && Map.lookup name (busRefreshOverrides actual) == Map.lookup name (busRefreshOverrides expected)
 
 busFileTopic :: Verbosity -> IO [Bool]
@@ -162,11 +153,7 @@ busFileTopic verbosity = do
       coldCursor = readCursor 4 defaultBusState "seat"
       state1 = writeCursor "seat" 2 defaultBusState
       state2 = writeTransaction "seat" 4 state1
-      (claimed, state3) = claimActiveBatch "seat" [2] state2
-      (competing, state4) = claimActiveBatch "seat" [3] state3
-      active = readActiveBatch state4 "seat"
-      state5 = recoverCommittedActive "seat" state4
-      state6 = registerAgent "agent-1" (Set.fromList ["a-topic", "b-topic"]) state5
+      state6 = registerAgent "agent-1" (Set.fromList ["a-topic", "b-topic"]) state2
       state7 = registerNames ["direct"] state6
       policy = RefreshPolicy 150000 (Just "pre") (Just "post")
       state8 = writeRefreshPolicy (Just policy) state7
@@ -181,8 +168,7 @@ busFileTopic verbosity = do
       [ checkV verbosity "missing mail and cold-seat cursors retain their distinct pure defaults" $
           missingMail == 0 && coldCursor == 4,
         checkV verbosity "cursor writes are pure channel transitions" $ readCursorAll state1 "seat" == 2,
-        checkV verbosity "active claims are pure and committed recovery clears them" $
-          claimed && not competing && active == Just [2] && readActiveBatch state5 "seat" == Nothing,
+        checkV verbosity "transaction writes are pure channel transitions" $ readTransaction state2 "seat" == Just 4,
         checkV verbosity "topics need no agent and agent identity need not be addressable" $
           busNames state7 == Set.fromList ["a-topic", "b-topic", "direct"]
             && Map.lookup "agent-1" (busAgents state7) == Just (Set.fromList ["a-topic", "b-topic"])

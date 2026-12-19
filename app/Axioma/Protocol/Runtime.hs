@@ -17,11 +17,11 @@ import Control.Monad (when)
 import Data.Map qualified as Map
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time (UTCTime)
+import Data.Time (UTCTime, getCurrentTime)
 import FreeAgent.Backend (BackendAgent, BackendEvent (..), BackendEvidence (..), BackendOutcome (..), BackendOutput (..), BackendSession (..), FailureKind (..), OutputChannel (..), SendError (..), commandBackend)
 import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, fromCommitted, stamperGraph, stamperPosts)
 import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
-import FreeAgent.Bus.State (BusState (..), claimActiveBatch, defaultBusState, loadBusState, readActiveBatch, readCursorAll, readTransaction, saveBusState)
+import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
 import FreeAgent.Protocol.Conversion
   ( AttemptStatus (..),
     TerminalKind (..),
@@ -49,7 +49,7 @@ import FreeAgent.Protocol.Pipeline
     selectBatch,
     turnChannel,
   )
-import FreeAgent.Protocol.Refresh (rebootHandoff)
+import FreeAgent.Protocol.Refresh (RefreshPolicy (..), RefreshRequest (..), rebootHandoff)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
     RebootConfig (..),
@@ -123,6 +123,7 @@ runtimeTopic verbosity = do
       rawOutcome = Completed (evidence {evidenceRawOutput = rawWitness, evidenceUsage = Just "tokens λ\n\"usage\""})
       outcomes =
         [ outcome,
+          Detached "lost" evidence,
           Cancelled evidence,
           Failed SpawnFailure "bad" evidence,
           Stale "old" evidence,
@@ -131,8 +132,8 @@ runtimeTopic verbosity = do
           Ceiling "loop" evidence,
           Unavailable "offline"
         ]
-      outcomeTopics = ["completed", "cancelled", "failed", "stale", "exhausted", "interrupted", "ceiling", "unavailable"]
-      outcomePayloads = ["", "", "SpawnFailure: bad", "old", "full", "stop", "loop", "offline"]
+      outcomeTopics = ["completed", "detached", "cancelled", "failed", "stale", "exhausted", "interrupted", "ceiling", "unavailable"]
+      outcomePayloads = ["", "lost", "", "SpawnFailure: bad", "old", "full", "stop", "loop", "offline"]
   promptCheck <-
     checkV verbosity "bus conversion renders the ordinary multi-post prompt" $
       commit conversion ((), [firstPost, secondPost])
@@ -214,11 +215,15 @@ runtimeTopic verbosity = do
             [Output (BackendOutput ReplyOutput "partial"), Settled (Failed ProcessFailure "bad" evidence)]
       failed = stamp failedEvents
       failedWithReplies = stamp (withReplies audience failedEvents)
+      detached = stamp (started : convertEvent "seat" [0, 1] (Settled (Detached "lost" evidence)))
   statusCheck <-
-    checkV verbosity "status distinguishes unstarted, active silence, native activity, completion, and failure" $
+    checkV verbosity "status distinguishes unstarted, active, detached, completed, and failed attempts" $
       attemptStatus "seat" [0, 1] [] == AttemptUnstarted
         && attemptStatus "seat" [0, 1] (stamp [attemptStarted "seat" [0]]) == AttemptUnstarted
         && attemptStatus "seat" [0, 1] silent == AttemptActive Nothing
+        && case attemptStatus "seat" [0, 1] detached of
+          AttemptDetached p -> to p == ["detached"] && post p == "lost"
+          _ -> False
         && case attemptStatus "seat" [0, 1] active of
           AttemptActive (Just p) -> post p == "note" && to p == ["thought"] && edge p == [0, 1]
           _ -> False
@@ -286,14 +291,13 @@ runtimeTopic verbosity = do
             && scriptedEvents finished == []
             && readCursorAll bus "seat" == 1
             && readTransaction bus "seat" == Just 1
-            && readActiveBatch bus "seat" == Nothing
         _ -> False
   channelCheck <-
     checkV verbosity "turn channel legs compose through their diagonal state" $
       case channelResult of
         Right ((claimed, Right returnedInput), ((finished, Right _), result)) ->
           returnedInput == input
-            && readActiveBatch (pipelineBus claimed) "seat" == Just [node seedPost]
+            && pipelineBus claimed == defaultBusState
             && Right (finished, result) == pureResult
         _ -> False
   agentEdgesCheck <-
@@ -324,41 +328,32 @@ runtimeTopic verbosity = do
             && emitted
         _ -> False
   refusalCheck <-
-    checkV verbosity "a refused send clears its claim without settling the batch" $
+    checkV verbosity "a refused send leaves the batch unsettled without a retained claim" $
       case runPureTurn input (pureAgents "generated" scriptedAgent) (Pipeline seedLog defaultBusState (ScriptedSession [] [])) of
         Right (Pipeline _ bus _, Left (TurnRefused SendClosed)) ->
           readCursorAll bus "seat" == 0
             && readTransaction bus "seat" == Nothing
-            && readActiveBatch bus "seat" == Nothing
         _ -> False
   let settlementCases =
-        [ (Cancelled evidence, SettlementCancelled, False),
-          (Stale "old" evidence, SettlementRetry "old", False),
-          (Failed SpawnFailure "bad" evidence, SettlementFailed "SpawnFailure: bad", False),
-          (Ceiling "loop" evidence, SettlementTerminal "tool-iteration ceiling" "loop", True),
-          (Exhausted "full" evidence, SettlementTerminal "context exhaustion" "full", True),
-          (Interrupted "stop" evidence, SettlementInterrupted "stop", False),
-          (Unavailable "offline", SettlementUnavailable "offline", False)
+        [ (Cancelled evidence, SettlementCancelled),
+          (Detached "lost" evidence, SettlementDetached "lost"),
+          (Stale "old" evidence, SettlementRetry "old"),
+          (Failed SpawnFailure "bad" evidence, SettlementFailed "SpawnFailure: bad"),
+          (Ceiling "loop" evidence, SettlementTerminal "tool-iteration ceiling" "loop"),
+          (Exhausted "full" evidence, SettlementTerminal "context exhaustion" "full"),
+          (Interrupted "stop" evidence, SettlementInterrupted "stop"),
+          (Unavailable "offline", SettlementUnavailable "offline")
         ]
-      checkSettlement (terminal, expected, settled) =
+      checkSettlement (terminal, expected) =
         case runPureTurn input (pureAgents "generated" scriptedAgent) (Pipeline seedLog defaultBusState (ScriptedSession [] [Settled terminal])) of
           Right (Pipeline _ bus _, Right (TurnResult _ actual _)) ->
             actual == expected
-              && readCursorAll bus "seat" == (if settled then 1 else 0)
-              && readTransaction bus "seat" == (if settled then Just 1 else Nothing)
-              && readActiveBatch bus "seat" == Nothing
+              && readCursorAll bus "seat" == 1
+              && readTransaction bus "seat" == Just 1
           _ -> False
   settlementCheck <-
-    checkV verbosity "all terminal outcomes share classification and settlement" $
+    checkV verbosity "all terminal outcomes share classification and settle the batch" $
       all checkSettlement settlementCases
-  let (claimed, occupiedBus) = claimActiveBatch "seat" [0] defaultBusState
-      occupiedSession = ScriptedSession [] [Settled outcome]
-  occupiedCheck <-
-    checkV verbosity "an occupied batch is refused before backend commit" $
-      case runPureTurn input (pureAgents "generated" scriptedAgent) (Pipeline seedLog occupiedBus occupiedSession) of
-        Right (Pipeline _ bus finished, Left TurnAmbiguous) ->
-          claimed && bus == occupiedBus && scriptedPrompts finished == [] && scriptedEvents finished == [Settled outcome]
-        _ -> False
 
   equivalenceRoot <- tempRoot "free-agent-pipeline-equivalence"
   TIO.writeFile (equivalenceRoot </> "log.jsonl") ""
@@ -455,11 +450,8 @@ runtimeTopic verbosity = do
         Just (first, second, third, stored, transcriptExists, firstCursor, secondCursor, thirdCursor) ->
           let posts = map snd stored
            in readTransaction first "seat" == Just firstCursor
-                && readActiveBatch first "seat" == Nothing
                 && readTransaction second "seat" == Just secondCursor
-                && readActiveBatch second "seat" == Nothing
                 && readTransaction third "seat" == Just thirdCursor
-                && readActiveBatch third "seat" == Nothing
                 && map to posts
                   == [ ["seat"],
                        ["started"],
@@ -504,26 +496,25 @@ runtimeTopic verbosity = do
       restartAgent =
         Channel
           (K (\(_, _) -> pure "unused prompt"))
-          (K (const (pure (CarryOn, []))))
-      (_, claimedRestartBus) = claimActiveBatch "seat" [node restartInput] defaultBusState {busCursors = Map.singleton "seat" 0}
-  stopped <- timeout 5_000_000 (runSeat restartAgents (Right claimedRestartBus) restartSeat restartBackend restartAgent)
+          ( K $ \() -> do
+              ended <- getCurrentTime
+              pure (StopAfter (RefreshRequest ended 0 (RefreshPolicy 0 Nothing Nothing)), [])
+          )
+      restartBus = defaultBusState {busCursors = Map.singleton "seat" 0}
+  _ <- timeout 5_000_000 (runSeat restartAgents (Right restartBus) restartSeat restartBackend restartAgent)
   invoked <- doesFileExist invocationMarker
-  storedRestart <- readLogStrict (restartRoot </> "log.jsonl")
   restartState <- loadBusState restartRoot
   restartVerdict <-
-    checkV verbosity "a reselected completed input stops for the runner without backend invocation or cursor settlement" $
-      stopped == Just (Right ())
-        && not invoked
-        && map (node . snd) storedRestart == [0, 1, 2, 3, 4]
+    checkV verbosity "reselecting prior activity continues in a new round and settles without refusal" $
+      invoked
         && case restartState of
           Right bus ->
-            readCursorAll bus "seat" == 0
-              && readTransaction bus "seat" == Nothing
-              && readActiveBatch bus "seat" == Just [0]
+            readCursorAll bus "seat" == 1
+              && readTransaction bus "seat" == Just 1
           Left _ -> False
   removePathForcibly restartRoot
 
-  pure [promptCheck, metadataCheck, outputCheck, settledCheck, boundedTerminalCheck, startCheck, routingCheck, nativeTextCheck, assemblyCheck, statusCheck, statusProjectionCheck, retryStatusCheck, selectionCheck, skipCheck, pipelineCheck, channelCheck, agentEdgesCheck, pureSmokeCheck, refusalCheck, settlementCheck, occupiedCheck, equivalenceCheck, verdict, deliveryVerdict, restartVerdict]
+  pure [promptCheck, metadataCheck, outputCheck, settledCheck, boundedTerminalCheck, startCheck, routingCheck, nativeTextCheck, assemblyCheck, statusCheck, statusProjectionCheck, retryStatusCheck, selectionCheck, skipCheck, pipelineCheck, channelCheck, agentEdgesCheck, pureSmokeCheck, refusalCheck, settlementCheck, equivalenceCheck, verdict, deliveryVerdict, restartVerdict]
 
 captureStderr :: FilePath -> IO a -> IO (a, T.Text)
 captureStderr root action = do

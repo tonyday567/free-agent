@@ -4,10 +4,11 @@
 -- | Explicit backend sessions, separate from mailbox and publication policy.
 --
 -- A 'Session' has independent input and output legs. Process recipes run one
--- attempt and report stale, failure, interruption, exhaustion, and ceilings
--- without replay. HTTP and protocol backends report outcomes from status and
--- frames rather than response prose. Capabilities state which backends can
--- resume, emit incrementally, or cancel a turn.
+-- attempt and report detached, stale, failure, interruption, exhaustion, and
+-- ceiling outcomes without replay. Detached sessions may expose a separate
+-- no-prompt recovery leg. HTTP and protocol backends report outcomes from
+-- status and frames rather than response prose. Capabilities state which
+-- backends can resume, emit incrementally, or cancel a turn.
 module FreeAgent.Backend
   ( Backend,
     BackendKind (..),
@@ -44,6 +45,7 @@ module FreeAgent.Backend
     openBackend,
     sendSession,
     nextEvent,
+    recoverSession,
     cancelSession,
     closeSession,
   )
@@ -67,7 +69,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
 import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpEmission (..), AcpPhase (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpCancel, acpInitialize, acpNewSession, acpResumeSession, classifyFrame, closeAcp, defaultAcpConfig, dshBody, frameUpdate, jsonToInt, openAcp, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult)
-import FreeAgent.Backend.Cli (Cli (..), StderrPolicy (..), cliCeiling, cliExhausted, cliInterrupted, cliScrub, cliStale, dshCli, hermesCli, kimiCli)
+import FreeAgent.Backend.Cli (Cli (..), StderrPolicy (..), cliCeiling, cliDetached, cliExhausted, cliInterrupted, cliScrub, cliStale, dshCli, hermesCli, kimiCli)
 import FreeAgent.Backend.Gateway (GatewayClient (..), GatewayConfig (..), openGateway, parseSseFrame)
 import FreeAgent.Backend.StdPorts (frameAgent, sseMarks)
 import Network.HTTP.Client hiding (defaultRequest)
@@ -132,7 +134,7 @@ defaultRequest :: Text -> BackendRequest
 defaultRequest text = BackendRequest text AutomaticSession
 
 -- | Why an input was not started.
-data SendError = SendActive | SendClosed | SendUnsupportedSession
+data SendError = SendActive | SendClosed | SendUnsupportedSession | SendUnsupportedRecovery
   deriving (Eq, Show)
 
 -- | Output is content; it is not a terminal outcome.
@@ -183,9 +185,12 @@ data FailureKind
   | EmptyReply
   deriving (Eq, Show)
 
--- | Terminal fact for one input.
+-- | Observed outcome for one input. 'Detached' ends the local observation,
+-- not the accepted backend turn; its result remains unknown.
 data BackendOutcome
   = Completed BackendEvidence
+  | -- | The accepted turn may still be running; its result is unknown.
+    Detached Text BackendEvidence
   | Cancelled BackendEvidence
   | Failed FailureKind Text BackendEvidence
   | Stale Text BackendEvidence
@@ -278,7 +283,8 @@ commandBackend command args =
         cliScrub = T.strip,
         cliStderr = StderrMerge,
         cliStderrTee = Nothing,
-        cliSessionReport = Nothing
+        cliSessionReport = Nothing,
+        cliRecoveryArgv = Nothing
       }
 
 directHttpBackend :: BareConfig -> Text -> Backend
@@ -296,6 +302,7 @@ data Session = Session
     sessionStartupFailure :: Maybe BackendOutcome,
     sessionSend :: BackendRequest -> IO (Either SendError ()),
     sessionNext :: IO BackendEvent,
+    sessionRecover :: IO (Either SendError ()),
     sessionCancel :: IO Bool,
     sessionClose :: IO ()
   }
@@ -322,6 +329,11 @@ sendSession = sessionSend
 
 nextEvent :: Session -> IO BackendEvent
 nextEvent = sessionNext
+
+-- | Reattach to the stored session without submitting user text. Unsupported
+-- backends refuse before creating an active worker.
+recoverSession :: Session -> IO (Either SendError ())
+recoverSession = sessionRecover
 
 -- | A raw backend channel with a typed send result and independent event leg.
 type BackendAgent arr session =
@@ -369,7 +381,11 @@ capabilitiesFor backend = case backend of
 openBackend :: Backend -> IO Session
 openBackend backend = case backend of
   ProcessBackend _ cli ->
-    newSession (capabilitiesFor backend) (pure ()) (runProcess cli)
+    newSession
+      (capabilitiesFor backend)
+      (pure ())
+      (runProcess cli)
+      (if isJust (cliRecoveryArgv cli) then Just (runRecovery cli) else Nothing)
   DirectHttp cfg systemPrompt -> do
     opened <- trySync $ do
       manager <- newManager tlsManagerSettings
@@ -378,13 +394,13 @@ openBackend backend = case backend of
     case opened of
       Left err -> failedSession (capabilitiesFor backend) (Unavailable err)
       Right (manager, request) ->
-        newSession (capabilitiesFor backend) (pure ()) (runHttp cfg systemPrompt manager request)
+        newSession (capabilitiesFor backend) (pure ()) (runHttp cfg systemPrompt manager request) Nothing
   Gateway cfg systemPrompt -> do
     opened <- trySync (openGateway cfg)
     case opened of
       Left err -> failedSession (capabilitiesFor backend) (Unavailable err)
       Right client ->
-        newSession (capabilitiesFor backend) (pure ()) (runGateway systemPrompt client)
+        newSession (capabilitiesFor backend) (pure ()) (runGateway systemPrompt client) Nothing
   Acp cfg micros systemPrompt ->
     openAcpBackend backend cfg micros systemPrompt Nothing False
   DshAcp cfg micros systemPrompt sessionFile ->
@@ -429,6 +445,7 @@ openAcpBackend backend cfg micros systemPrompt sessionFile cancellable = do
                 (capabilitiesFor backend)
                 (closeAcp client)
                 (runAcp micros systemPrompt client sid cancellable cardState)
+                Nothing
 
 failedSession :: BackendCapabilities -> BackendOutcome -> IO Session
 failedSession caps outcome = do
@@ -441,33 +458,39 @@ failedSession caps outcome = do
         sessionStartupFailure = Just outcome,
         sessionSend = \_ -> pure (Left SendClosed),
         sessionNext = readChan events,
+        sessionRecover = pure (Left SendUnsupportedRecovery),
         sessionCancel = pure False,
         sessionClose = writeIORef closed True
       }
 
-newSession :: BackendCapabilities -> IO () -> (SessionState -> Active -> BackendRequest -> IO BackendOutcome) -> IO Session
-newSession caps closeResource run = do
+newSession ::
+  BackendCapabilities ->
+  IO () ->
+  (SessionState -> Active -> BackendRequest -> IO BackendOutcome) ->
+  Maybe (SessionState -> Active -> IO BackendOutcome) ->
+  IO Session
+newSession caps closeResource run recoveryRun = do
   events <- newChan
   active <- newMVar Nothing
   closed <- newIORef False
   let state = SessionState caps events active closed closeResource run
-      send request = do
-        isClosed <- readIORef (stateClosed state)
-        if isClosed
-          then pure (Left SendClosed)
-          else
-            if not (sessionChoiceSupported (backendSessions caps) (requestSession request))
-              then pure (Left SendUnsupportedSession)
-              else modifyMVar active $ \current -> case current of
-                Just _ -> pure (current, Left SendActive)
-                Nothing -> do
-                  closedNow <- readIORef (stateClosed state)
-                  if closedNow
-                    then pure (current, Left SendClosed)
-                    else do
-                      turn <- newActive
-                      _ <- forkIO (worker state turn request)
-                      pure (Just turn, Right ())
+      start onError action = modifyMVar active $ \current -> case current of
+        Just _ -> pure (current, Left SendActive)
+        Nothing -> do
+          closedNow <- readIORef (stateClosed state)
+          if closedNow
+            then pure (current, Left SendClosed)
+            else do
+              turn <- newActive
+              _ <- forkIO (worker state turn onError (action turn))
+              pure (Just turn, Right ())
+      send request =
+        if not (sessionChoiceSupported (backendSessions caps) (requestSession request))
+          then pure (Left SendUnsupportedSession)
+          else start (\err -> Failed ProcessFailure err emptyEvidence) (\turn -> stateRun state state turn request)
+      recover = case recoveryRun of
+        Nothing -> pure (Left SendUnsupportedRecovery)
+        Just recoverRun -> start (\err -> Detached ("reattachment exception: " <> err) emptyEvidence) (recoverRun state)
       cancel =
         if not (backendCancellation caps)
           then pure False
@@ -489,13 +512,13 @@ newSession caps closeResource run = do
         writeIORef closed True
         when (backendCancellation caps) (void cancel)
         stateCloseResource state
-  pure (Session caps Nothing send (readChan events) cancel close)
+  pure (Session caps Nothing send (readChan events) recover cancel close)
 
-worker :: SessionState -> Active -> BackendRequest -> IO ()
-worker state turn request = do
-  result <- trySync (stateRun state state turn request)
+worker :: SessionState -> Active -> (Text -> BackendOutcome) -> IO BackendOutcome -> IO ()
+worker state turn onError action = do
+  result <- trySync action
   let outcome = case result of
-        Left err -> Failed ProcessFailure err emptyEvidence
+        Left err -> onError err
         Right value -> value
   modifyMVar (stateActive state) $ \_ -> do
     writeChan (stateEvents state) (Settled outcome)
@@ -556,6 +579,24 @@ runProcess cli state turn request = do
           readWirePostSession (cliSessionFile cli)
     ResumeSession sid -> pure (Just sid)
     _ -> pure Nothing
+  runCli cli state turn stored False (cliArgv cli (requestText request) stored) (cliStdin cli (requestText request))
+
+-- | Reattach through a recipe that accepts only a session id. No prompt is
+-- passed on argv or stdin; a missing recipe or id leaves the outcome detached.
+runRecovery :: Cli -> SessionState -> Active -> IO BackendOutcome
+runRecovery cli state turn = do
+  stored <- readWirePostSession (cliSessionFile cli)
+  outcome <- case (stored, cliRecoveryArgv cli) of
+    (Just sid, Just recoveryArgv) -> runCli cli state turn stored True (recoveryArgv sid) ""
+    _ -> pure (Detached "no stored session or no-prompt recovery recipe" emptyEvidence)
+  pure $ case outcome of
+    Failed kind why evidence -> Detached ("reattachment " <> T.pack (show kind) <> ": " <> why) evidence
+    Stale why evidence -> Detached ("reattachment stale session: " <> why) evidence
+    Unavailable why -> Detached ("reattachment unavailable: " <> why) emptyEvidence
+    _ -> outcome
+
+runCli :: Cli -> SessionState -> Active -> Maybe Text -> Bool -> [String] -> String -> IO BackendOutcome
+runCli cli state turn stored recovering argv input = do
   cancelled <- readIORef (activeCancelled turn)
   if cancelled
     then pure (Cancelled emptyEvidence)
@@ -565,7 +606,7 @@ runProcess cli state turn request = do
       created <-
         try @IOException $
           createProcess
-            (proc (cliCommand cli) (cliArgv cli (requestText request) stored))
+            (proc (cliCommand cli) argv)
               { Process.std_in = CreatePipe,
                 Process.std_out = CreatePipe,
                 Process.std_err = CreatePipe
@@ -581,7 +622,6 @@ runProcess cli state turn request = do
             errVar <- newEmptyMVar
             _ <- forkIO (BS.hGetContents stdoutH >>= putMVar outVar)
             _ <- forkIO (BS.hGetContents stderrH >>= putMVar errVar)
-            let input = cliStdin cli (requestText request)
             if null input
               then hClose stdinH
               else void $ forkIO $ catch (hPutStr stdinH input >> hClose stdinH) (\(_ :: IOException) -> pure ())
@@ -610,22 +650,16 @@ runProcess cli state turn request = do
                 interruptedByReport = maybe False reportInterrupted report
                 outcome
                   | wasCancelled = Cancelled evidence
-                  | isJust stored && cliStale cli code raw = Stale raw evidence
+                  | not recovering && isJust stored && cliStale cli code raw = Stale raw evidence
                   | cliCeiling code raw || ceilingByReport = Ceiling raw evidence
                   | cliInterrupted code raw || interruptedByReport = Interrupted raw evidence
                   | cliExhausted cli code raw = Exhausted raw evidence
+                  | cliDetached code raw = Detached raw evidence
                   | code /= ExitSuccess = Failed ProcessFailure ("process exited " <> T.pack (show exit)) evidence
                   | otherwise = Completed evidence
-            finalOutcome <- case outcome of
-              Completed _ ->
-                case sid of
-                  Just newSid -> do
-                    written <- try @IOException (writeWirePostSession (cliSessionFile cli) newSid)
-                    pure $ case written of
-                      Left writeErr -> Failed ProcessFailure (T.pack (displayException writeErr)) evidence
-                      Right () -> outcome
-                  Nothing -> pure outcome
-              _ -> pure outcome
+            -- Session identity is thread state: persist it whenever the backend
+            -- exposes it, not only on completion.
+            finalOutcome <- persist sid outcome evidence
             case finalOutcome of
               Completed _ -> emitText state ReplyOutput reply
               _ -> do
@@ -633,6 +667,15 @@ runProcess cli state turn request = do
                 emitText state StderrOutput err
             pure finalOutcome
         Right _ -> pure (Unavailable "createProcess did not return all requested pipes")
+  where
+    persist Nothing outcome _ = pure outcome
+    persist (Just newSid) outcome evidence = do
+      written <- try @IOException (writeWirePostSession (cliSessionFile cli) newSid)
+      pure $ case written of
+        Right () -> outcome
+        Left writeErr -> case outcome of
+          Detached why _ -> Detached (why <> "; session persistence failed: " <> T.pack (displayException writeErr)) evidence
+          _ -> Failed ProcessFailure (T.pack (displayException writeErr)) evidence
 
 readWirePostSession :: FilePath -> IO (Maybe Text)
 readWirePostSession path = do

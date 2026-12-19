@@ -17,6 +17,7 @@ module Main (main) where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
+import Control.Exception (IOException, try)
 import Control.Monad (forM_)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -50,6 +51,7 @@ import FreeAgent.Cli.Config
     parseLlmConfig,
     swallowedSeatOption,
   )
+import FreeAgent.Cli.Stop (StopReport (..), resumeBus, stopBus)
 import FreeAgent.Protocol.Conversion (busConversion, hermesPrompt, kimiPrompt)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
@@ -70,6 +72,7 @@ import System.Environment (lookupEnv)
 import System.Exit (exitFailure)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (stderr)
+import System.Posix.Process (createProcessGroupFor)
 
 -- ---------------------------------------------------------------------------
 -- Top-level command type
@@ -81,6 +84,7 @@ data Command
   | StatusCmd FilePath Depth
   | UsageCmd HermesUsageSource
   | RefreshCmd HermesConfig
+  | StopCmd FilePath (Maybe Text) Bool
   deriving (Show)
 
 data HermesUsageSource
@@ -169,6 +173,21 @@ commandParser =
               (RefreshCmd <$> parseHermesConfig <**> helper)
               (progDesc "Run a Hermes seat with BusState refresh policy")
           )
+        <> command
+          "stop"
+          ( info
+              ( StopCmd
+                  <$> rootOpt
+                  <*> optional
+                    ( option
+                        (T.pack <$> str)
+                        (long "name" <> short 'n' <> metavar "NAME" <> help "Stop only this seat (default: every live seat)")
+                    )
+                  <*> switch (long "resume" <> help "Clear the stop marker instead of stopping")
+                    <**> helper
+              )
+              (progDesc "Big red button: stop live seats and block relaunch until --resume")
+          )
     )
     <|> defaultAgentParser
   where
@@ -221,7 +240,7 @@ main :: IO ()
 main = do
   cmd <- execParser opts
   case cmd of
-    AgentCmd backend -> runBackend backend
+    AgentCmd backend -> seatMain (runBackend backend)
     BusCmd busCmd -> runBusCommand busCmd
     StatusCmd root depth -> runStatus root depth
     UsageCmd source -> case source of
@@ -233,7 +252,31 @@ main = do
         readUsageIdentity usageFile >>= \case
           Left err -> TIO.putStrLn ("🔴 " <> err) >> exitFailure
           Right identity -> TIO.putStr (renderUsageIdentity identity)
-    RefreshCmd cfg -> runHermesRefresh cfg
+    RefreshCmd cfg -> seatMain (runHermesRefresh cfg)
+    StopCmd root mname resumeFlag
+      | resumeFlag -> do
+          result <- resumeBus root
+          case result of
+            Left err -> TIO.hPutStrLn stderr ("🔴 " <> err) >> exitFailure
+            Right () -> TIO.putStrLn ("🟢 " <> T.pack root <> " resumed")
+      | otherwise -> do
+          result <- stopBus root mname
+          case result of
+            Left err -> TIO.hPutStrLn stderr ("🔴 " <> err) >> exitFailure
+            Right report -> do
+              TIO.putStrLn $
+                "🔴 stopped "
+                  <> T.intercalate "," (stoppedSeats report)
+                  <> "; marker "
+                  <> T.pack (stopMarker report)
+                  <> (if null (cancelledPosts report) then "" else "; cancelled posts " <> T.intercalate "," (map (T.pack . show) (cancelledPosts report)))
+
+-- | A seat runs its backend children in the seat's own process group, so the
+-- red stop button can TERM/KILL the whole tree together.
+seatMain :: IO () -> IO ()
+seatMain run = do
+  _ <- try @IOException (createProcessGroupFor 0)
+  run
 
 runBackend :: BackendConfig -> IO ()
 runBackend (BackendHermes cfg) = runHermes cfg

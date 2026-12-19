@@ -13,6 +13,7 @@ module FreeAgent.Protocol.Pipeline
     TurnAgents (..),
     turnChannel,
     runTurn,
+    recoverTurn,
     runPureTurn,
     pureAgents,
     selectBatch,
@@ -27,7 +28,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import FreeAgent.Backend (BackendAgent, BackendOutcome (..), BackendSession (..), FailureKind, SendError)
 import FreeAgent.Bus (BPost, OBusPost, Stamper, StamperError, commitStamper)
-import FreeAgent.Bus.State (BusState, claimActiveBatch, clearActiveBatch, readCursorAll, writeCursor, writeTransaction)
+import FreeAgent.Bus.State (BusState, readCursorAll, writeCursor, writeTransaction)
 import FreeAgent.Protocol.Conversion (attemptStarted, busConversion, derivedReplies)
 import Numeric.Natural (Natural)
 
@@ -69,6 +70,7 @@ data TurnInput = TurnInput
 
 data Settlement
   = SettlementCompleted
+  | SettlementDetached Text
   | SettlementCancelled
   | SettlementRetry Text
   | SettlementFailed Text
@@ -77,7 +79,7 @@ data Settlement
   | SettlementUnavailable Text
   deriving (Eq, Show)
 
-data TurnError = TurnRefused SendError | TurnAmbiguous
+newtype TurnError = TurnRefused SendError
   deriving (Eq, Show)
 
 data TurnResult completed = TurnResult
@@ -89,8 +91,8 @@ data TurnResult completed = TurnResult
 
 -- | Agent edges around the canonical turn. Attempt-start and native event
 -- publication is ordered and immediate; derived replies follow terminal events;
--- outcome observation precedes completion; finishing runs before completed or
--- terminal settlement and can supply posts to publish afterwards.
+-- outcome observation precedes completion; finishing and settlement happen for
+-- every observed outcome.
 data TurnAgents m log session completed = TurnAgents
   { turnBackend :: BackendAgent (K m) session,
     turnPublish :: Step (,) (,) log log (K m) [OBusPost] (),
@@ -109,6 +111,20 @@ runTurn input agents initial = do
   ((final, _), result) <- runK (step (bodyAsStep (turnChannel agents))) (initial, input)
   pure (final, result)
 
+-- | Drain an existing detached attempt through a no-prompt recovery commit.
+-- This path neither publishes attempt-start evidence nor claims the batch.
+recoverTurn ::
+  (Monad m) =>
+  TurnInput ->
+  TurnAgents m log session completed ->
+  Pipeline log session ->
+  m (Pipeline log session, Either TurnError (TurnResult completed))
+recoverTurn input agents initial = do
+  ((final, _), result) <- runK (step (bodyAsStep (turnChannelFor RecoverAttempt agents))) (initial, input)
+  pure (final, result)
+
+data AttemptMode = NewAttempt | RecoverAttempt
+
 turnChannel ::
   (Monad m) =>
   TurnAgents m log session completed ->
@@ -122,28 +138,40 @@ turnChannel ::
     (K m)
     TurnInput
     (Either TurnError (TurnResult completed))
-turnChannel agents = Channel (K start) (K emitTurn)
+turnChannel = turnChannelFor NewAttempt
+
+turnChannelFor ::
+  (Monad m) =>
+  AttemptMode ->
+  TurnAgents m log session completed ->
+  Channel
+    (,)
+    (,)
+    (Pipeline log session)
+    (Pipeline log session, Either TurnError TurnInput)
+    (Pipeline log session, Either TurnError TurnInput)
+    (Pipeline log session, Either TurnError TurnInput)
+    (K m)
+    TurnInput
+    (Either TurnError (TurnResult completed))
+turnChannelFor mode agents = Channel (K start) (K emitTurn)
   where
-    start (initial, input) =
-      let agentName = inputName input
-          (claimed, bus) = claimActiveBatch agentName (inputClaim input) (pipelineBus initial)
-          claimedState = initial {pipelineBus = bus}
-       in if not claimed
-            then pure (initial, Left TurnAmbiguous)
-            else do
-              accepted <- runK (commit (turnBackend agents)) (pipelineSession claimedState, inputPrompt input)
-              case accepted of
-                Left err ->
-                  pure
-                    ( claimedState {pipelineBus = clearActiveBatch agentName bus},
-                      Left (TurnRefused err)
-                    )
-                Right session -> do
-                  (stored, ()) <-
-                    runK
-                      (step (turnPublish agents))
-                      (pipelineLog claimedState, [attemptStarted agentName (inputClaim input)])
-                  pure (claimedState {pipelineLog = stored, pipelineSession = session}, Right input)
+    start (initial, input) = case mode of
+      NewAttempt -> do
+        accepted <- runK (commit (turnBackend agents)) (pipelineSession initial, inputPrompt input)
+        case accepted of
+          Left err -> pure (initial, Left (TurnRefused err))
+          Right session -> do
+            (stored, ()) <-
+              runK
+                (step (turnPublish agents))
+                (pipelineLog initial, [attemptStarted (inputName input) (inputClaim input)])
+            pure (initial {pipelineLog = stored, pipelineSession = session}, Right input)
+      RecoverAttempt -> do
+        accepted <- runK (commit (turnBackend agents)) (pipelineSession initial, inputPrompt input)
+        case accepted of
+          Left err -> pure (initial, Left (TurnRefused err))
+          Right session -> pure (initial {pipelineSession = session}, Right input)
 
     emitTurn (state, Left err) = pure ((state, Left err), Left err)
     emitTurn (state, Right input) = do
@@ -164,35 +192,23 @@ turnChannel agents = Channel (K start) (K emitTurn)
 
     settle state input outcome = do
       _ <- runK (step (turnObserve agents)) ((), outcome)
-      let agentName = inputName input
-          settlement = classifySettlement (inputSession input) outcome
-          cleared = state {pipelineBus = clearAfterOutcome agentName outcome (pipelineBus state)}
-      case settlement of
-        SettlementCompleted -> finish cleared input settlement outcome
-        SettlementTerminal {} -> finish cleared input settlement outcome
-        _ -> pure (cleared, TurnResult outcome settlement Nothing)
-
-    finish state input settlement outcome = do
+      let settlement = classifySettlement (inputSession input) outcome
       (finished, (completed, extra)) <- runK (step (turnFinish agents)) (state, (outcome, settlement))
       let settled = finished {pipelineBus = settleBatch (inputName input) (inputCursor input) (pipelineBus finished)}
       (stored, ()) <- runK (step (turnPublish agents)) (pipelineLog settled, extra)
       pure (settled {pipelineLog = stored}, TurnResult outcome settlement completed)
 
+-- | Every observed outcome settles the batch's cursor and transaction. There
+-- is no retained claim or manual reconciliation state.
 settleBatch :: Text -> Natural -> BusState -> BusState
 settleBatch agentName cursor =
-  clearActiveBatch agentName
+  writeTransaction agentName cursor
     . writeCursor agentName cursor
-    . writeTransaction agentName cursor
-
-clearAfterOutcome :: Text -> BackendOutcome -> BusState -> BusState
-clearAfterOutcome agentName outcome bus = case outcome of
-  Ceiling {} -> bus
-  Exhausted {} -> bus
-  _ -> clearActiveBatch agentName bus
 
 classifySettlement :: BackendSession -> BackendOutcome -> Settlement
 classifySettlement sessionChoice = \case
   Completed _ -> SettlementCompleted
+  Detached why _ -> SettlementDetached why
   Cancelled _ -> SettlementCancelled
   Stale why _
     | sessionChoice == AutomaticSession -> SettlementRetry why
