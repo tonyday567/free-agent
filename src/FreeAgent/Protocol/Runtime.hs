@@ -45,6 +45,7 @@ module FreeAgent.Protocol.Runtime
     renderRuntimeError,
     runSeat,
     runRefreshedSeat,
+    runRefreshedSeatWithMeter,
   )
 where
 
@@ -592,13 +593,26 @@ drainNote context batch = Step $ K $ \(noteState, chunks) -> do
           pure (next, Nothing)
 
 runRefreshedSeat :: RuntimeAgents -> Either Text BusState -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
-runRefreshedSeat agents loaded rebootConfig seat backend agent = do
+runRefreshedSeat agents loaded rebootConfig seat backend agent =
+  runRefreshedSeatWithMeter
+    (fmap snd <$> readHermesUsage (rebootSessionFile rebootConfig))
+    agents
+    loaded
+    rebootConfig
+    seat
+    backend
+    agent
+
+-- | Refreshed seat with an explicit exact-token meter. The meter is the
+-- refresh token source; backend occupancy evidence is never substituted.
+runRefreshedSeatWithMeter :: IO (Either Text Int) -> RuntimeAgents -> Either Text BusState -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
+runRefreshedSeatWithMeter meter agents loaded rebootConfig seat backend agent = do
   root <- makeAbsolute (seatRoot seat)
   case loaded of
     Left why -> pure (Left (RuntimeLoadError why))
     Right initial -> supervise root initial initialRefreshState
   where
-    measure = actionAgent (const (fmap snd <$> readHermesUsage (rebootSessionFile rebootConfig)))
+    measure = actionAgent (const meter)
     mainAgent :: Agent (K IO) () () CompletedTurn
     mainAgent = actionAgent (const (runK (emit agent) ()))
     refreshAgent = refresh measure mainAgent

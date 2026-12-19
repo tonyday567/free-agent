@@ -5,18 +5,27 @@ module Axioma.Backend.Usage
   )
 where
 
+import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Control.Monad (when)
 import Data.Either (isLeft)
+import Data.Maybe (isJust)
 import Data.Text qualified as T
+import Data.Text.IO qualified as TIO
 import FreeAgent.Backend.Usage
-  ( UsageIdentity (..),
+  ( DshAttemptUsage (..),
+    UsageIdentity (..),
     UsageTotal (..),
+    latestDshPromptTokens,
+    parseDshSessionLog,
     promptTokensFromExport,
+    readDshSessionUsage,
     renderUsageIdentity,
     usageIdentityFromFile,
     usageShares,
   )
+import System.Directory (createDirectoryIfMissing, removePathForcibly)
+import System.FilePath ((</>))
 
 usageTopic :: Verbosity -> IO [Bool]
 usageTopic verbosity = do
@@ -74,4 +83,58 @@ usageTopic verbosity = do
         checkV verbosity "failed runs are not metered as live sessions" $
           isLeft (usageIdentityFromFile (T.replace "\"failed\":false" "\"failed\":true" live))
       ]
-  pure (anchorChecks <> identityChecks)
+  when (verbosity == Axioms) $ putStrLn "DSH native exact-token meter"
+  let dshLog =
+        T.unlines
+          [ "{\"type\":\"session\",\"version\":4,\"id\":\"dsh-sid\",\"createdAt\":1,\"isSeeded\":false}",
+            "{\"type\":\"request/header\",\"seq\":10,\"data\":{\"header\":{\"config\":{\"provider\":\"deepseek-official\",\"model\":\"deepseek-v4-flash\"}}}}",
+            "{\"type\":\"assistant/message\",\"seq\":11,\"data\":{\"turn\":1,\"step\":1,\"usage\":{\"inputTokens\":100,\"outputTokens\":7,\"cacheReadTokens\":1000,\"cacheWriteTokens\":50}}}",
+            "{\"type\":\"assistant/attempt\",\"seq\":12,\"data\":{\"turn\":1,\"step\":2,\"stream\":[{\"type\":\"chunk\",\"chunk\":{\"type\":\"usage\",\"usage\":{\"inputTokens\":20,\"outputTokens\":1,\"cacheReadTokens\":500}}}]}}",
+            "{\"type\":\"assistant/message\",\"seq\":13,\"data\":{\"turn\":2,\"step\":1,\"usage\":{\"inputTokens\":10,\"outputTokens\":3,\"cacheReadTokens\":1200,\"reasoningTokens\":2}}}"
+          ]
+      parsedDsh = parseDshSessionLog dshLog
+      attemptPrompts = either (const []) (map dshAttemptPromptTokens) parsedDsh
+      latestDsh = either (const Nothing) latestDshPromptTokens parsedDsh
+      malformedUsage = T.replace "\"inputTokens\":10" "\"inputTokens\":-10" dshLog
+  exactChecks <-
+    sequence
+      [ checkV verbosity "DSH native log yields exact per-attempt prompt tokens (input + cache read/write)" $
+          attemptPrompts == [1150, 520, 1210] && latestDsh == Just 1210,
+        checkV verbosity "DSH native log retains attempt metadata and used stream usage sample" $
+          case parsedDsh of
+            Right [_, attempt, message] ->
+              dshAttemptTurn attempt == Just 1
+                && dshAttemptStep attempt == Just 2
+                && dshAttemptOutputTokens attempt == 1
+                && dshAttemptTurn message == Just 2
+                && dshAttemptSeq message == Just 13
+                && dshAttemptReasoningTokens message == Just 2
+            _ -> False,
+        checkV verbosity "malformed DSH usage fails closed" $ isLeft (parseDshSessionLog malformedUsage),
+        checkV verbosity "DSH log without exact assistant usage yields no meter" $
+          latestDshPromptTokens [] == Nothing && not (isJust (latestDshPromptTokens []))
+      ]
+  let acpOccupancyOnly = "{\"sessionUpdate\":\"usage_update\",\"used\":999999,\"size\":1000000}\n"
+      occupancyParsed = parseDshSessionLog acpOccupancyOnly
+  occupancyCheck <-
+    checkV verbosity "ACP usage_update occupancy frame never supplies the exact native refresh meter" $
+      case occupancyParsed of
+        Right attempts -> null attempts && latestDshPromptTokens attempts == Nothing
+        Left _ -> False
+  dshRoot <- tempRoot "free-agent-dsh-usage"
+  let sessionFile = dshRoot </> "seat.sid"
+      sessionDir = dshRoot </> "sessions" </> "--workspace--" </> "dsh-sid"
+  createDirectoryIfMissing True sessionDir
+  TIO.writeFile sessionFile "dsh-sid\n"
+  TIO.writeFile (sessionDir </> "session.v4.jsonl") dshLog
+  meterResult <- readDshSessionUsage dshRoot sessionFile
+  missingMeter <- readDshSessionUsage dshRoot (dshRoot </> "missing.sid")
+  meterChecks <-
+    sequence
+      [ checkV verbosity "DSH session id resolves native log and returns exact latest prompt tokens" $
+          meterResult == Right ("dsh-sid", 1210),
+        checkV verbosity "missing DSH session evidence fails closed rather than falling back to occupancy" $
+          isLeft missingMeter
+      ]
+  removePathForcibly dshRoot
+  pure (anchorChecks <> identityChecks <> exactChecks <> [occupancyCheck] <> meterChecks)

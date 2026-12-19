@@ -11,7 +11,11 @@ module FreeAgent.Protocol.Refresh
     refresh,
     rebootHandoff,
     preserveForRefresh,
+    standardDshPolicy,
     standardCodePolicy,
+    standardCodePolicyWith,
+    defaultRefreshSoftTokens,
+    defaultRefreshAllowedTokens,
   )
 where
 
@@ -70,6 +74,13 @@ refresh measure mainAgent =
           case measured of
             Left err -> pure (Just (Left err), Nothing, RefreshUsageUnavailable err)
             Right tokens
+              | policyAllowedTokens policy < policyTokens policy ->
+                  let err =
+                        "refresh policy allowed_tokens "
+                          <> T.pack (show (policyAllowedTokens policy))
+                          <> " is below soft tokens "
+                          <> T.pack (show (policyTokens policy))
+                   in pure (Just (Left err), Nothing, RefreshUsageUnavailable err)
               | policyTokens policy <= tokens -> do
                   let request = RefreshRequest at tokens policy
                   pure (Just (Right tokens), Just request, RefreshRequested request)
@@ -117,12 +128,30 @@ preserveForRefresh bus name sessionFile request = do
         "The initial prompt is unchanged. Resume from current bus posts and cards."
       ]
 
+-- | Working groove (soft) and allowed ceiling for refresh policies.
+defaultRefreshSoftTokens :: Int
+defaultRefreshSoftTokens = 250000
+
+defaultRefreshAllowedTokens :: Int
+defaultRefreshAllowedTokens = 400000
+
+-- | Standard code-refresh policy for a soft threshold, allowing a successful
+-- session up to the card's 400k ceiling unless the soft threshold is larger.
 standardCodePolicy :: Int -> RefreshPolicy
-standardCodePolicy tokens =
+standardCodePolicy tokens = standardCodePolicyWith tokens (max tokens defaultRefreshAllowedTokens)
+
+-- | Explicit soft and allowed thresholds with the standard reboot prompts.
+standardCodePolicyWith :: Int -> Int -> RefreshPolicy
+standardCodePolicyWith tokens allowed =
   RefreshPolicy
     { policyTokens = tokens,
+      policyAllowedTokens = allowed,
       policyPreReboot =
         Just "Leave yourself a concise note for your fresh session: current intent, state, and next action. We are rebooting.",
       policyPostReboot =
         Just "Read and follow readme.md. You left yourself a reboot note below; use it with the current bus posts and cards."
     }
+
+-- | Card decision defaults: 250k working groove, 400k allowed.
+standardDshPolicy :: RefreshPolicy
+standardDshPolicy = standardCodePolicyWith defaultRefreshSoftTokens defaultRefreshAllowedTokens

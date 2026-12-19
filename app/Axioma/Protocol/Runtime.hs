@@ -113,8 +113,8 @@ runtimeTopic verbosity = do
   let conversion = busConversion "seat" [0, 1, 0]
       firstPost = Post ["alice"] ["seat"] 0 [] "one" :: BusPost
       secondPost = Post ["bob", "carol"] ["seat", "alice"] 1 [0] "two" :: BusPost
-      channels = [ReplyOutput, ThoughtOutput, DeltaOutput, UsageOutput, StdoutOutput, StderrOutput, RawOutput]
-      topics = ["reply", "thought", "delta", "usage", "stdout", "stderr", "raw"]
+      channels = [ReplyOutput, ThoughtOutput, ToolOutput, DeltaOutput, UsageOutput, StdoutOutput, StderrOutput, RawOutput]
+      topics = ["reply", "thought", "tool", "delta", "usage", "stdout", "stderr", "raw"]
       evidence = BackendEvidence Nothing Nothing "" Nothing Nothing Nothing
       outcome = Completed evidence
       rawWitness = "quote \" slash \\ newline\nλ {\"json\":true}\n"
@@ -513,7 +513,7 @@ runtimeTopic verbosity = do
           (K (\(_, _) -> pure "unused prompt"))
           ( K $ \() -> do
               ended <- getCurrentTime
-              pure (StopAfter (RefreshRequest ended 0 (RefreshPolicy 0 Nothing Nothing)), [])
+              pure (StopAfter (RefreshRequest ended 0 (RefreshPolicy 0 0 Nothing Nothing)), [])
           )
       restartBus = defaultBusState {busCursors = Map.singleton "seat" 0}
   _ <- timeout 5_000_000 (runSeat restartAgents (Right restartBus) restartSeat restartBackend restartAgent)

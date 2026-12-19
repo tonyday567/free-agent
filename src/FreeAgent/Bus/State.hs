@@ -57,7 +57,12 @@ import System.FilePath ((<.>), (</>))
 import System.Posix.Types (CPid)
 
 data RefreshPolicy = RefreshPolicy
-  { policyTokens :: Int,
+  { -- | Soft working-groove threshold: a completed turn at or above this
+    -- raises a refresh request.
+    policyTokens :: Int,
+    -- | Allowed ceiling: the maximum latest-prompt token size a successful
+    -- session may reach before refresh is expected; must be >= soft.
+    policyAllowedTokens :: Int,
     policyPreReboot :: Maybe Text,
     policyPostReboot :: Maybe Text
   }
@@ -304,6 +309,7 @@ encodeRefreshPolicy :: RefreshPolicy -> Json
 encodeRefreshPolicy policy =
   JObject
     [ ("tokens", JNumber (fromIntegral (policyTokens policy))),
+      ("allowed_tokens", JNumber (fromIntegral (policyAllowedTokens policy))),
       ("pre_reboot", encodeNullableText (policyPreReboot policy)),
       ("post_reboot", encodeNullableText (policyPostReboot policy))
     ]
@@ -352,9 +358,12 @@ decodeRefreshPolicy :: Json -> Either Text RefreshPolicy
 decodeRefreshPolicy json = do
   fields <- object "refresh policy" json
   tokens <- field "tokens" fields >>= refreshTokens
+  allowed <- case lookup "allowed_tokens" fields of
+    Nothing -> Right tokens
+    Just value -> refreshTokens value
   pre <- field "pre_reboot" fields >>= decodeNullableText
   post <- field "post_reboot" fields >>= decodeNullableText
-  pure (RefreshPolicy tokens pre post)
+  pure (RefreshPolicy tokens allowed pre post)
 
 refreshTokens :: Json -> Either Text Int
 refreshTokens (JNumber value) = case toBoundedInteger value of

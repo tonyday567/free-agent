@@ -101,6 +101,7 @@ outputTopic :: OutputChannel -> Text
 outputTopic = \case
   ReplyOutput -> "reply"
   ThoughtOutput -> "thought"
+  ToolOutput -> "tool"
   DeltaOutput -> "delta"
   UsageOutput -> "usage"
   StdoutOutput -> "stdout"

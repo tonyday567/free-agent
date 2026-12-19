@@ -37,6 +37,8 @@ module FreeAgent.Backend
     kimiBackend,
     dshBackend,
     dshAcpBackend,
+    dshAcpBackendWith,
+    dshAcpBackendFromConfig,
     commandBackend,
     processBackend,
     directHttpBackend,
@@ -68,7 +70,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
-import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpEmission (..), AcpPhase (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpCancel, acpInitialize, acpNewSession, acpResumeSession, classifyFrame, closeAcp, defaultAcpConfig, dshBody, frameUpdate, jsonToInt, openAcp, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult)
+import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpSelection (..), AcpSessionInfo (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpApplySelection, acpCancel, acpCloseSession, acpConfigOptionsFromResponse, acpInitialize, acpNewSessionInfo, acpResumeSession, classifyFrame, closeAcp, defaultAcpConfig, dshAcpProfile, dshBody, emptyAcpSelection, frameUpdate, jsonToInt, openAcp, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult)
 import FreeAgent.Backend.Cli (Cli (..), StderrPolicy (..), cliCeiling, cliDetached, cliExhausted, cliInterrupted, cliScrub, cliStale, dshCli, hermesCli, kimiCli)
 import FreeAgent.Backend.Gateway (GatewayClient (..), GatewayConfig (..), openGateway, parseSseFrame)
 import FreeAgent.Backend.StdPorts (frameAgent, sseMarks)
@@ -147,6 +149,7 @@ data BackendOutput = BackendOutput
 data OutputChannel
   = ReplyOutput
   | ThoughtOutput
+  | ToolOutput
   | DeltaOutput
   | UsageOutput
   | StdoutOutput
@@ -251,6 +254,12 @@ dshBackend card basePatch modelPatch sessionFile =
 -- not replayed on resume.
 dshAcpBackend :: Maybe Text -> FilePath -> Maybe FilePath -> FilePath -> FilePath -> FilePath -> Backend
 dshAcpBackend card basePatch modelPatch workspace dshHome sessionFile =
+  dshAcpBackendWith emptyAcpSelection card basePatch modelPatch workspace dshHome sessionFile
+
+-- | Persistent dsh ACP with explicit per-session route\/model and reasoning
+-- selection applied and verified before any prompt is sent.
+dshAcpBackendWith :: AcpSelection -> Maybe Text -> FilePath -> Maybe FilePath -> FilePath -> FilePath -> FilePath -> Backend
+dshAcpBackendWith selection card basePatch modelPatch workspace dshHome sessionFile =
   DshAcp config 600_000_000 (fromMaybe "" card) sessionFile
   where
     config =
@@ -261,8 +270,14 @@ dshAcpBackend card basePatch modelPatch workspace dshHome sessionFile =
               <> maybe [] (\path -> ["--patch", path]) modelPatch,
           acpWorkDir = workspace,
           acpEnv = [("DSH_HOME", dshHome)],
-          acpTranscript = Just (sessionFile -<.> "acp.jsonl")
+          acpTranscript = Just (sessionFile -<.> "acp.jsonl"),
+          acpProfile = dshAcpProfile,
+          acpSelection = selection
         }
+
+-- | Persistent ACP session backend from an explicit configuration.
+dshAcpBackendFromConfig :: AcpConfig -> Int -> Text -> FilePath -> Backend
+dshAcpBackendFromConfig = DshAcp
 
 -- | A generic process recipe, kept separate from the named backend constructors.
 processBackend :: Cli -> Backend
@@ -373,8 +388,14 @@ capabilitiesFor backend = case backend of
       }
   DirectHttp {} -> BackendCapabilities DirectHttpBackend NoSessions OneShot False
   Gateway {} -> BackendCapabilities GatewayBackend ServerSessions IncrementalEvents False
-  Acp {} -> BackendCapabilities AcpBackend ServerSessions CollectedEvents False
-  DshAcp {} -> BackendCapabilities DshAcpBackend ServerSessions IncrementalEvents True
+  Acp cfg _ _ ->
+    if acpProfileIncremental (acpProfile cfg)
+      then BackendCapabilities DshAcpBackend ServerSessions IncrementalEvents True
+      else BackendCapabilities AcpBackend ServerSessions CollectedEvents False
+  DshAcp cfg _ _ _ ->
+    if acpProfileIncremental (acpProfile cfg)
+      then BackendCapabilities DshAcpBackend ServerSessions IncrementalEvents True
+      else BackendCapabilities DshAcpBackend ServerSessions CollectedEvents False
 
 -- | Open configured resources. Open failures become a closed session with one
 -- terminal event, so environment failure is observable through the same leg.
@@ -402,9 +423,9 @@ openBackend backend = case backend of
       Right client ->
         newSession (capabilitiesFor backend) (pure ()) (runGateway systemPrompt client) Nothing
   Acp cfg micros systemPrompt ->
-    openAcpBackend backend cfg micros systemPrompt Nothing False
+    openAcpBackend backend cfg micros systemPrompt Nothing (acpProfileIncremental (acpProfile cfg))
   DshAcp cfg micros systemPrompt sessionFile ->
-    openAcpBackend backend cfg micros systemPrompt (Just sessionFile) True
+    openAcpBackend backend cfg micros systemPrompt (Just sessionFile) (acpProfileIncremental (acpProfile cfg))
 
 openAcpBackend :: Backend -> AcpConfig -> Int -> Text -> Maybe FilePath -> Bool -> IO Session
 openAcpBackend backend cfg micros systemPrompt sessionFile cancellable = do
@@ -427,25 +448,45 @@ openAcpBackend backend cfg micros systemPrompt sessionFile cancellable = do
         Right (Left outcome) -> do
           closeAcp client
           failedSession (capabilitiesFor backend) outcome
-        Right (Right (sid, fresh)) -> do
-          persisted <-
-            case sessionFile of
-              Just path -> trySync (writeWirePostSession path sid)
-              Nothing -> pure (Right ())
-          case persisted of
-            Left err -> do
-              closeAcp client
-              failedSession (capabilitiesFor backend) (Unavailable err)
-            Right () -> do
-              cardState <-
-                if cancellable
-                  then Just <$> newIORef fresh
-                  else pure Nothing
-              newSession
-                (capabilitiesFor backend)
-                (closeAcp client)
-                (runAcp micros systemPrompt client sid cancellable cardState)
-                Nothing
+        Right (Right ((sid, configOptions), fresh)) -> do
+          let profile = acpProfile config
+              closeAcpSession =
+                do
+                  when (acpProfileCloseSession profile) $
+                    void (try @SomeException (acpCloseSession client (min micros 5_000_000) sid))
+                  catch (closeAcp client) (\(_ :: IOException) -> pure ())
+          selected <- trySync (acpApplySelection client micros sid configOptions)
+          let selectionFailed err = do
+                closeAcpSession
+                failedSession
+                  (capabilitiesFor backend)
+                  ( Failed
+                      ProtocolFailure
+                      ("ACP configuration selection failed: " <> err)
+                      emptyEvidence {evidenceSessionId = Just sid}
+                  )
+          case selected of
+            Left err -> selectionFailed err
+            Right (Left err) -> selectionFailed err
+            Right (Right _) -> do
+              persisted <-
+                case sessionFile of
+                  Just path -> trySync (writeWirePostSession path sid)
+                  Nothing -> pure (Right ())
+              case persisted of
+                Left err -> do
+                  closeAcpSession
+                  failedSession (capabilitiesFor backend) (Unavailable err)
+                Right () -> do
+                  cardState <-
+                    if cancellable
+                      then Just <$> newIORef fresh
+                      else pure Nothing
+                  newSession
+                    (capabilitiesFor backend)
+                    closeAcpSession
+                    (runAcp micros systemPrompt client sid cancellable cardState)
+                    Nothing
 
 failedSession :: BackendCapabilities -> BackendOutcome -> IO Session
 failedSession caps outcome = do
@@ -853,7 +894,7 @@ textAt path value = go path value
 
 -- ACP -----------------------------------------------------------------------
 
-openAcpSession :: AcpClient -> Int -> FilePath -> IO (Either BackendOutcome SessionId)
+openAcpSession :: AcpClient -> Int -> FilePath -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
 openAcpSession client micros cwd = do
   (response, messages) <- acpInitialize client micros
   case response of
@@ -862,10 +903,10 @@ openAcpSession client micros cwd = do
       | Just err <- jsonField "error" value ->
           pure (Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) (acpEvidence Nothing messages Nothing [])))
       | otherwise -> do
-          (session, newMessages) <- acpNewSession client micros cwd
+          (info, newMessages) <- acpNewSessionInfo client micros cwd
           let allMessages = messages <> newMessages
-          pure $ case session of
-            Just sid -> Right sid
+          pure $ case info of
+            Just sessionInfo -> Right (acpSessionInfoId sessionInfo, acpSessionInfoConfig sessionInfo)
             Nothing
               | not (any (isResponse . classifyFrame) newMessages) ->
                   Left (Failed TimeoutFailure "ACP session/new timed out" (acpEvidence Nothing allMessages Nothing []))
@@ -875,7 +916,7 @@ openAcpSession client micros cwd = do
     isResponse (Just (Response _ _)) = True
     isResponse _ = False
 
-resumeAcpSession :: AcpClient -> Int -> FilePath -> SessionId -> IO (Either BackendOutcome SessionId)
+resumeAcpSession :: AcpClient -> Int -> FilePath -> SessionId -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
 resumeAcpSession client micros cwd sid = do
   (response, messages) <- acpInitialize client micros
   case response of
@@ -892,7 +933,7 @@ resumeAcpSession client micros cwd sid = do
             Just value'
               | Just err <- jsonField "error" value' ->
                   Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) evidence)
-              | otherwise -> Right sid
+              | otherwise -> Right (sid, acpConfigOptionsFromResponse value')
 
 runAcp :: Int -> Text -> AcpClient -> SessionId -> Bool -> Maybe (IORef Bool) -> SessionState -> Active -> BackendRequest -> IO BackendOutcome
 runAcp micros systemPrompt client sid cancellable cardState state turn request = do
@@ -923,6 +964,10 @@ runAcp micros systemPrompt client sid cancellable cardState state turn request =
                 unless cancellable $ do
                   emitText state ReplyOutput (prReply collected)
                   emitText state ThoughtOutput (prThoughts collected)
+                  forM_ (prUpdates collected) $ \case
+                    ToolCall json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
+                    ToolCallUpdate json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
+                    _ -> pure ()
                   forM_ [json | UsageUpdate json <- prUpdates collected] $ \json ->
                     emitText state UsageOutput (TE.decodeUtf8 (encodeJson json))
                 pure (response, collected)
@@ -969,6 +1014,8 @@ emitAcpUpdate :: SessionState -> Update -> IO ()
 emitAcpUpdate state update = case update of
   AgentMessageChunk text -> emitText state ReplyOutput text
   AgentThoughtChunk text -> emitText state ThoughtOutput text
+  ToolCall json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
+  ToolCallUpdate json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
   UsageUpdate json -> emitText state UsageOutput (TE.decodeUtf8 (encodeJson json))
   _ -> pure ()
 

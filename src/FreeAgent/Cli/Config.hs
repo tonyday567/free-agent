@@ -95,7 +95,10 @@ data DshAcpConfig = DshAcpConfig
     dacDshPatch :: FilePath,
     dacDshModelPatch :: Maybe FilePath,
     dacDshHome :: FilePath,
-    dacWorkspace :: FilePath
+    dacWorkspace :: FilePath,
+    dacProvider :: Maybe Text,
+    dacModel :: Maybe Text,
+    dacReasoning :: Maybe Text
   }
   deriving (Show)
 
@@ -266,7 +269,18 @@ parseDshAcpConfig =
     <*> optional dshModelPatchOpt
     <*> dshHomeOpt
     <*> workspaceOpt
+    <*> providerOpt
+    <*> modelOpt
+    <*> dshReasoningOpt
   where
+    dshReasoningOpt =
+      optional $
+        option
+          (T.pack <$> str)
+          ( long "reasoning"
+              <> metavar "LEVEL"
+              <> help "Reasoning effort advertised by the DSH session (for example off|low|high|max)"
+          )
     dshPatchOpt =
       strOption
         ( long "dsh-patch"

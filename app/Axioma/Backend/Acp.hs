@@ -10,18 +10,42 @@ import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
-import Circuit.Parser.Json (Json (..), decodeJson)
+import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Monad (when)
 import Data.IORef (newIORef)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text qualified as T
-import Data.Text.Encoding (encodeUtf8)
+import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Text.IO qualified as TIO
-import FreeAgent.Backend.Acp (AcpClient (..), AcpConfig (..), AcpEmission (..), AcpPhase (..), DshAct (..), DshChannel (..), PromptResult (..), Update (..), acpInitialize, acpNewSession, acpPrompt, closeAcp, defaultAcpConfig, dshBody, frameUpdate, jsonToInt, promptResult)
+import FreeAgent.Backend
+  ( BackendCapabilities (..),
+    BackendContextUsage (..),
+    BackendEvent (..),
+    BackendEvidence (..),
+    BackendKind (..),
+    BackendOutcome (..),
+    BackendOutput (..),
+    EventDelivery (..),
+    FailureKind (..),
+    OutputChannel (..),
+    SendError (..),
+    SessionSupport (..),
+    cancelSession,
+    closeSession,
+    defaultRequest,
+    dshAcpBackendFromConfig,
+    nextEvent,
+    openBackend,
+    sendSession,
+    sessionCapabilities,
+    sessionStartupFailure,
+  )
+import FreeAgent.Backend.Acp (AcpClient (..), AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpRoute (..), AcpSelection (..), AcpSessionInfo (..), AcpSettlement (..), DshAct (..), DshChannel (..), PromptResult (..), Update (..), acpAdvertisedRoute, acpApplySelection, acpCloseSession, acpInitialize, acpNewSession, acpNewSessionInfo, acpPrompt, acpResumeSessionInfo, closeAcp, defaultAcpConfig, dshAcpProfile, dshBody, frameUpdate, jsonToInt, kimiAcpProfile, promptResult)
 import FreeAgent.Backend.Activity
 import FreeAgent.Backend.StdPorts (DoubleStep (..), scriptedDouble)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
+import System.Timeout (timeout)
 
 acpTopic :: Verbosity -> IO [Bool]
 acpTopic verbosity = do
@@ -56,7 +80,8 @@ acpTopic verbosity = do
     pure [sessionCheck, replyCheck]
 
   bodyChecks <- acpBodyWitness verbosity
-  pure (protocolChecks <> bodyChecks)
+  dshChecks <- dshProtocolWitnesses verbosity
+  pure (protocolChecks <> bodyChecks <> dshChecks)
 
 acpBodyWitness :: Verbosity -> IO [Bool]
 acpBodyWitness verbosity = do
@@ -205,3 +230,679 @@ acpBodyWitness verbosity = do
         && not busExists
   removePathForcibly root
   pure (concat [[constructionCheck, cancelCheck, promptCheck], emissionChecks, [terminalCheck, reuseCheck, laterCommitCheck, laterSettledCheck, localCheck]])
+
+-- ---------------------------------------------------------------------------
+-- DSH protocol contract witnesses
+-- ---------------------------------------------------------------------------
+
+acpRidOf :: T.Text -> Maybe Int
+acpRidOf line = case decodeJson (encodeUtf8 line) of
+  Right (JObject fields) -> lookup "id" fields >>= jsonToInt
+  _ -> Nothing
+
+acpResponse :: Maybe Int -> T.Text -> T.Text
+acpResponse Nothing _ = ""
+acpResponse (Just rid) body =
+  "{\"jsonrpc\":\"2.0\",\"id\":" <> T.pack (show rid) <> ",\"result\":" <> body <> "}"
+
+jsonText :: T.Text -> T.Text
+jsonText = decodeUtf8 . encodeJson . JString
+
+configOptionsArray :: T.Text -> T.Text -> T.Text
+configOptionsArray currentModel currentReasoning =
+  "["
+    <> "{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":"
+    <> jsonText currentModel
+    <> ",\"options\":[{\"group\":\"ollama\",\"name\":\"Ollama\",\"options\":[{\"value\":"
+    <> jsonText "[\"ollama\",\"gemma4-house\"]"
+    <> ",\"name\":\"gemma4\"}]},{\"group\":\"deepseek-official\",\"name\":\"DeepSeek\",\"options\":[{\"value\":"
+    <> jsonText "[\"deepseek-official\",\"deepseek-v4-flash\"]"
+    <> ",\"name\":\"flash\"}]}]},{\"id\":\"reasoning_effort\",\"name\":\"Reasoning effort\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":"
+    <> jsonText currentReasoning
+    <> ",\"options\":[{\"value\":\"off\",\"name\":\"Off\"},{\"value\":\"high\",\"name\":\"High\"},{\"value\":\"max\",\"name\":\"Max\"}]}]"
+
+dshInitOut :: T.Text -> T.Text
+dshInitOut line =
+  acpResponse
+    (acpRidOf line)
+    "{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"close\":{},\"list\":{},\"resume\":{}}},\"serverInfo\":{\"name\":\"fake-dsh\",\"version\":\"0\"}}"
+
+dshNewOut :: T.Text -> T.Text -> T.Text -> T.Text -> T.Text
+dshNewOut sid modelValue reasoning line =
+  acpResponse
+    (acpRidOf line)
+    ("{\"sessionId\":" <> jsonText sid <> ",\"configOptions\":" <> configOptionsArray modelValue reasoning <> "}")
+
+dshResumeOut :: T.Text -> T.Text -> T.Text -> T.Text
+dshResumeOut modelValue reasoning line =
+  acpResponse (acpRidOf line) ("{\"configOptions\":" <> configOptionsArray modelValue reasoning <> "}")
+
+dshSetOut :: T.Text -> T.Text -> T.Text -> T.Text
+dshSetOut modelValue reasoning line =
+  acpResponse (acpRidOf line) ("{\"configOptions\":" <> configOptionsArray modelValue reasoning <> "}")
+
+dshCloseOut :: T.Text -> T.Text
+dshCloseOut line = acpResponse (acpRidOf line) "{}"
+
+readRawFrames :: FilePath -> IO [T.Text]
+readRawFrames path = do
+  content <- TIO.readFile path
+  pure
+    [ raw
+    | line <- T.lines content,
+      Right (JObject fields) <- [decodeJson (encodeUtf8 line)],
+      Just (JString raw) <- [lookup "raw" fields]
+    ]
+
+dshNote :: T.Text -> T.Text
+dshNote body = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":" <> body <> "}}"
+
+chunkUpdate :: T.Text -> T.Text -> T.Text
+chunkUpdate kind text =
+  "{\"sessionUpdate\":" <> jsonText kind <> ",\"content\":{\"type\":\"text\",\"text\":" <> jsonText text <> "}}"
+
+toolCallBody :: T.Text
+toolCallBody = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-1\",\"title\":\"bash\",\"kind\":\"other\",\"status\":\"in_progress\",\"rawInput\":{\"command\":\"pwd\"}}"
+
+toolUpdateBody :: T.Text
+toolUpdateBody = "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call-1\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"/tmp\"}}]}"
+
+usageBody :: T.Text
+usageBody = "{\"sessionUpdate\":\"usage_update\",\"used\":999999,\"size\":1000000}"
+
+dshProtocolWitnesses :: Verbosity -> IO [Bool]
+dshProtocolWitnesses verbosity = do
+  configChecks <- dshConfigWitness verbosity
+  lifecycleChecks <- dshLifecycleWitness verbosity
+  settlementChecks <- dshSettlementWitness verbosity
+  cancelChecks <- dshCancelWitness verbosity
+  backendChecks <- dshBackendWitness verbosity
+  pure (configChecks <> lifecycleChecks <> settlementChecks <> cancelChecks <> backendChecks)
+
+dshConfigWitness :: Verbosity -> IO [Bool]
+dshConfigWitness verbosity = do
+  when (verbosity == Axioms) $ putStrLn "ACP DSH advertised config and explicit selection"
+  root <- tempRoot "free-agent-acp-dsh-config"
+  let modelFlash = "[\"deepseek-official\",\"deepseek-v4-flash\"]"
+      modelOllama = "[\"ollama\",\"gemma4-house\"]"
+      transcript = root </> "config.jsonl"
+  pp <-
+    scriptedDouble
+      [ Reply dshInitOut,
+        Reply (dshNewOut "dsh-session" modelFlash "high"),
+        Reply (dshSetOut modelOllama "high"),
+        Reply (dshSetOut modelOllama "max")
+      ]
+  nref <- newIORef 1
+  let selection = AcpSelection (Just "ollama") (Just "gemma4-house") (Just "max")
+      client = AcpClient pp (defaultAcpConfig {acpTranscript = Just transcript, acpProfile = dshAcpProfile, acpSelection = selection}) nref
+  _ <- acpInitialize client 1_000_000
+  (minfo, _) <- acpNewSessionInfo client 1_000_000 "."
+  let config = maybe [] acpSessionInfoConfig minfo
+      optionTextValues option = mapMaybe (\case JString value -> Just value; _ -> Nothing) (acpOptionValues option)
+      modelOptions = concatMap optionTextValues (filter ((== "model") . acpOptionId) config)
+      reasoningOption = filter ((== "reasoning_effort") . acpOptionId) config
+      reasoningValues = concatMap optionTextValues reasoningOption
+  selected <- acpApplySelection client 1_000_000 "dsh-session" config
+  frames <- readRawFrames transcript
+  let initFrame = fromMaybe "" (findFrame "initialize" frames)
+      selectedModelFrame = any (\frame -> "session/set_config_option" `T.isInfixOf` frame && "\"configId\":\"model\"" `T.isInfixOf` frame) frames
+      selectedReasoningFrame = any (\frame -> "session/set_config_option" `T.isInfixOf` frame && "\"configId\":\"reasoning_effort\"" `T.isInfixOf` frame) frames
+      profileCheck =
+        acpProfileSettlement dshAcpProfile == AcpOrdered
+          && acpProfileSettlement kimiAcpProfile == AcpDrain 500_000
+          && acpProfileReverseFs kimiAcpProfile
+          && acpProfilePermissionFallback kimiAcpProfile
+          && not (acpProfileReverseFs dshAcpProfile)
+          && not (acpProfilePermissionFallback dshAcpProfile)
+      advertisedCheck = case minfo of
+        Just info ->
+          acpSessionInfoId info == "dsh-session"
+            && acpAdvertisedRoute config == Just (AcpRoute "deepseek-official" "deepseek-v4-flash")
+            && modelOllama `elem` modelOptions
+            && modelFlash `elem` modelOptions
+            && all (`elem` reasoningValues) ["off", "high", "max"]
+            && "\"readTextFile\":false" `T.isInfixOf` initFrame
+            && "\"writeTextFile\":false" `T.isInfixOf` initFrame
+        Nothing -> False
+      selectionCheck = case selected of
+        Right finalConfig ->
+          acpAdvertisedRoute finalConfig == Just (AcpRoute "ollama" "gemma4-house")
+            && any (\option -> acpOptionId option == "reasoning_effort" && acpOptionCurrent option == Just (JString "max")) finalConfig
+            && selectedModelFrame
+            && selectedReasoningFrame
+            && not (any ("session/prompt" `T.isInfixOf`) frames)
+        Left _ -> False
+  mismatchRoot <- tempRoot "free-agent-acp-dsh-mismatch"
+  let mismatchTranscript = mismatchRoot </> "mismatch.jsonl"
+  ppMismatch <- scriptedDouble [Reply dshInitOut, Reply (dshNewOut "dsh-session" modelFlash "high")]
+  nrefMismatch <- newIORef 1
+  let mismatchSelection = AcpSelection (Just "ollama") (Just "unknown-model") Nothing
+      mismatchClient = AcpClient ppMismatch (defaultAcpConfig {acpTranscript = Just mismatchTranscript, acpProfile = dshAcpProfile, acpSelection = mismatchSelection}) nrefMismatch
+  _ <- acpInitialize mismatchClient 1_000_000
+  (mismatchInfo, _) <- acpNewSessionInfo mismatchClient 1_000_000 "."
+  mismatchResult <- acpApplySelection mismatchClient 1_000_000 "dsh-session" (maybe [] acpSessionInfoConfig mismatchInfo)
+  mismatchFrames <- readRawFrames mismatchTranscript
+  let mismatchCheck = case mismatchResult of
+        Left err -> "select" `T.isInfixOf` err || "advertised" `T.isInfixOf` err
+        Right _ -> False
+      mismatchFramesCheck =
+        not (any ("session/set_config_option" `T.isInfixOf`) mismatchFrames)
+          && not (any ("session/prompt" `T.isInfixOf`) mismatchFrames)
+  incompleteRoot <- tempRoot "free-agent-acp-dsh-incomplete"
+  ppIncomplete <- scriptedDouble [Reply dshInitOut, Reply (dshNewOut "dsh-session" modelFlash "high")]
+  nrefIncomplete <- newIORef 1
+  let incompleteClient = AcpClient ppIncomplete (defaultAcpConfig {acpProfile = dshAcpProfile, acpSelection = AcpSelection (Just "ollama") Nothing Nothing}) nrefIncomplete
+  _ <- acpInitialize incompleteClient 1_000_000
+  (incompleteInfo, _) <- acpNewSessionInfo incompleteClient 1_000_000 "."
+  incompleteResult <- acpApplySelection incompleteClient 1_000_000 "dsh-session" (maybe [] acpSessionInfoConfig incompleteInfo)
+  let incompleteCheck = case incompleteResult of
+        Left err -> "requires both provider and model" `T.isInfixOf` err
+        Right _ -> False
+  kimiRoot <- tempRoot "free-agent-acp-kimi-profile"
+  let kimiTranscript = kimiRoot </> "kimi.jsonl"
+  ppKimi <- scriptedDouble [Reply dshInitOut]
+  nrefKimi <- newIORef 1
+  let kimiClient = AcpClient ppKimi (defaultAcpConfig {acpTranscript = Just kimiTranscript}) nrefKimi
+  _ <- acpInitialize kimiClient 1_000_000
+  kimiFrames <- readRawFrames kimiTranscript
+  let kimiInitFrame = fromMaybe "" (findFrame "initialize" kimiFrames)
+      kimiProfileCheck =
+        "\"readTextFile\":true" `T.isInfixOf` kimiInitFrame
+          && "\"writeTextFile\":true" `T.isInfixOf` kimiInitFrame
+  checks <-
+    sequence
+      [ checkV verbosity "DSH advertised config exposes model and reasoning options without Kimi client-fs capabilities" advertisedCheck,
+        checkV verbosity "explicit DSH route and reasoning selection are applied and verified before prompting" selectionCheck,
+        checkV verbosity "DSH selection mismatch is rejected before prompting with no set-config or prompt frame" (mismatchCheck && mismatchFramesCheck),
+        checkV verbosity "incomplete explicit route selection is rejected before prompting" incompleteCheck,
+        checkV verbosity "profile records keep Kimi reverse-fs, permission, and 500ms drain quirks apart from DSH ordered settlement" profileCheck,
+        checkV verbosity "Kimi profile still advertises client filesystem capabilities" kimiProfileCheck
+      ]
+  removePathForcibly root
+  removePathForcibly mismatchRoot
+  removePathForcibly incompleteRoot
+  removePathForcibly kimiRoot
+  pure checks
+  where
+    findFrame needle = go
+      where
+        go [] = Nothing
+        go (frame : rest)
+          | needle `T.isInfixOf` frame = Just frame
+          | otherwise = go rest
+
+dshLifecycleWitness :: Verbosity -> IO [Bool]
+dshLifecycleWitness verbosity = do
+  when (verbosity == Axioms) $ putStrLn "ACP DSH fresh, resume, and close sessions"
+  root <- tempRoot "free-agent-acp-dsh-lifecycle"
+  let transcript = root </> "lifecycle.jsonl"
+      modelFlash = "[\"deepseek-official\",\"deepseek-v4-flash\"]"
+      modelOllama = "[\"ollama\",\"gemma4-house\"]"
+  pp <-
+    scriptedDouble
+      [ Reply dshInitOut,
+        Reply (dshNewOut "fresh-session" modelFlash "high"),
+        Reply (dshResumeOut modelOllama "max"),
+        Reply dshCloseOut
+      ]
+  nref <- newIORef 1
+  let client = AcpClient pp (defaultAcpConfig {acpTranscript = Just transcript, acpProfile = dshAcpProfile}) nref
+  _ <- acpInitialize client 1_000_000
+  (freshInfo, _) <- acpNewSessionInfo client 1_000_000 "."
+  (resumedInfo, _) <- acpResumeSessionInfo client 1_000_000 "persisted-session" "."
+  (closed, _) <- acpCloseSession client 1_000_000 "persisted-session"
+  frames <- readRawFrames transcript
+  let freshCheck = case freshInfo of
+        Just info ->
+          acpSessionInfoId info == "fresh-session"
+            && acpAdvertisedRoute (acpSessionInfoConfig info) == Just (AcpRoute "deepseek-official" "deepseek-v4-flash")
+        Nothing -> False
+      resumeCheck = case resumedInfo of
+        Just info ->
+          acpSessionInfoId info == "persisted-session"
+            && acpAdvertisedRoute (acpSessionInfoConfig info) == Just (AcpRoute "ollama" "gemma4-house")
+        Nothing -> False
+      closeCheck = case closed of
+        Just response -> resultOfJson response == Just (JObject [])
+        Nothing -> False
+      framesCheck =
+        any (\frame -> "session/new" `T.isInfixOf` frame && "\"mcpServers\":[]" `T.isInfixOf` frame) frames
+          && any (\frame -> "session/resume" `T.isInfixOf` frame && "persisted-session" `T.isInfixOf` frame) frames
+          && any (\frame -> "session/close" `T.isInfixOf` frame && "persisted-session" `T.isInfixOf` frame) frames
+  checks <-
+    sequence
+      [ checkV verbosity "fresh session yields its id and advertised configuration" freshCheck,
+        checkV verbosity "resume restores the requested session id and advertised configuration" resumeCheck,
+        checkV verbosity "explicit session close receives an empty result" closeCheck,
+        checkV verbosity "fresh, resume, and close requests carry their session arguments" framesCheck
+      ]
+  removePathForcibly root
+  pure checks
+  where
+    resultOfJson response = lookup "result" (unwrap response)
+    unwrap (JObject fields) = fields
+    unwrap _ = []
+
+dshSettlementWitness :: Verbosity -> IO [Bool]
+dshSettlementWitness verbosity = do
+  when (verbosity == Axioms) $ putStrLn "ACP DSH ordered settlement without Kimi drain"
+  root <- tempRoot "free-agent-acp-dsh-settlement"
+  let transcript = root </> "settlement.jsonl"
+      thoughtNote = dshNote (chunkUpdate "agent_thought_chunk" "ordered thought")
+      toolCallNote = dshNote toolCallBody
+      replyNote = dshNote (chunkUpdate "agent_message_chunk" "ordered reply")
+      toolUpdateNote = dshNote toolUpdateBody
+      usageNote = dshNote usageBody
+      responseLine line = acpResponse (acpRidOf line) "{\"stopReason\":\"end_turn\"}"
+  pp <-
+    scriptedDouble
+      [ ReplyMany (\line -> [thoughtNote, toolCallNote, replyNote, toolUpdateNote, usageNote, responseLine line]),
+        Quiet
+      ]
+  nref <- newIORef 1
+  let client = AcpClient pp (defaultAcpConfig {acpTranscript = Just transcript, acpProfile = dshAcpProfile}) nref
+      channel0 = DshChannel client "dsh-session" AcpDone []
+      (_, Channel commitBody emitBody) = dshBody (pure channel0) 2_000_000 (pure ())
+      collect channel frames = do
+        (next, emission) <- runK emitBody channel
+        case emission of
+          AcpProtocol raw -> collect next (frames <> [raw])
+          AcpPromptDone response messages -> pure (next, response, messages, frames)
+  seeded <- runK commitBody (channel0, Prompt "ordered")
+  collected <- timeout 3_000_000 (collect seeded [])
+  let frames = maybe [] (\(_, _, _, fs) -> fs) collected
+      terminal = do
+        (finalChannel, response, messages, _) <- collected
+        pure (finalChannel, response, promptResult response messages)
+      updates = mapMaybe frameUpdate frames
+      orderedUpdates = case updates of
+        [AgentThoughtChunk "ordered thought", ToolCall _, AgentMessageChunk "ordered reply", ToolCallUpdate _, UsageUpdate _] -> True
+        _ -> False
+  checks <-
+    sequence
+      [ checkV verbosity "DSH ordered settlement emits thought, tool, reply, tool-update, usage before the terminal response" $
+          length frames == 5 && orderedUpdates,
+        checkV verbosity "DSH settles directly on the correlated response without a draining phase" $
+          case terminal of
+            Just (finalChannel, _, result) ->
+              (case dshPhase finalChannel of AcpDone -> True; _ -> False)
+                && prReply result == "ordered reply"
+                && prThoughts result == "ordered thought"
+                && prStopReason result == Just "end_turn"
+                && length (prUpdates result) == 5
+                && acpProfileSettlement (acpProfile (acpConfig client)) == AcpOrdered
+            Nothing -> False,
+        checkV verbosity "Kimi profile retains its 500ms post-response drain as a separate profile" $
+          acpProfileSettlement kimiAcpProfile == AcpDrain 500_000
+      ]
+  removePathForcibly root
+  pure checks
+
+dshCancelWitness :: Verbosity -> IO [Bool]
+dshCancelWitness verbosity = do
+  when (verbosity == Axioms) $ putStrLn "ACP DSH cancellation witness"
+  root <- tempRoot "free-agent-acp-dsh-cancel"
+  let transcript = root </> "cancel.jsonl"
+      thoughtNote = dshNote (chunkUpdate "agent_thought_chunk" "before cancel")
+      responseLine line = acpResponse (acpRidOf line) "{\"stopReason\":\"cancelled\"}"
+  pp <-
+    scriptedDouble
+      [ ReplyMany (\line -> [thoughtNote, responseLine line]),
+        Quiet
+      ]
+  nref <- newIORef 1
+  let client = AcpClient pp (defaultAcpConfig {acpTranscript = Just transcript, acpProfile = dshAcpProfile}) nref
+      channel0 = DshChannel client "cancel-session" AcpDone []
+      (_, Channel commitBody emitBody) = dshBody (pure channel0) 2_000_000 (pure ())
+  seeded <- runK commitBody (channel0, Prompt "cancel me")
+  cancelled <- runK commitBody (seeded, Cancel)
+  first <- runK emitBody cancelled
+  second <- runK emitBody (fst first)
+  frames <- readRawFrames transcript
+  let promptIndex = length (takeWhile (not . ("session/prompt" `T.isInfixOf`)) frames)
+      cancelIndex = length (takeWhile (not . ("session/cancel" `T.isInfixOf`)) frames)
+      terminal = case second of
+        (finalChannel, AcpPromptDone response messages) ->
+          case dshPhase finalChannel of
+            AcpDone -> prStopReason (promptResult response messages) == Just "cancelled"
+            _ -> False
+        _ -> False
+      phaseBeforeCancel = case dshPhase cancelled of
+        AcpAwaiting _ _ -> True
+        _ -> False
+  checks <-
+    sequence
+      [ checkV verbosity "cancel during an active prompt sends session/cancel after session/prompt" $
+          promptIndex < cancelIndex
+            && cancelIndex < length frames
+            && phaseBeforeCancel,
+        checkV verbosity "cancellation terminal response settles the DSH channel" terminal
+      ]
+  removePathForcibly root
+  pure checks
+
+fakeAcpServer :: T.Text
+fakeAcpServer =
+  T.unlines
+    [ "import json, sys",
+      "mode = sys.argv[1] if len(sys.argv) > 1 else 'ordered'",
+      "model_flash = '[\"deepseek-official\",\"deepseek-v4-flash\"]'",
+      "model_ollama = '[\"ollama\",\"gemma4-house\"]'",
+      "state = {'model': model_flash, 'reasoning': 'high', 'session': 'fake-session'}",
+      "def send(obj):",
+      "    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\\n')",
+      "    sys.stdout.flush()",
+      "def options():",
+      "    return [",
+      "        {'id': 'model', 'name': 'Model', 'category': 'model', 'type': 'select', 'currentValue': state['model'],",
+      "         'options': [",
+      "             {'group': 'ollama', 'name': 'Ollama', 'options': [{'value': model_ollama, 'name': 'gemma4'}]},",
+      "             {'group': 'deepseek-official', 'name': 'DeepSeek', 'options': [{'value': model_flash, 'name': 'flash'}]},",
+      "         ]},",
+      "        {'id': 'reasoning_effort', 'name': 'Reasoning effort', 'category': 'thought_level', 'type': 'select', 'currentValue': state['reasoning'],",
+      "         'options': [{'value': 'off', 'name': 'Off'}, {'value': 'high', 'name': 'High'}, {'value': 'max', 'name': 'Max'}]},",
+      "    ]",
+      "def update(sid, body):",
+      "    send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': body}})",
+      "def chunk(kind, text):",
+      "    return {'sessionUpdate': kind, 'content': {'type': 'text', 'text': text}}",
+      "while True:",
+      "    line = sys.stdin.readline()",
+      "    if not line:",
+      "        break",
+      "    try:",
+      "        msg = json.loads(line)",
+      "    except Exception:",
+      "        continue",
+      "    method = msg.get('method')",
+      "    rid = msg.get('id')",
+      "    params = msg.get('params') or {}",
+      "    if method == 'initialize':",
+      "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'sessionCapabilities': {'close': {}, 'list': {}, 'resume': {}}}, 'agentInfo': {'name': 'fake-dsh', 'version': '0'}}})",
+      "    elif method == 'session/new':",
+      "        state['session'] = 'fake-session'",
+      "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 'fake-session', 'configOptions': options()}})",
+      "    elif method == 'session/resume':",
+      "        state['session'] = params.get('sessionId', 'persisted-session')",
+      "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'configOptions': options()}})",
+      "    elif method == 'session/set_config_option':",
+      "        cid = params.get('configId')",
+      "        val = params.get('value')",
+      "        if mode != 'stubborn':",
+      "            if cid == 'model':",
+      "                state['model'] = val",
+      "            elif cid == 'reasoning_effort':",
+      "                state['reasoning'] = val",
+      "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'configOptions': options()}})",
+      "    elif method == 'session/close':",
+      "        send({'jsonrpc': '2.0', 'id': rid, 'result': {}})",
+      "    elif method == 'session/prompt':",
+      "        sid = params.get('sessionId', 'fake-session')",
+      "        if mode == 'cancel':",
+      "            update(sid, chunk('agent_thought_chunk', 'before cancel'))",
+      "            while True:",
+      "                line2 = sys.stdin.readline()",
+      "                if not line2:",
+      "                    sys.exit(0)",
+      "                try:",
+      "                    msg2 = json.loads(line2)",
+      "                except Exception:",
+      "                    continue",
+      "                if msg2.get('method') == 'session/cancel':",
+      "                    send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'cancelled'}})",
+      "                    break",
+      "        elif mode == 'exhaust':",
+      "            update(sid, chunk('agent_thought_chunk', 'before exhaust'))",
+      "            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'max_tokens'}})",
+      "        elif mode == 'ceiling':",
+      "            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'max_turn_requests'}})",
+      "        elif mode == 'empty':",
+      "            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})",
+      "        else:",
+      "            update(sid, chunk('agent_thought_chunk', 'ordered thought'))",
+      "            update(sid, {'sessionUpdate': 'tool_call', 'toolCallId': 'call-1', 'title': 'bash', 'kind': 'other', 'status': 'in_progress', 'rawInput': {'command': 'pwd'}})",
+      "            update(sid, chunk('agent_message_chunk', 'ordered reply'))",
+      "            update(sid, {'sessionUpdate': 'tool_call_update', 'toolCallId': 'call-1', 'status': 'completed', 'content': [{'type': 'content', 'content': {'type': 'text', 'text': '/tmp'}}]})",
+      "            update(sid, {'sessionUpdate': 'usage_update', 'used': 999999, 'size': 1000000})",
+      "            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})",
+      "    elif method == 'session/cancel':",
+      "        pass"
+    ]
+
+dshBackendWitness :: Verbosity -> IO [Bool]
+dshBackendWitness verbosity = do
+  when (verbosity == Axioms) $ putStrLn "ACP DSH public Backend boundary"
+  root <- tempRoot "free-agent-acp-dsh-backend"
+  let script = root </> "fake_acp.py"
+  TIO.writeFile script fakeAcpServer
+  let makeBackend mode selectionSpec sessionFile =
+        dshAcpBackendFromConfig
+          defaultAcpConfig
+            { acpCommand = "python3",
+              acpArgs = ["-u", script, T.unpack mode],
+              acpWorkDir = root,
+              acpTranscript = Just (root </> ("transcript-" <> T.unpack mode <> ".jsonl")),
+              acpProfile = dshAcpProfile,
+              acpSelection = selectionSpec
+            }
+          3_000_000
+          "seat frame"
+          sessionFile
+      drainEvents session = do
+        event <- nextEvent session
+        case event of
+          Output _ -> (event :) <$> drainEvents session
+          Settled _ -> pure [event]
+      orderedTranscript = root </> "transcript-ordered.jsonl"
+      selection = AcpSelection (Just "ollama") (Just "gemma4-house") (Just "max")
+  let orderedBackend = makeBackend "ordered" selection (root </> "fresh.sid")
+  orderedSession <- openBackend orderedBackend
+  let orderedCaps = sessionCapabilities orderedSession
+      orderedStartup = sessionStartupFailure orderedSession
+  accepted <- sendSession orderedSession (defaultRequest "hello")
+  orderedEvents <- case accepted of
+    Left _ -> pure Nothing
+    Right () -> timeout 10_000_000 (drainEvents orderedSession)
+  closeSession orderedSession
+  orderedFrames <- readRawFrames orderedTranscript
+  let orderedEventCheck = case orderedEvents of
+        Just
+          [ Output (BackendOutput ThoughtOutput "ordered thought"),
+            Output (BackendOutput ToolOutput toolCall),
+            Output (BackendOutput ReplyOutput "ordered reply"),
+            Output (BackendOutput ToolOutput toolUpdate),
+            Output (BackendOutput UsageOutput usage),
+            Settled (Completed evidence)
+            ] ->
+            "tool_call" `T.isInfixOf` toolCall
+              && "call-1" `T.isInfixOf` toolCall
+              && "tool_call_update" `T.isInfixOf` toolUpdate
+              && "999999" `T.isInfixOf` usage
+              && evidenceContextUsage evidence == Just (BackendContextUsage 999999 (Just 1000000))
+              && evidenceStopReason evidence == Just "end_turn"
+              && evidenceSessionId evidence == Just "fake-session"
+        _ -> False
+      orderedWiringCheck =
+        accepted == Right ()
+          && orderedCaps == BackendCapabilities DshAcpBackend ServerSessions IncrementalEvents True
+          && orderedStartup == Nothing
+          && frameBefore "session/set_config_option" "session/prompt" orderedFrames
+          && any (\frame -> "session/set_config_option" `T.isInfixOf` frame && "model" `T.isInfixOf` frame && "gemma4-house" `T.isInfixOf` frame) orderedFrames
+          && any (\frame -> "session/set_config_option" `T.isInfixOf` frame && "reasoning_effort" `T.isInfixOf` frame && "max" `T.isInfixOf` frame) orderedFrames
+          && any (\frame -> "session/close" `T.isInfixOf` frame && "fake-session" `T.isInfixOf` frame) orderedFrames
+
+  let mismatchTranscript = root </> "transcript-mismatch.jsonl"
+      mismatchBackend =
+        dshAcpBackendFromConfig
+          defaultAcpConfig
+            { acpCommand = "python3",
+              acpArgs = ["-u", script, "ordered"],
+              acpWorkDir = root,
+              acpTranscript = Just mismatchTranscript,
+              acpProfile = dshAcpProfile,
+              acpSelection = AcpSelection (Just "ollama") (Just "unknown-model") Nothing
+            }
+          3_000_000
+          "seat frame"
+          (root </> "mismatch.sid")
+  mismatchSession <- openBackend mismatchBackend
+  let mismatchStartup = sessionStartupFailure mismatchSession
+  mismatchSend <- sendSession mismatchSession (defaultRequest "hello")
+  closeSession mismatchSession
+  mismatchFrames <- readRawFrames mismatchTranscript
+  let mismatchCheck = case mismatchStartup of
+        Just (Failed ProtocolFailure why _) ->
+          "ACP configuration selection failed" `T.isInfixOf` why
+            && "not advertised" `T.isInfixOf` why
+            && mismatchSend == Left SendClosed
+            && not (any ("session/set_config_option" `T.isInfixOf`) mismatchFrames)
+            && not (any ("session/prompt" `T.isInfixOf`) mismatchFrames)
+        _ -> False
+
+  let stubbornTranscript = root </> "transcript-stubborn.jsonl"
+      stubbornBackend =
+        dshAcpBackendFromConfig
+          defaultAcpConfig
+            { acpCommand = "python3",
+              acpArgs = ["-u", script, "stubborn"],
+              acpWorkDir = root,
+              acpTranscript = Just stubbornTranscript,
+              acpProfile = dshAcpProfile,
+              acpSelection = AcpSelection (Just "ollama") (Just "gemma4-house") Nothing
+            }
+          3_000_000
+          "seat frame"
+          (root </> "stubborn.sid")
+  stubbornSession <- openBackend stubbornBackend
+  let stubbornStartup = sessionStartupFailure stubbornSession
+  stubbornSend <- sendSession stubbornSession (defaultRequest "hello")
+  closeSession stubbornSession
+  stubbornFrames <- readRawFrames stubbornTranscript
+  let stubbornCheck = case stubbornStartup of
+        Just (Failed ProtocolFailure why _) ->
+          "currentValue different from requested" `T.isInfixOf` why
+            && stubbornSend == Left SendClosed
+            && any ("session/set_config_option" `T.isInfixOf`) stubbornFrames
+            && not (any ("session/prompt" `T.isInfixOf`) stubbornFrames)
+        _ -> False
+
+  let resumeFile = root </> "resume.sid"
+      resumeTranscript = root </> "transcript-resume.jsonl"
+      resumeBackend =
+        dshAcpBackendFromConfig
+          defaultAcpConfig
+            { acpCommand = "python3",
+              acpArgs = ["-u", script, "ordered"],
+              acpWorkDir = root,
+              acpTranscript = Just resumeTranscript,
+              acpProfile = dshAcpProfile,
+              acpSelection = AcpSelection (Just "ollama") (Just "gemma4-house") Nothing
+            }
+          3_000_000
+          "seat frame"
+          resumeFile
+  TIO.writeFile resumeFile "persisted-session\n"
+  resumeSession <- openBackend resumeBackend
+  resumeSend <- sendSession resumeSession (defaultRequest "resumed")
+  resumeEvents <- case resumeSend of
+    Left _ -> pure Nothing
+    Right () -> timeout 10_000_000 (drainEvents resumeSession)
+  closeSession resumeSession
+  resumeFrames <- readRawFrames resumeTranscript
+  let resumeCheck =
+        case resumeEvents of
+          Just events -> case reverse events of
+            (Settled (Completed evidence) : _) ->
+              evidenceSessionId evidence == Just "persisted-session"
+                && any (\frame -> "session/resume" `T.isInfixOf` frame && "persisted-session" `T.isInfixOf` frame) resumeFrames
+                && not (any ("session/new" `T.isInfixOf`) resumeFrames)
+                && any (\frame -> "session/close" `T.isInfixOf` frame && "persisted-session" `T.isInfixOf` frame) resumeFrames
+            _ -> False
+          Nothing -> False
+
+  let cancelTranscript = root </> "transcript-cancel.jsonl"
+      cancelBackend =
+        dshAcpBackendFromConfig
+          defaultAcpConfig
+            { acpCommand = "python3",
+              acpArgs = ["-u", script, "cancel"],
+              acpWorkDir = root,
+              acpTranscript = Just cancelTranscript,
+              acpProfile = dshAcpProfile
+            }
+          3_000_000
+          "seat frame"
+          (root </> "cancel.sid")
+  cancelSessionHandle <- openBackend cancelBackend
+  cancelAccepted <- sendSession cancelSessionHandle (defaultRequest "cancel me")
+  firstEvent <- case cancelAccepted of
+    Right () -> timeout 5_000_000 (nextEvent cancelSessionHandle)
+    Left _ -> pure Nothing
+  cancelled <- cancelSession cancelSessionHandle
+  cancelSettled <- timeout 5_000_000 (nextEvent cancelSessionHandle)
+  closeSession cancelSessionHandle
+  cancelFrames <- readRawFrames cancelTranscript
+  let cancelCheck =
+        case (firstEvent, cancelSettled) of
+          (Just (Output (BackendOutput ThoughtOutput "before cancel")), Just (Settled (Cancelled evidence))) ->
+            cancelled
+              && evidenceStopReason evidence == Just "cancelled"
+              && frameBefore "session/prompt" "session/cancel" cancelFrames
+          _ -> False
+
+  let terminalBackend mode sessionName =
+        dshAcpBackendFromConfig
+          defaultAcpConfig
+            { acpCommand = "python3",
+              acpArgs = ["-u", script, mode],
+              acpWorkDir = root,
+              acpTranscript = Just (root </> ("transcript-" <> mode <> ".jsonl")),
+              acpProfile = dshAcpProfile
+            }
+          3_000_000
+          "seat frame"
+          (root </> sessionName)
+      terminalOutcome mode sessionName = do
+        session <- openBackend (terminalBackend mode sessionName)
+        accepted' <- sendSession session (defaultRequest "terminal")
+        events <- case accepted' of
+          Left _ -> pure Nothing
+          Right () -> timeout 10_000_000 (drainEvents session)
+        closeSession session
+        pure $ case events of
+          Just [Settled outcome] -> Just outcome
+          Just [Output _, Settled outcome] -> Just outcome
+          Just [Output _, Output _, Settled outcome] -> Just outcome
+          _ -> Nothing
+  exhaustOutcome <- terminalOutcome "exhaust" "exhaust.sid"
+  ceilingOutcome <- terminalOutcome "ceiling" "ceiling.sid"
+  emptyOutcome <- terminalOutcome "empty" "empty.sid"
+  let terminalCheck =
+        case (exhaustOutcome, ceilingOutcome, emptyOutcome) of
+          ( Just (Exhausted _ exhaustEvidence),
+            Just (Ceiling _ ceilingEvidence),
+            Just (Failed EmptyReply _ emptyEvidence')
+            ) ->
+              evidenceStopReason exhaustEvidence == Just "max_tokens"
+                && evidenceStopReason ceilingEvidence == Just "max_turn_requests"
+                && evidenceSessionId emptyEvidence' == Just "fake-session"
+          _ -> False
+
+  checks <-
+    sequence
+      [ checkV verbosity "public DSH Backend streams ordered thought, tool, reply, usage then completes" (orderedEventCheck && orderedWiringCheck),
+        checkV verbosity "public DSH Backend rejects an unadvertised selection before any set-config or prompt" mismatchCheck,
+        checkV verbosity "public DSH Backend rejects a server selection mismatch before prompting" stubbornCheck,
+        checkV verbosity "public DSH Backend resumes a stored session and closes it explicitly" resumeCheck,
+        checkV verbosity "public DSH Backend cancellation sends session/cancel and settles Cancelled" cancelCheck,
+        checkV verbosity "public DSH Backend maps exhaustion, ceiling, and empty-reply terminal outcomes" terminalCheck
+      ]
+  removePathForcibly root
+  pure checks
+  where
+    frameBefore needle1 needle2 frames =
+      let indexOf needle = length (takeWhile (not . (needle `T.isInfixOf`)) frames)
+          i1 = indexOf needle1
+          i2 = indexOf needle2
+       in i1 < i2 && i1 < length frames && i2 < length frames

@@ -24,10 +24,10 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Version (showVersion)
-import FreeAgent.Backend (Backend, BareConfig (..), acpBackend, commandBackend, defaultBareConfig, directHttpBackend, dshAcpBackend, dshBackend, gatewayBackend, hermesBackend, kimiBackend)
-import FreeAgent.Backend.Acp (AcpConfig (..), defaultAcpConfig)
+import FreeAgent.Backend (Backend, BareConfig (..), acpBackend, commandBackend, defaultBareConfig, directHttpBackend, dshAcpBackendWith, dshBackend, gatewayBackend, hermesBackend, kimiBackend)
+import FreeAgent.Backend.Acp (AcpConfig (..), AcpSelection (..), defaultAcpConfig)
 import FreeAgent.Backend.Gateway (GatewayConfig (..), defaultGatewayConfig)
-import FreeAgent.Backend.Usage (readHermesUsage, readUsageIdentity, renderUsageIdentity)
+import FreeAgent.Backend.Usage (readDshSessionUsage, readHermesUsage, readUsageIdentity, renderUsageIdentity)
 import FreeAgent.Bus (BusPost, OBusPost)
 import FreeAgent.Bus.State (checkpointBusState, loadBusState)
 import FreeAgent.Cli.Bus (BusCommand, Depth (..), busParser, depthOpt, runBusCommand, runStatus)
@@ -63,6 +63,7 @@ import FreeAgent.Protocol.Runtime
     SeatAgent,
     renderRuntimeError,
     runRefreshedSeat,
+    runRefreshedSeatWithMeter,
     runSeat,
   )
 import Options.Applicative
@@ -315,6 +316,11 @@ runCliRefreshedSeat root rebootConfig seat backend agent = do
   loaded <- loadBusState root
   runRefreshedSeat (cliRuntimeAgents root seat) loaded rebootConfig seat backend agent >>= finishRuntime
 
+runCliRefreshedSeatWith :: IO (Either Text Int) -> FilePath -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO ()
+runCliRefreshedSeatWith meter root rebootConfig seat backend agent = do
+  loaded <- loadBusState root
+  runRefreshedSeatWithMeter meter (cliRuntimeAgents root seat) loaded rebootConfig seat backend agent >>= finishRuntime
+
 finishRuntime :: Either RuntimeError () -> IO ()
 finishRuntime = \case
   Right () -> pure ()
@@ -388,14 +394,17 @@ runDshAcp cfg = do
       agentName = agentNameOf names
       sessionPath = defaultSessionFile root names
       framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
+      selection = AcpSelection (dacProvider cfg) (dacModel cfg) (dacReasoning cfg)
       backend =
-        dshAcpBackend
+        dshAcpBackendWith
+          selection
           (Just framedPrompt)
           basePatch
           modelPatch
           workspace
           dshHome
           sessionPath
+      meter = fmap snd <$> readDshSessionUsage dshHome sessionPath
   createDirectoryIfMissing True workspace
   createDirectoryIfMissing True dshHome
   createDirectoryIfMissing True (takeDirectory sessionPath)
@@ -405,7 +414,13 @@ runDshAcp cfg = do
   TIO.putStrLn $ "   patch: " <> T.pack basePatch
   forM_ modelPatch $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runCliSeat root (Seat agentName names root) backend (Channel (mailCommit agentName) carryOnEmit)
+  forM_ (dacProvider cfg) $ \provider ->
+    TIO.putStrLn $ "   provider: " <> provider
+  forM_ (dacModel cfg) $ \model ->
+    TIO.putStrLn $ "   model: " <> model
+  forM_ (dacReasoning cfg) $ \effort ->
+    TIO.putStrLn $ "   reasoning: " <> effort
+  runCliRefreshedSeatWith meter root (RebootConfig sessionPath) (Seat agentName names root) backend (Channel (mailCommit agentName) carryOnEmit)
 
 acpTurnMicros :: Int
 acpTurnMicros = 600_000_000

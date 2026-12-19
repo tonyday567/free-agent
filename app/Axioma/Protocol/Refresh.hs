@@ -16,16 +16,20 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
 import FreeAgent.Agent (Agent, actionAgent)
-import FreeAgent.Bus.State (defaultBusState, readCursorAll, writeCursor)
+import FreeAgent.Bus.State (RefreshPolicy (..), defaultBusState, readCursorAll, writeCursor)
 import FreeAgent.Protocol.Refresh
   ( RefreshObservation (..),
     RefreshRequest (..),
     RefreshState (..),
+    defaultRefreshAllowedTokens,
+    defaultRefreshSoftTokens,
     initialRefreshState,
     preserveForRefresh,
     rebootHandoff,
     refresh,
     standardCodePolicy,
+    standardCodePolicyWith,
+    standardDshPolicy,
   )
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removePathForcibly)
 import System.FilePath ((</>))
@@ -57,6 +61,11 @@ refreshTopic verbosity = do
     runRefresh
       (refresh (actionAgent (const (pure (Right 200000)))) mainAgent)
       (dueState, (later, Just policy, ()))
+  let invalidPolicy = standardCodePolicyWith 400000 250000
+  (invalidState, (_, invalidObservation)) <-
+    runRefresh
+      (refresh (actionAgent (const (pure (Right 300000)))) mainAgent)
+      (initialRefreshState, (now, Just invalidPolicy, ()))
   let request = RefreshRequest now 150000 policy
   agentChecks <-
     sequence
@@ -79,7 +88,19 @@ refreshTopic verbosity = do
         checkV verbosity "disabled refresh does not measure usage" $
           disabledOutput == "main output"
             && disabledObservation == RefreshDisabled
-            && refreshUsage disabledState == Nothing
+            && refreshUsage disabledState == Nothing,
+        checkV verbosity "DSH refresh policy defaults are soft 250k and allowed 400k" $
+          defaultRefreshSoftTokens == 250000
+            && defaultRefreshAllowedTokens == 400000
+            && policyTokens standardDshPolicy == 250000
+            && policyAllowedTokens standardDshPolicy == 400000
+            && policyAllowedTokens (standardCodePolicy 150000) == 400000,
+        checkV verbosity "policy with allowed ceiling below soft threshold fails closed" $
+          case invalidObservation of
+            RefreshUsageUnavailable err ->
+              "below soft tokens" `T.isInfixOf` err
+                && refreshPending invalidState == Nothing
+            _ -> False
       ]
   promptChecks <-
     sequence

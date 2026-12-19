@@ -10,20 +10,30 @@ module FreeAgent.Backend.Usage
     usageShares,
     renderUsageIdentity,
     readUsageIdentity,
+    DshAttemptUsage (..),
+    parseDshSessionLog,
+    latestDshPromptTokens,
+    findDshSessionLog,
+    readDshSessionLog,
+    readDshSessionUsage,
   )
 where
 
 import Circuit.Parser.Json (Json (..), decodeJson)
+import Control.Applicative ((<|>))
 import Control.Exception (IOException, try)
-import Data.List (find)
-import Data.Maybe (fromMaybe)
+import Data.List (find, isSuffixOf, sort)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Scientific (toBoundedInteger)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
+import Data.Vector qualified as V
+import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
 import System.Exit (ExitCode (..))
-import System.Process (proc, readCreateProcessWithExitCode)
+import System.FilePath ((</>))
+import System.Process (proc, readCreateProcessWithExitCode, readProcessWithExitCode)
 import Text.Printf (printf)
 
 -- | Extract the latest prompt size, never cumulative session input.
@@ -49,6 +59,188 @@ promptTokensFromExport raw = do
       Just obj@(JObject _) -> Right obj
       Just (JString encoded) -> either (Left . T.pack) Right (decodeJson (encodeUtf8 encoded))
       _ -> Left invalid
+
+-- | One exact model-attempt usage sampled from a DSH native session log.
+-- Counts are disjoint: prompt tokens are uncached input plus cache read/write.
+data DshAttemptUsage = DshAttemptUsage
+  { dshAttemptSeq :: Maybe Int,
+    dshAttemptTurn :: Maybe Int,
+    dshAttemptStep :: Maybe Int,
+    dshAttemptPromptTokens :: Int,
+    dshAttemptInputTokens :: Int,
+    dshAttemptCacheReadTokens :: Int,
+    dshAttemptCacheWriteTokens :: Int,
+    dshAttemptOutputTokens :: Int,
+    dshAttemptReasoningTokens :: Maybe Int
+  }
+  deriving (Eq, Show)
+
+-- | Parse DSH native session JSONL events into exact per-attempt usage.
+-- Mirrors DSH token-meter semantics: an @assistant/message@ sample replaces
+-- its stream usage; otherwise the last @usage@ stream chunk is used.
+-- Malformed events or usage fail closed.
+parseDshSessionLog :: Text -> Either Text [DshAttemptUsage]
+parseDshSessionLog raw = concat <$> traverse parseLine (zip [1 ..] (T.lines raw))
+  where
+    parseLine (lineNo, line)
+      | T.null (T.strip line) = Right []
+      | otherwise = do
+          json <- either (Left . (\e -> "DSH session log line " <> tshow lineNo <> ": " <> T.pack e)) Right (decodeJson (encodeUtf8 line))
+          eventUsage lineNo json
+
+eventUsage :: Int -> Json -> Either Text [DshAttemptUsage]
+eventUsage lineNo (JObject fields) = case lookup "type" fields of
+  Just (JString eventType)
+    | eventType == "assistant/message" || eventType == "assistant/attempt" -> do
+        dataFields <- case lookup "data" fields of
+          Just (JObject value) -> Right value
+          _ -> Left ("DSH session log line " <> tshow lineNo <> ": missing event data")
+        mUsage <-
+          if eventType == "assistant/message" && isJust (lookup "usage" dataFields)
+            then Right (lookup "usage" dataFields)
+            else do
+              stream <- maybe (Right (JArray V.empty)) Right (lookup "stream" dataFields)
+              streamUsage lineNo stream
+        case mUsage of
+          Nothing -> Right []
+          Just usageJson -> do
+            usage <- parseAttemptUsage lineNo usageJson
+            pure [usage {dshAttemptSeq = jsonIntMaybe "seq" fields, dshAttemptTurn = jsonIntMaybe "turn" dataFields, dshAttemptStep = jsonIntMaybe "step" dataFields}]
+  _ -> Right []
+eventUsage _ _ = Right []
+
+streamUsage :: Int -> Json -> Either Text (Maybe Json)
+streamUsage lineNo (JArray items) = lastUsage (V.toList items) Nothing
+  where
+    lastUsage [] acc = Right acc
+    lastUsage (record : rest) acc = do
+      mUsage <- itemUsage record
+      lastUsage rest (mUsage <|> acc)
+    itemUsage (JObject fields) = case lookup "chunk" fields of
+      Just (JObject chunkFields) | lookup "type" chunkFields == Just (JString "usage") ->
+        case lookup "usage" chunkFields of
+          Just usage -> Right (Just usage)
+          Nothing -> Left ("DSH session log line " <> tshow lineNo <> ": usage chunk lacks usage")
+      _ -> case (lookup "type" fields, lookup "usage" fields) of
+        (Just (JString "usage"), Just usage) -> Right (Just usage)
+        _ -> Right Nothing
+    itemUsage _ = Right Nothing
+streamUsage lineNo _ = Left ("DSH session log line " <> tshow lineNo <> ": stream is not an array")
+
+parseAttemptUsage :: Int -> Json -> Either Text DshAttemptUsage
+parseAttemptUsage lineNo (JObject fields) = do
+  input <- reqCount "inputTokens" fields
+  output <- reqCount "outputTokens" fields
+  cacheRead <- optCount "cacheReadTokens" fields
+  cacheWrite <- optCount "cacheWriteTokens" fields
+  reasoning <- optMaybeCount "reasoningTokens" fields
+  let prompt = input + cacheRead + cacheWrite
+  pure
+    DshAttemptUsage
+      { dshAttemptSeq = Nothing,
+        dshAttemptTurn = Nothing,
+        dshAttemptStep = Nothing,
+        dshAttemptPromptTokens = prompt,
+        dshAttemptInputTokens = input,
+        dshAttemptCacheReadTokens = cacheRead,
+        dshAttemptCacheWriteTokens = cacheWrite,
+        dshAttemptOutputTokens = output,
+        dshAttemptReasoningTokens = reasoning
+      }
+  where
+    reqCount key source = case lookup key source of
+      Just value -> countAt key value
+      Nothing -> Left (prefix <> "usage lacks " <> key)
+    optCount key source = fromMaybe 0 <$> optMaybeCount key source
+    optMaybeCount key source = case lookup key source of
+      Nothing -> Right Nothing
+      Just value -> Just <$> countAt key value
+    countAt key (JNumber n) = case toBoundedInteger n of
+      Just value | value >= 0 -> Right value
+      _ -> Left (prefix <> "usage field " <> key <> " is not a non-negative integer")
+    countAt key _ = Left (prefix <> "usage field " <> key <> " is not a non-negative integer")
+    prefix = "DSH session log line " <> tshow lineNo <> ": "
+parseAttemptUsage lineNo _ = Left ("DSH session log line " <> tshow lineNo <> ": usage is not an object")
+
+jsonIntMaybe :: Text -> [(Text, Json)] -> Maybe Int
+jsonIntMaybe key fields = case lookup key fields of
+  Just (JNumber n) -> toBoundedInteger n
+  _ -> Nothing
+
+-- | The latest exact prompt size from parsed DSH attempts; prompt side is
+-- uncached input plus cache read/write, never output or occupancy.
+latestDshPromptTokens :: [DshAttemptUsage] -> Maybe Int
+latestDshPromptTokens attempts = dshAttemptPromptTokens <$> lastMaybe attempts
+  where
+    lastMaybe [] = Nothing
+    lastMaybe xs = Just (last xs)
+
+-- | Locate the native session log for a session under @DSH_HOME@.
+findDshSessionLog :: FilePath -> Text -> IO (Either Text FilePath)
+findDshSessionLog dshHome sid = do
+  let sessionsDir = dshHome </> "sessions"
+  exists <- doesDirectoryExist sessionsDir
+  if not exists
+    then pure (Left ("DSH sessions directory not found: " <> T.pack sessionsDir))
+    else do
+      listed <- try @IOException (listDirectory sessionsDir)
+      case listed of
+        Left err -> pure (Left ("Could not list DSH sessions directory " <> T.pack sessionsDir <> ": " <> T.pack (show err)))
+        Right workspaces -> search (sort workspaces) []
+  where
+    search [] found =
+      pure $ case found of
+        [] -> Left ("No native DSH session log for session " <> sid <> " under " <> T.pack dshHome)
+        (path : _) -> Right path
+    search (workspace : rest) found = do
+      isDir <- doesDirectoryExist (dshHome </> "sessions" </> workspace)
+      if not isDir
+        then search rest found
+        else do
+          let sidDir = dshHome </> "sessions" </> workspace </> T.unpack sid
+          zstd <- doesFileExist (sidDir </> "session.v4.jsonl.zstd")
+          plain <- doesFileExist (sidDir </> "session.v4.jsonl")
+          let nextFound
+                | zstd = found <> [sidDir </> "session.v4.jsonl.zstd"]
+                | plain = found <> [sidDir </> "session.v4.jsonl"]
+                | otherwise = found
+          search rest nextFound
+
+-- | Read a DSH native session log, decompressing @.zstd@ with the local codec.
+readDshSessionLog :: FilePath -> IO (Either Text Text)
+readDshSessionLog path
+  | ".zstd" `isSuffixOf` path = do
+      result <- try @IOException (readProcessWithExitCode "zstd" ["-dc", path] "")
+      pure $ case result of
+        Left err -> Left ("Could not decompress DSH session log " <> T.pack path <> ": " <> T.pack (show err))
+        Right (ExitFailure code, out, err) ->
+          Left ("zstd exited " <> T.pack (show code) <> " for " <> T.pack path <> ": " <> T.takeEnd 200 (T.pack (out <> err)))
+        Right (ExitSuccess, out, _) -> Right (T.pack out)
+  | otherwise = do
+      result <- try @IOException (TIO.readFile path)
+      pure $ either (\err -> Left ("Could not read DSH session log " <> T.pack path <> ": " <> T.pack (show err))) Right result
+
+-- | Read exact latest-prompt tokens for a DSH session id file under @DSH_HOME@.
+readDshSessionUsage :: FilePath -> FilePath -> IO (Either Text (Text, Int))
+readDshSessionUsage dshHome sessionFile = do
+  sidResult <- try @IOException (TIO.readFile sessionFile)
+  case sidResult of
+    Left err -> pure (Left ("Could not read DSH session file " <> T.pack sessionFile <> ": " <> T.pack (show err)))
+    Right rawSid
+      | T.null sid -> pure (Left ("DSH session file is empty: " <> T.pack sessionFile))
+      | otherwise -> do
+          found <- findDshSessionLog dshHome sid
+          case found of
+            Left err -> pure (Left err)
+            Right path -> do
+              content <- readDshSessionLog path
+              pure $ do
+                raw <- content
+                attempts <- parseDshSessionLog raw
+                tokens <- maybe (Left ("DSH session log has no exact assistant usage: " <> T.pack path)) Right (latestDshPromptTokens attempts)
+                Right (sid, tokens)
+      where
+        sid = T.strip rawSid
 
 -- | Read a Hermes session id file and measure its latest prompt tokens.
 readHermesUsage :: FilePath -> IO (Either Text (Text, Int))

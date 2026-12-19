@@ -63,7 +63,7 @@ seatWitness n name base =
     . registerAgent name (Set.singleton (name <> "-topic"))
     $ base
   where
-    policy = RefreshPolicy (100000 + n) (Just ("pre-" <> name)) (Just ("post-" <> name))
+    policy = RefreshPolicy (100000 + n) (400000 + n) (Just ("pre-" <> name)) (Just ("post-" <> name))
 
 seatWitnessMatches :: Int -> Text -> BusState -> Bool
 seatWitnessMatches n name actual =
@@ -204,7 +204,7 @@ busFileTopic verbosity = do
       state2 = writeTransaction "seat" 4 state1
       state6 = registerAgent "agent-1" (Set.fromList ["a-topic", "b-topic"]) state2
       state7 = registerNames ["direct"] state6
-      policy = RefreshPolicy 150000 (Just "pre") (Just "post")
+      policy = RefreshPolicy 150000 400000 (Just "pre") (Just "post")
       state8 = writeRefreshPolicy (Just policy) state7
       state9 = writeRefreshOverride "custom" (Just policy {policyTokens = 200000}) state8
       state10 = writeRefreshOverride "disabled" Nothing state9
@@ -237,7 +237,7 @@ busFileTopic verbosity = do
       ]
   when (verbosity == Axioms) $ putStrLn "concurrent bus-state checkpoints"
   concurrentRoot <- tempRoot "free-agent-concurrent-state"
-  let defaultPolicy = RefreshPolicy 50000 (Just "default-pre") (Just "default-post")
+  let defaultPolicy = RefreshPolicy 50000 400000 (Just "default-pre") (Just "default-post")
       base = writeRefreshPolicy (Just defaultPolicy) defaultBusState
       seats = ["checkfold", "chusem", "emitobs"]
       numberedSeats = zip [0 ..] seats

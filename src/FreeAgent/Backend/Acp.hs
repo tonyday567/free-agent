@@ -23,14 +23,30 @@
 -- 'FreeAgent.Backend.StdPorts'; replies are line-framed blocking reads from the
 -- stdout queue.
 module FreeAgent.Backend.Acp
-  ( -- * Configuration
+  ( -- * Configuration and backend profile
     AcpConfig (..),
     defaultAcpConfig,
+    AcpProfile (..),
+    AcpSettlement (..),
+    kimiAcpProfile,
+    dshAcpProfile,
+    AcpSelection (..),
+    emptyAcpSelection,
+    AcpRoute (..),
+    acpRouteValue,
+    acpAdvertisedRoute,
 
     -- * Client
     AcpClient (..),
     openAcp,
     closeAcp,
+
+    -- * Session configuration
+    AcpConfigOption (..),
+    AcpSessionInfo (..),
+    parseAcpConfigOptions,
+    acpConfigOptionsFromResponse,
+    acpApplySelection,
 
     -- * Wire frames
     Frame (..),
@@ -48,7 +64,10 @@ module FreeAgent.Backend.Acp
     acpRequest,
     acpInitialize,
     acpNewSession,
+    acpNewSessionInfo,
     acpResumeSession,
+    acpResumeSessionInfo,
+    acpCloseSession,
     acpSetConfigOption,
     acpCancel,
     acpPrompt,
@@ -76,6 +95,7 @@ import Circuit.Tensor (Const (..))
 import Control.Exception (SomeException, try)
 import Control.Monad (forM_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Data.List (find)
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Scientific (toBoundedInteger)
 import Data.Text (Text)
@@ -101,6 +121,82 @@ import Prelude hiding (read)
 -- Configuration
 -- ---------------------------------------------------------------------------
 
+-- | How a backend profile settles a prompt after the correlated response.
+data AcpSettlement
+  = -- | DSH settles on the correlated response after ordered updates.
+    AcpOrdered
+  | -- | Kimi keeps draining trailing updates for the given microseconds.
+    AcpDrain Int
+  deriving (Eq, Show)
+
+-- | Small backend-profile record separating ACP protocol core from quirks.
+data AcpProfile = AcpProfile
+  { -- | Profile name for diagnostics.
+    acpProfileName :: Text,
+    -- | Answer @fs/read_text_file@ and @fs/write_text_file@ reverse RPCs.
+    acpProfileReverseFs :: Bool,
+    -- | Answer @session/request_permission@ with the Kimi workaround shape.
+    acpProfilePermissionFallback :: Bool,
+    -- | Post-response update settlement policy.
+    acpProfileSettlement :: AcpSettlement,
+    -- | Explicitly close the server session before closing the child.
+    acpProfileCloseSession :: Bool,
+    -- | Stream incremental Backend events and support cancellation.
+    acpProfileIncremental :: Bool
+  }
+  deriving (Eq, Show)
+
+-- | Kimi ACP compatibility quirks: reverse filesystem, permission fallback,
+-- and the 500 ms post-response drain for trailing updates.
+kimiAcpProfile :: AcpProfile
+kimiAcpProfile =
+  AcpProfile
+    { acpProfileName = "kimi",
+      acpProfileReverseFs = True,
+      acpProfilePermissionFallback = True,
+      acpProfileSettlement = AcpDrain 500_000,
+      acpProfileCloseSession = False,
+      acpProfileIncremental = False
+    }
+
+-- | DSH ACP profile: ordered settlement without a post-response drain, no
+-- Kimi reverse-filesystem or permission quirks, explicit session close, and
+-- incremental cancellable delivery.
+dshAcpProfile :: AcpProfile
+dshAcpProfile =
+  AcpProfile
+    { acpProfileName = "dsh",
+      acpProfileReverseFs = False,
+      acpProfilePermissionFallback = False,
+      acpProfileSettlement = AcpOrdered,
+      acpProfileCloseSession = True,
+      acpProfileIncremental = True
+    }
+
+-- | Explicit per-session route/model and reasoning selection. An explicit
+-- provider/model pair must be complete; mismatches are rejected before prompt.
+data AcpSelection = AcpSelection
+  { acpSelectedProvider :: Maybe Text,
+    acpSelectedModel :: Maybe Text,
+    acpSelectedReasoningEffort :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+emptyAcpSelection :: AcpSelection
+emptyAcpSelection = AcpSelection Nothing Nothing Nothing
+
+-- | Opaque provider\/model route carried by the DSH @model@ config option.
+data AcpRoute = AcpRoute
+  { acpRouteProvider :: Text,
+    acpRouteModel :: Text
+  }
+  deriving (Eq, Show)
+
+-- | The DSH @model@ selector value: a JSON array encoded as a JSON string.
+acpRouteValue :: AcpRoute -> Text
+acpRouteValue route =
+  decodeUtf8 (encodeJson (JArray (V.fromList [JString (acpRouteProvider route), JString (acpRouteModel route)])))
+
 -- | What to spawn and where the plumbing lives.
 data AcpConfig = AcpConfig
   { -- | The executable (default @"kimi"@).
@@ -115,7 +211,11 @@ data AcpConfig = AcpConfig
     acpEnv :: [(String, String)],
     -- | Optional raw-frame transcript (NDJSON, one @{ts,dir,raw}@ per line,
     -- @dir@ ∈ send\/recv), mirroring the python probe's transcript.
-    acpTranscript :: Maybe FilePath
+    acpTranscript :: Maybe FilePath,
+    -- | Backend compatibility profile.
+    acpProfile :: AcpProfile,
+    -- | Explicit route/model and reasoning selection.
+    acpSelection :: AcpSelection
   }
   deriving (Show, Eq)
 
@@ -127,8 +227,139 @@ defaultAcpConfig =
       acpArgs = ["acp"],
       acpWorkDir = "/tmp/free-agent-acp",
       acpEnv = [],
-      acpTranscript = Nothing
+      acpTranscript = Nothing,
+      acpProfile = kimiAcpProfile,
+      acpSelection = emptyAcpSelection
     }
+
+-- ---------------------------------------------------------------------------
+-- Session configuration options
+-- ---------------------------------------------------------------------------
+
+-- | One advertised ACP session configuration option, retaining the opaque
+-- current value and the flattened advertised option values.
+data AcpConfigOption = AcpConfigOption
+  { acpOptionId :: Text,
+    acpOptionName :: Maybe Text,
+    acpOptionCategory :: Maybe Text,
+    acpOptionCurrent :: Maybe Json,
+    acpOptionValues :: [Json]
+  }
+  deriving (Eq, Show)
+
+-- | Advertised session identity and configuration options.
+data AcpSessionInfo = AcpSessionInfo
+  { acpSessionInfoId :: SessionId,
+    acpSessionInfoConfig :: [AcpConfigOption]
+  }
+  deriving (Eq, Show)
+
+-- | Parse a @configOptions@ JSON array.
+parseAcpConfigOptions :: Json -> [AcpConfigOption]
+parseAcpConfigOptions (JArray items) = mapMaybe parseOption (V.toList items)
+  where
+    parseOption (JObject fields) = do
+      cid <- lookup "id" fields >>= jsonTextValue
+      pure
+        AcpConfigOption
+          { acpOptionId = cid,
+            acpOptionName = lookup "name" fields >>= jsonTextValue,
+            acpOptionCategory = lookup "category" fields >>= jsonTextValue,
+            acpOptionCurrent = lookup "currentValue" fields,
+            acpOptionValues = maybe [] collectValues (lookup "options" fields)
+          }
+    parseOption _ = Nothing
+    collectValues (JArray values) = concatMap collectValues (V.toList values)
+    collectValues (JObject fields) =
+      maybe [] pure (lookup "value" fields) <> maybe [] collectValues (lookup "options" fields)
+    collectValues _ = []
+parseAcpConfigOptions _ = []
+
+jsonTextValue :: Json -> Maybe Text
+jsonTextValue (JString text) = Just text
+jsonTextValue _ = Nothing
+
+-- | Extract advertised configuration options from a successful response.
+acpConfigOptionsFromResponse :: Json -> [AcpConfigOption]
+acpConfigOptionsFromResponse response =
+  maybe [] parseAcpConfigOptions (resultOf response >>= objLookup "configOptions")
+
+-- | The advertised provider\/model route from a @model@ option current value.
+acpAdvertisedRoute :: [AcpConfigOption] -> Maybe AcpRoute
+acpAdvertisedRoute options = do
+  option <- find ((== "model") . acpOptionId) options
+  current <- acpOptionCurrent option >>= jsonTextValue
+  decoded <- either (const Nothing) Just (decodeJson (encodeUtf8 current))
+  case decoded of
+    JArray items -> case V.toList items of
+      [JString provider, JString model] -> Just (AcpRoute provider model)
+      _ -> Nothing
+    _ -> Nothing
+
+-- | Apply an explicit selection to advertised session options, rejecting
+-- incomplete selections and mismatches before any prompt is sent.
+acpApplySelection :: AcpClient -> Int -> SessionId -> [AcpConfigOption] -> IO (Either Text [AcpConfigOption])
+acpApplySelection client micros sid options = do
+  let selection = acpSelection (acpConfig client)
+  modelResult <- case (acpSelectedProvider selection, acpSelectedModel selection) of
+    (Nothing, Nothing) -> pure (Right options)
+    (Just provider, Just model) ->
+      applyOption
+        "model"
+        (acpRouteValue (AcpRoute provider model))
+        options
+    _ -> pure (Left "explicit route selection requires both provider and model")
+  case modelResult of
+    Left why -> pure (Left why)
+    Right selectedOptions ->
+      case acpSelectedReasoningEffort selection of
+        Nothing -> pure (Right selectedOptions)
+        Just effort -> applyOption "reasoning_effort" effort selectedOptions
+  where
+    applyOption configId wanted currentOptions =
+      case find ((== configId) . acpOptionId) currentOptions of
+        Nothing -> pure (Left ("ACP session did not advertise config option " <> configId))
+        Just option
+          | wanted `notElem` mapMaybe jsonTextValue (acpOptionValues option) ->
+              pure
+                ( Left
+                    ( "ACP selection mismatch: requested "
+                        <> configId
+                        <> " "
+                        <> wanted
+                        <> " is not advertised ("
+                        <> T.intercalate ", " (mapMaybe jsonTextValue (acpOptionValues option))
+                        <> ")"
+                    )
+                )
+          | otherwise -> do
+              (response, _) <- acpSetConfigOption client micros sid configId wanted
+              case response >>= resultOf of
+                Nothing ->
+                  pure
+                    ( Left
+                        ( "ACP selection mismatch: session/set_config_option "
+                            <> configId
+                            <> " was refused"
+                        )
+                    )
+                Just result -> case objLookup "configOptions" result of
+                  Nothing ->
+                    pure (Left ("ACP selection mismatch: " <> configId <> " response carried no configOptions"))
+                  Just optionsJson ->
+                    let nextOptions = parseAcpConfigOptions optionsJson
+                     in case find ((== configId) . acpOptionId) nextOptions >>= acpOptionCurrent of
+                          Just current
+                            | jsonTextValue current == Just wanted -> pure (Right nextOptions)
+                          _ ->
+                            pure
+                              ( Left
+                                  ( "ACP selection mismatch: session reported "
+                                      <> configId
+                                      <> " currentValue different from requested "
+                                      <> wanted
+                                  )
+                              )
 
 -- ---------------------------------------------------------------------------
 -- Client
@@ -247,6 +478,7 @@ data Update
   | ToolCallUpdate Json
   | AvailableCommandsUpdate Json
   | SessionInfoUpdate Json
+  | ConfigOptionUpdate Json
   | UsageUpdate Json
   | UnknownUpdate Text Json
   deriving (Eq, Show)
@@ -264,6 +496,7 @@ parseUpdate params = do
     "tool_call_update" -> ToolCallUpdate upd
     "available_commands_update" -> AvailableCommandsUpdate upd
     "session_info_update" -> SessionInfoUpdate upd
+    "config_option_update" -> ConfigOptionUpdate upd
     "usage_update" -> UsageUpdate upd
     other -> UnknownUpdate other upd
   where
@@ -351,37 +584,46 @@ sendError c rid code msg =
 -- (kimi 0.33.0 mishandles every known response shape — switch to @auto@
 -- mode instead); anything else gets @-32601@.
 acpAnswer :: AcpClient -> Int -> Text -> Json -> IO ()
-acpAnswer c rid method params = case method of
-  "fs/read_text_file" -> case uriPath params of
-    Nothing -> sendError c rid (-32602) "fs/read_text_file: missing uri/path"
-    Just p -> do
-      r <- try @SomeException (TIO.readFile p)
-      case r of
-        Right content -> sendResult c rid (JObject [("content", JString content)])
-        Left e -> sendError c rid (-32000) (T.pack (show e))
-  "fs/write_text_file" -> case uriPath params of
-    Nothing -> sendError c rid (-32602) "fs/write_text_file: missing uri/path"
-    Just p -> do
-      let content = fromMaybe "" (textAt "content" params)
-      r <-
-        try @SomeException
-          (createDirectoryIfMissing True (takeDirectory p) >> TIO.writeFile p content)
-      case r of
-        Right () -> sendResult c rid (JObject [])
-        Left e -> sendError c rid (-32000) (T.pack (show e))
-  "session/request_permission" ->
-    sendResult
-      c
-      rid
-      ( JObject
-          [ ( "outcome",
-              JObject
-                [("outcome", JString ("selected" :: Text)), ("optionId", JString firstOption)]
+acpAnswer c rid method params =
+  case method of
+    "fs/read_text_file"
+      | acpProfileReverseFs profile -> case uriPath params of
+          Nothing -> sendError c rid (-32602) "fs/read_text_file: missing uri/path"
+          Just p -> do
+            r <- try @SomeException (TIO.readFile p)
+            case r of
+              Right content -> sendResult c rid (JObject [("content", JString content)])
+              Left e -> sendError c rid (-32000) (T.pack (show e))
+      | otherwise -> unsupported
+    "fs/write_text_file"
+      | acpProfileReverseFs profile -> case uriPath params of
+          Nothing -> sendError c rid (-32602) "fs/write_text_file: missing uri/path"
+          Just p -> do
+            let content = fromMaybe "" (textAt "content" params)
+            r <-
+              try @SomeException
+                (createDirectoryIfMissing True (takeDirectory p) >> TIO.writeFile p content)
+            case r of
+              Right () -> sendResult c rid (JObject [])
+              Left e -> sendError c rid (-32000) (T.pack (show e))
+      | otherwise -> unsupported
+    "session/request_permission"
+      | acpProfilePermissionFallback profile ->
+          sendResult
+            c
+            rid
+            ( JObject
+                [ ( "outcome",
+                    JObject
+                      [("outcome", JString ("selected" :: Text)), ("optionId", JString firstOption)]
+                  )
+                ]
             )
-          ]
-      )
-  _ -> sendError c rid (-32601) ("method not found: " <> method)
+      | otherwise -> unsupported
+    _ -> unsupported
   where
+    profile = acpProfile (acpConfig c)
+    unsupported = sendError c rid (-32601) ("method not found: " <> method)
     firstOption = case objLookup "options" params of
       Just (JArray os) ->
         fromMaybe "approve_once" (listToMaybe (mapMaybe (textAt "optionId") (foldr (:) [] os)))
@@ -451,8 +693,8 @@ acpRequestOnSend onSend c micros method params = do
               Just (Response i _) | i == rid -> pure (Just v, reverse (v : acc))
               _ -> loop rid (v : acc) start
 
--- | @initialize@ handshake: protocolVersion 1, fs client capabilities on,
--- terminal off.
+-- | @initialize@ handshake: protocolVersion 1; client filesystem capabilities
+-- follow the backend profile, terminal off.
 acpInitialize :: AcpClient -> Int -> IO (Maybe Json, [Json])
 acpInitialize c micros =
   acpRequest
@@ -467,22 +709,43 @@ acpInitialize c micros =
           ),
           ( "clientCapabilities",
             JObject
-              [("fs", JObject [("readTextFile", JBool True), ("writeTextFile", JBool True)]), ("terminal", JBool False)]
+              [ ( "fs",
+                  JObject
+                    [ ("readTextFile", JBool reverseFs),
+                      ("writeTextFile", JBool reverseFs)
+                    ]
+                ),
+                ("terminal", JBool False)
+              ]
           )
         ]
     )
+  where
+    reverseFs = acpProfileReverseFs (acpProfile (acpConfig c))
 
 -- | @session/new@ with the session cwd pinned.  Returns the sessionId on
 -- success.
 acpNewSession :: AcpClient -> Int -> FilePath -> IO (Maybe SessionId, [Json])
 acpNewSession c micros cwd = do
+  (info, messages) <- acpNewSessionInfo c micros cwd
+  pure (acpSessionInfoId <$> info, messages)
+
+-- | @session/new@ retaining advertised configuration options beside the id.
+acpNewSessionInfo :: AcpClient -> Int -> FilePath -> IO (Maybe AcpSessionInfo, [Json])
+acpNewSessionInfo c micros cwd = do
   (mresp, msgs) <-
     acpRequest
       c
       micros
       "session/new"
       (JObject [("cwd", JString (T.pack cwd)), ("mcpServers", JArray V.empty)])
-  pure (mresp >>= resultOf >>= textAt "sessionId", msgs)
+  pure
+    ( do
+        response <- mresp
+        sid <- resultOf response >>= textAt "sessionId"
+        pure (AcpSessionInfo sid (acpConfigOptionsFromResponse response)),
+      msgs
+    )
 
 -- | @session/resume@ for a persisted session at the same absolute cwd.
 -- dsh returns configOptions rather than echoing the session id, so the raw
@@ -494,6 +757,28 @@ acpResumeSession c micros sid cwd =
     micros
     "session/resume"
     (JObject [("sessionId", JString sid), ("cwd", JString (T.pack cwd))])
+
+-- | @session/resume@ retaining advertised configuration options beside the
+-- caller-supplied session id.
+acpResumeSessionInfo :: AcpClient -> Int -> SessionId -> FilePath -> IO (Maybe AcpSessionInfo, [Json])
+acpResumeSessionInfo c micros sid cwd = do
+  (mresp, msgs) <- acpResumeSession c micros sid cwd
+  pure
+    ( do
+        response <- mresp
+        _ <- resultOf response
+        pure (AcpSessionInfo sid (acpConfigOptionsFromResponse response)),
+      msgs
+    )
+
+-- | @session/close@ for one live server session.
+acpCloseSession :: AcpClient -> Int -> SessionId -> IO (Maybe Json, [Json])
+acpCloseSession c micros sid =
+  acpRequest
+    c
+    micros
+    "session/close"
+    (JObject [("sessionId", JString sid)])
 
 -- | @session/set_config_option@ — returns the full configOptions array.
 acpSetConfigOption ::
@@ -615,15 +900,22 @@ dshBody acquire micros afterPrompt =
         case received of
           Nothing -> settle channel Nothing AcpPoisoned
           Just (raw, frame, updated) -> case frame of
-            Just (Response i _) | i == rid -> do
-              now <- getCurrentTime
-              protocol raw updated {dshPhase = AcpDraining raw now}
+            Just (Response i _) | i == rid ->
+              case acpProfileSettlement (acpProfile (acpConfig (dshClient channel))) of
+                AcpOrdered -> settle updated (Just raw) AcpDone
+                AcpDrain _ -> do
+                  now <- getCurrentTime
+                  protocol raw updated {dshPhase = AcpDraining raw now}
             _ -> protocol raw updated
       AcpDraining response started -> do
-        received <- readWithin 500_000 started channel
+        received <- readWithin drainMicros started channel
         case received of
           Nothing -> settle channel (Just response) AcpDone
           Just (raw, _, updated) -> protocol raw updated
+      where
+        drainMicros = case acpProfileSettlement (acpProfile (acpConfig (dshClient channel))) of
+          AcpOrdered -> 0
+          AcpDrain micros' -> micros'
 
     readWithin budget started channel = do
       left <- budgetLeft budget started

@@ -217,7 +217,7 @@ stopAgent =
     (K (\(_, posts) -> pure (T.intercalate "\n" (map post posts))))
     ( K $ \() -> do
         ended <- getCurrentTime
-        pure (StopAfter (RefreshRequest ended 0 (RefreshPolicy 0 Nothing Nothing)), [])
+        pure (StopAfter (RefreshRequest ended 0 (RefreshPolicy 0 0 Nothing Nothing)), [])
     )
 
 stopAfterTwo :: IORef Int -> SeatAgent
@@ -229,7 +229,7 @@ stopAfterTwo count =
         if completed == 2
           then do
             ended <- getCurrentTime
-            pure (StopAfter (RefreshRequest ended 0 (RefreshPolicy 0 Nothing Nothing)), [])
+            pure (StopAfter (RefreshRequest ended 0 (RefreshPolicy 0 0 Nothing Nothing)), [])
           else pure (CarryOn, [])
     )
 
