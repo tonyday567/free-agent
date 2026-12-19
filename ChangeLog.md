@@ -2,6 +2,21 @@
 
 ## unreleased
 
+- **Idle follower log-lock fix.** An idle `tailLog` follower never slept
+  (`takeTMVar signal <|> pure ()` returns immediately in STM) and every poll
+  retried the exclusive log lock with 500 µs hammering, even when the file
+  had not grown; several idle seats could starve each other until the 10 s
+  timeout threw and killed the seat (19 Dec incident,
+  `loom/free-agent-log-lock.md`). `tailLog` now waits on the fsnotify signal
+  with a real 1 s timeout, `syncLog` returns the prior view when the file
+  size matches the recorded offset (no lock), `withLogLock` backs off
+  exponentially (1 ms → 50 ms) under a monotonic 10 s deadline and throws a
+  typed `LogLockTimeout`, and `syncLogPoll` keeps the follower's prior view on
+  a lock timeout instead of crashing. Axioma witnesses: unchanged sync needs
+  no lock, contended poll picks up the append after release, a lock held past
+  the timeout leaves the prior view without crashing, and three idle
+  followers all receive one external commit after an idle poll window.
+
 - **Wave X: the seat term language is gone.** `Free.Agent.Seat` (`FreeSeat`,
   `interpretSeat`, `interpretSeatA`, `interpretSeatS`, the combinators and
   the STM rung) and `Free.Agent.Pipeline` pinned an inspectable term

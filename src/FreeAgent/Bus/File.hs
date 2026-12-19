@@ -8,7 +8,6 @@ where
 
 import Circuit.Category (K)
 import Circuit.Post (nextStamp)
-import Control.Applicative ((<|>))
 import Control.Concurrent.STM
   ( atomically,
     newEmptyTMVarIO,
@@ -19,7 +18,7 @@ import Data.Text (Text)
 import Data.Time (UTCTime)
 import FreeAgent.Agent (Agent, runAgent)
 import FreeAgent.Bus (BPost', Stamper, readSince, stamperGraph)
-import FreeAgent.Bus.Log (logPath, syncLog)
+import FreeAgent.Bus.Log (logPath, syncLogPoll)
 import Numeric.Natural (Natural)
 import System.FSNotify (Event (..), watchDir, withManager)
 import System.FilePath (takeDirectory, takeFileName)
@@ -56,8 +55,8 @@ tailLog root names startCursor agent initial = do
             then pure next
             else follow tip next signal
         else do
-          _ <- timeout 1_000_000 (atomically (takeTMVar signal <|> pure ()))
-          synced <- syncLog root stamper
+          _ <- timeout 1_000_000 (atomically (takeTMVar signal))
+          synced <- syncLogPoll root stamper
           follow cursor (fst state, synced) signal
 
     deliver state [] = pure (state, False)

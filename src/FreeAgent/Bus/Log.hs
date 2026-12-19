@@ -8,8 +8,10 @@ module FreeAgent.Bus.Log
     commitPost,
     commitPosts,
     syncLog,
+    syncLogPoll,
     logPath,
     withBusLock,
+    LogLockTimeout (..),
     readLogStrict,
     readFileStrict,
   )
@@ -18,6 +20,7 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
 import Control.Concurrent (threadDelay)
+import Control.Exception (Exception, displayException, throwIO, try)
 import Control.Monad (foldM, unless, when)
 import Data.ByteString qualified as BS
 import Data.Text (Text)
@@ -25,7 +28,8 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime (..), getCurrentTime)
 import FreeAgent.Bus
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import GHC.Clock (getMonotonicTimeNSec)
+import System.Directory (createDirectoryIfMissing, doesFileExist, getFileSize)
 import System.FileLock (SharedExclusive (Exclusive), withTryFileLock)
 import System.FilePath ((<.>), (</>))
 import System.IO (IOMode (AppendMode, ReadMode), SeekMode (AbsoluteSeek), hFileSize, hSeek, withFile)
@@ -42,8 +46,38 @@ commitPosts :: FilePath -> Step (,) (,) (Stamper UTCTime) (Stamper UTCTime) (K I
 commitPosts root = Step $ K $ \(state, posts) ->
   (,()) <$> foldM (\current open -> fst <$> commitFile root (current, open)) state posts
 
+-- | Incremental sync for followers. An unchanged log needs no lock at all;
+-- when bytes have appeared the log lock is taken as usual. A poll that
+-- cannot get the lock keeps its prior view and retries on the next poll
+-- instead of killing the seat.
+syncLogPoll :: FilePath -> Stamper UTCTime -> IO (Stamper UTCTime)
+syncLogPoll root state = do
+  changed <- logChanged (logPath root) state
+  if not changed
+    then pure state
+    else do
+      settled <- tryJustLockTimeout (withStamperLock root (\path -> syncLocked path state))
+      case settled of
+        Just next -> pure next
+        Nothing -> pure state
+
 syncLog :: FilePath -> Stamper UTCTime -> IO (Stamper UTCTime)
-syncLog root state = withStamperLock root $ \path -> syncLocked path state
+syncLog root state = do
+  changed <- logChanged (logPath root) state
+  if changed
+    then withStamperLock root (\path -> syncLocked path state)
+    else pure state
+
+-- | Has the committed log grown past the recorded offset? Reading the file
+-- size needs no lock; only an actual append goes through the exclusive lock.
+logChanged :: FilePath -> Stamper UTCTime -> IO Bool
+logChanged path state = do
+  exists <- doesFileExist path
+  if not exists
+    then pure True
+    else do
+      size <- getFileSize path
+      pure (fromIntegral size /= stamperOffset state)
 
 logPath :: FilePath -> FilePath
 logPath root = root </> "log.jsonl"
@@ -98,19 +132,41 @@ stamperError path = ioError . userError . render
       DuplicateStamp identity -> "FreeAgent.Bus.Log: duplicate post stamp " <> show identity <> " in " <> path
       InvalidCommit _ -> "FreeAgent.Bus.Log: invalid forward provenance"
 
+newtype LogLockTimeout = LogLockTimeout FilePath
+  deriving (Show)
+
+instance Exception LogLockTimeout where
+  displayException (LogLockTimeout lockPath) =
+    "FreeAgent.Bus.Log: could not acquire "
+      <> lockPath
+      <> " within 10s; lock holder stuck?"
+
+lockTimeoutMicros :: Word
+lockTimeoutMicros = 10_000_000
+
+tryJustLockTimeout :: IO a -> IO (Maybe a)
+tryJustLockTimeout action = do
+  outcome <- try @LogLockTimeout action
+  pure (either (const Nothing) Just outcome)
+
 withLogLock :: FilePath -> IO a -> IO a
-withLogLock lockPath act = go (20_000 :: Int)
+withLogLock lockPath act = do
+  start <- getMonotonicTimeNSec
+  loop start 1_000
   where
-    go 0 =
-      ioError
-        ( userError
-            ("FreeAgent.Bus.Log: could not acquire " <> lockPath <> " within 10s; lock holder stuck?")
-        )
-    go n = do
+    loop start delay = do
       m <- withTryFileLock lockPath Exclusive (\_lock -> act)
       case m of
         Just r -> pure r
-        Nothing -> threadDelay 500 >> go (n - 1)
+        Nothing -> do
+          now <- getMonotonicTimeNSec
+          let elapsedMicros = fromIntegral ((now - start) `div` 1_000) :: Word
+          if elapsedMicros >= lockTimeoutMicros
+            then throwIO (LogLockTimeout lockPath)
+            else do
+              let waitMicros = min delay (lockTimeoutMicros - elapsedMicros)
+              threadDelay (fromIntegral waitMicros)
+              loop start (min 50_000 (delay * 2))
 
 readFileStrict :: FilePath -> IO Text
 readFileStrict path = TE.decodeUtf8 <$> BS.readFile path

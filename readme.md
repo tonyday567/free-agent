@@ -120,7 +120,7 @@ The package sits above circuits and owns the bus file format, delivery and respo
 Main modules:
 
 - `FreeAgent.Bus` — concrete post types, their canonical JSON and JSONL codec, exact committed entries beside a graph index, metadata-general stamping, reconciliation, and addressed selection.
-- `FreeAgent.Bus.Log` — cold `loadLog`, explicit `commitPost`/`commitPosts` transitions, incremental `syncLog`, and the file lock, clock, and append effects around pure stamping.
+- `FreeAgent.Bus.Log` — cold `loadLog`, explicit `commitPost`/`commitPosts` transitions, incremental `syncLog`/`syncLogPoll`, and the file lock, clock, and append effects around pure stamping.
 - `FreeAgent.Bus.State` — address names, agent subscriptions, cursors, completed turns, pids, retirement, and refresh policy as a snapshot value with its canonical JSON codec, locked read-modify-write transitions, transactional seat acquisition/release, and per-seat checkpoint merge.
 - `FreeAgent.Cli.Bus` — the `free-agent bus` command surface and thread grouping.
 - `FreeAgent.Cli.Stop` — the red stop button: marker, process-group termination, cancelled evidence, and cursor/retirement update.

@@ -111,8 +111,8 @@ executable free-agent-axioma
     Axioma.Protocol.Bus.Codec
     Axioma.Protocol.BusFile
     Axioma.Protocol.Heartbeat
-    Axioma.Protocol.Refresh
     Axioma.Protocol.Recovery
+    Axioma.Protocol.Refresh
     Axioma.Protocol.RunnerTail
     Axioma.Protocol.Runtime
     Axioma.Protocol.Stop
@@ -126,6 +126,7 @@ executable free-agent-axioma
     circuits-parser >=0.1 && <0.2,
     containers >=0.6 && <0.9,
     directory >=1.3 && <1.4,
+    filelock >=0.1 && <0.2,
     filepath >=1.4 && <1.6,
     free-agent,
     optparse-applicative >=0.17 && <0.20,

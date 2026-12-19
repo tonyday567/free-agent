@@ -13,7 +13,7 @@ import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Post (OPost (..), Post (..))
 import Control.Concurrent (forkIO, killThread, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, threadDelay)
 import Control.Concurrent.Async (forConcurrently)
-import Control.Monad (forM, when)
+import Control.Monad (forM, replicateM, when)
 import Data.List (sort)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
@@ -21,7 +21,7 @@ import Data.Text (Text)
 import Data.Time (UTCTime)
 import FreeAgent.Bus (BPost', OBusPost, Stamper, readSince, stamperPosts)
 import FreeAgent.Bus.File (Flow (..), tailLog)
-import FreeAgent.Bus.Log (commitPost, loadLog)
+import FreeAgent.Bus.Log (commitPost, loadLog, logPath, syncLog, syncLogPoll)
 import FreeAgent.Bus.State
   ( BusState (..),
     RefreshPolicy (..),
@@ -47,6 +47,8 @@ import FreeAgent.Bus.State
   )
 import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
 import System.Directory (listDirectory, removePathForcibly)
+import System.FileLock (SharedExclusive (Exclusive), withFileLock)
+import System.FilePath ((<.>))
 import System.Timeout (timeout)
 
 commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')
@@ -134,6 +136,53 @@ busFileTopic verbosity = do
           map (post . snd) batch == ["halt", "four"]
             && map (post . snd) (readSince completed ["test"] 3) == ["four"]
         _ -> False
+  when (verbosity == Axioms) $ putStrLn "log lock contention"
+  let lockPath = logPath root <.> "lock"
+      lockedPoll micros action = do
+        held <- newEmptyMVar
+        holder <- forkIO $ withFileLock lockPath Exclusive $ \_ -> do
+          putMVar held ()
+          threadDelay micros
+        readMVar held
+        outcome <- action
+        killThread holder
+        pure outcome
+  unchangedUnderLock <- lockedPoll 2_000_000 (timeout 1_000_000 (syncLog root completed))
+  contendedPoll <- lockedPoll 1_000_000 (timeout 5_000_000 (syncLogPoll root latest))
+  stalePoll <- lockedPoll 11_000_000 (timeout 15_000_000 (syncLogPoll root latest))
+  lockChecks <-
+    sequence
+      [ checkV verbosity "an unchanged log syncs without taking the log lock" $
+          unchangedUnderLock == Just completed,
+        checkV verbosity "a contended follower poll retries and picks up the appended post" $
+          contendedPoll == Just completed,
+        checkV verbosity "a lock held past the timeout leaves the follower on its prior view instead of crashing" $
+          stalePoll == Just latest
+      ]
+  when (verbosity == Axioms) $ putStrLn "idle followers under concurrent polling"
+  idleRoot <- tempRoot "free-agent-idle-followers"
+  idleSeeded <- loadLog idleRoot
+  let oneShot =
+        Channel
+          (K (\((seen, st), batch) -> pure (seen <> map (post . snd) batch, st)))
+          (K (\(seen, st) -> pure ((seen, st), if null seen then Continue else Halt)))
+      startIdle = do
+        out <- newEmptyMVar
+        _ <- forkIO $ tailLog idleRoot ["test"] 0 oneShot ([], idleSeeded) >>= putMVar out
+        pure out
+  idleOuts <- replicateM 3 startIdle
+  threadDelay 1_500_000
+  externalIdle <- loadLog idleRoot
+  _ <- commitOne idleRoot externalIdle (OPost ["human"] ["test"] [] "wake")
+  idleResults <- forM idleOuts $ \out -> timeout 5_000_000 (takeMVar out)
+  idleChecks <-
+    sequence
+      [ checkV verbosity "three idle followers all receive one external commit after an idle poll window" $
+          case sequence idleResults of
+            Nothing -> False
+            Just results -> all (\case (seen, _) -> seen == ["wake"]) results
+      ]
+  removePathForcibly idleRoot
   when (verbosity == Axioms) $ putStrLn "transaction recovery"
   recoveryChecks <-
     sequence
@@ -219,4 +268,4 @@ busFileTopic verbosity = do
       and stressChecks
   removePathForcibly concurrentRoot
   removePathForcibly root
-  pure (followChecks <> [pointerCheck] <> recoveryChecks <> stateChecks <> [controlledCheck, stressCheck])
+  pure (followChecks <> [pointerCheck] <> lockChecks <> idleChecks <> recoveryChecks <> stateChecks <> [controlledCheck, stressCheck])
