@@ -65,6 +65,16 @@ module FreeAgent.Backend
     recoverSession,
     cancelSession,
     closeSession,
+    CliRun (..),
+    RunInput (..),
+    RunResult (..),
+    RunReport (..),
+    CliLegs (..),
+    decodeRunReport,
+    runCliResult,
+    applyCliPersistence,
+    cliPreSpawn,
+    runCliWith,
   )
 where
 
@@ -86,7 +96,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
 import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpSelection (..), AcpSessionInfo (..), AcpTurnPolicy (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpApplySelection, acpCancel, acpCloseSession, acpConfig, acpConfigOptionsFromResponse, acpInitialize, acpNewSessionInfo, acpResumeSession, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBody, dshPromptLegs, emptyAcpSelection, frameUpdate, jsonToInt, openAcp, openDshChannel, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult, renderAcpProtocolError)
-import FreeAgent.Backend.Cli (Cli (..), StderrPolicy (..), cliCeiling, cliDetached, cliExhausted, cliInterrupted, cliScrub, cliStale, dshCli, hermesCli, kimiCli)
+import FreeAgent.Backend.Cli (Cli (..), StderrPolicy (..), cliCeiling, cliDetached, cliExhausted, cliInterrupted, cliScrub, cliStale, dshCli, hermesCli, kimiCli, routeStderr)
 import FreeAgent.Backend.Gateway (GatewayClient (..), GatewayConfig (..), openGateway, parseSseFrame)
 import FreeAgent.Backend.StdPorts (frameAgent, sseMarks)
 import Network.HTTP.Client hiding (defaultRequest)
@@ -95,7 +105,7 @@ import Network.HTTP.Types.Status (statusCode)
 import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (-<.>))
-import System.IO (hClose, hPutStr)
+import System.IO (Handle, hClose, hPutStr)
 import System.Process (ProcessHandle, StdStream (CreatePipe), createProcess, proc, terminateProcess, waitForProcess)
 import System.Process qualified as Process
 
@@ -834,6 +844,7 @@ data RunReport = RunReport
     reportInterrupted :: Bool,
     reportExitReason :: Maybe Text
   }
+  deriving (Eq, Show)
 
 decodeRunReport :: BS.ByteString -> Maybe RunReport
 decodeRunReport bytes = case decodeJson bytes of
@@ -854,6 +865,173 @@ decodeRunReport bytes = case decodeJson bytes of
       Just (JBool value) -> Just value
       _ -> Nothing
 
+-- | Pure description of one CLI invocation before the process is spawned:
+-- recipe, resolved argv/stdin, stored session id and recovery flag.
+data CliRun = CliRun
+  { cliRunRecipe :: Cli,
+    cliRunArgv :: [String],
+    cliRunStdin :: String,
+    cliRunStored :: Maybe Text,
+    cliRunRecovering :: Bool
+  }
+
+-- | Observed result of one spawned CLI process plus the cancellation flag
+-- sampled after it exits.
+data RunInput = RunInput
+  { runExit :: ExitCode,
+    runStdout :: Text,
+    runStderr :: Text,
+    runReportRaw :: Maybe Text,
+    runReport :: Maybe RunReport,
+    runCancelled :: Bool
+  }
+  deriving (Eq, Show)
+
+-- | Pure result of one CLI run: terminal outcome, routed output emissions,
+-- evidence, session-write decision, and stderr-tee decision.
+data RunResult = RunResult
+  { runResultOutcome :: BackendOutcome,
+    runResultOutputs :: [BackendOutput],
+    runResultEvidence :: BackendEvidence,
+    runResultSessionWrite :: Maybe Text,
+    runResultTee :: Maybe (FilePath, Text),
+    runResultReply :: Text,
+    runResultStdout :: Text,
+    runResultStderr :: Text
+  }
+  deriving (Eq, Show)
+
+-- | Pure CLI run transition shared by pure and production interpretations.
+-- Routes stderr, builds evidence, chooses the precedence-ordered outcome,
+-- selects emitted outputs, and decides session persistence and stderr tee.
+runCliResult :: CliRun -> RunInput -> RunResult
+runCliResult run input =
+  let cli = cliRunRecipe run
+      out = runStdout input
+      err = runStderr input
+      raw = out <> err
+      routed = routeStderr (cliStderr cli) err
+      reply = cliScrub cli (out <> routed)
+      sid = (runReport input >>= reportSession) <|> cliSessionId cli raw
+      code = runExit input
+      exit = case code of ExitSuccess -> 0; ExitFailure n -> n
+      evidence =
+        BackendEvidence
+          (Just exit)
+          sid
+          raw
+          (runReport input >>= reportExitReason)
+          (runReportRaw input)
+          Nothing
+      ceilingByReport = code == ExitFailure 2 && maybe False reportPartial (runReport input)
+      interruptedByReport = maybe False reportInterrupted (runReport input)
+      outcome
+        | runCancelled input = Cancelled evidence
+        | not (cliRunRecovering run) && isJust (cliRunStored run) && cliStale cli code raw =
+            Stale raw evidence
+        | cliCeiling code raw || ceilingByReport = Ceiling raw evidence
+        | cliInterrupted code raw || interruptedByReport = Interrupted raw evidence
+        | cliExhausted cli code raw = Exhausted raw evidence
+        | cliDetached code raw = Detached raw evidence
+        | code /= ExitSuccess =
+            Failed ProcessFailure ("process exited " <> T.pack (show exit)) evidence
+        | otherwise = Completed evidence
+   in RunResult
+        { runResultOutcome = outcome,
+          runResultOutputs = cliOutputs outcome reply out err,
+          runResultEvidence = evidence,
+          runResultSessionWrite = sid,
+          runResultTee = fmap (\path -> (path, err)) (cliStderrTee cli),
+          runResultReply = reply,
+          runResultStdout = out,
+          runResultStderr = err
+        }
+
+cliOutputs :: BackendOutcome -> Text -> Text -> Text -> [BackendOutput]
+cliOutputs outcome reply out err = case outcome of
+  Completed _ -> [BackendOutput ReplyOutput reply | not (T.null reply)]
+  _ ->
+    [BackendOutput StdoutOutput out | not (T.null out)]
+      <> [BackendOutput StderrOutput err | not (T.null err)]
+
+-- | Fold the session-persistence effect result into a run result. A write
+-- failure qualifies a Detached outcome and converts every other outcome into
+-- a ProcessFailure, re-routing outputs for the changed outcome.
+applyCliPersistence :: RunResult -> Either Text () -> RunResult
+applyCliPersistence result persisted = case persisted of
+  Right () -> result
+  Left err ->
+    let outcome = case runResultOutcome result of
+          Detached why evidence ->
+            Detached (why <> "; session persistence failed: " <> err) evidence
+          _ -> Failed ProcessFailure err (runResultEvidence result)
+     in result
+          { runResultOutcome = outcome,
+            runResultOutputs =
+              cliOutputs outcome (runResultReply result) (runResultStdout result) (runResultStderr result)
+          }
+
+-- | Pure pre-spawn cancellation decision: a cancelled turn settles without
+-- spawning, reading, persisting, or emitting.
+cliPreSpawn :: Bool -> Maybe BackendOutcome
+cliPreSpawn cancelled
+  | cancelled = Just (Cancelled emptyEvidence)
+  | otherwise = Nothing
+
+-- | Named effect legs of one CLI process run. Spawn acquires the process and
+-- its pipe pumps, write feeds stdin, read joins drained stdout/stderr, wait
+-- reaps the exit code, terminate signals it, tee appends the raw stderr log,
+-- persist writes the session id, and emit routes one output event. The
+-- report/cancellation legs expose the remaining primitives the runner needs
+-- without owning outcome or persistence policy.
+data CliLegs m h = CliLegs
+  { cliSpawn :: FilePath -> [String] -> m (Either Text h),
+    cliWrite :: h -> String -> m (),
+    cliRead :: h -> m (Text, Text),
+    cliWait :: h -> m ExitCode,
+    cliTerminate :: h -> m (),
+    cliTee :: FilePath -> Text -> m (),
+    cliPersist :: FilePath -> Text -> m (Either Text ()),
+    cliEmit :: BackendOutput -> m (),
+    cliCancelled :: m Bool,
+    cliClearReport :: Maybe FilePath -> m (),
+    cliReadReport :: Maybe FilePath -> m (Maybe Text, Maybe RunReport)
+  }
+
+-- | Drive one CLI run over named legs. The runner sequences effect
+-- primitives and delegates outcome, routing, evidence, session-write and tee
+-- decisions to 'runCliResult' and 'applyCliPersistence'.
+runCliWith :: (Monad m) => CliLegs m h -> CliRun -> m BackendOutcome
+runCliWith legs run0 = do
+  cancelledFirst <- cliCancelled legs
+  case cliPreSpawn cancelledFirst of
+    Just outcome -> pure outcome
+    Nothing -> do
+      cliClearReport legs (cliSessionReport (cliRunRecipe run0))
+      spawned <- cliSpawn legs (cliCommand (cliRunRecipe run0)) (cliRunArgv run0)
+      case spawned of
+        Left err -> pure (Unavailable err)
+        Right handle -> runCliHandle legs run0 handle
+
+runCliHandle :: (Monad m) => CliLegs m h -> CliRun -> h -> m BackendOutcome
+runCliHandle legs run0 handle = do
+  cancelledNow <- cliCancelled legs
+  when cancelledNow (cliTerminate legs handle)
+  cliWrite legs handle (cliRunStdin run0)
+  code <- cliWait legs handle
+  (out, err) <- cliRead legs handle
+  let recipe = cliRunRecipe run0
+  (reportRaw, report) <- cliReadReport legs (cliSessionReport recipe)
+  wasCancelled <- cliCancelled legs
+  let result = runCliResult run0 (RunInput code out err reportRaw report wasCancelled)
+  forM_ (runResultTee result) $ \(path, errText) -> cliTee legs path errText
+  persisted <- case runResultSessionWrite result of
+    Nothing -> pure (Right ())
+    Just sid -> cliPersist legs (cliSessionFile recipe) sid
+  let finalResult = applyCliPersistence result persisted
+  mapM_ (cliEmit legs) (runResultOutputs finalResult)
+  pure (runResultOutcome finalResult)
+
 runProcess :: Cli -> SessionState -> Active -> BackendRequest -> IO BackendOutcome
 runProcess cli state turn request = do
   stored <- case requestSession request of
@@ -862,7 +1040,15 @@ runProcess cli state turn request = do
           readWirePostSession (cliSessionFile cli)
     ResumeSession sid -> pure (Just sid)
     _ -> pure Nothing
-  runCli cli state turn stored False (cliArgv cli (requestText request) stored) (cliStdin cli (requestText request))
+  let run0 =
+        CliRun
+          { cliRunRecipe = cli,
+            cliRunArgv = cliArgv cli (requestText request) stored,
+            cliRunStdin = cliStdin cli (requestText request),
+            cliRunStored = stored,
+            cliRunRecovering = False
+          }
+  runCliIO (ioCliLegs state turn) run0
 
 -- | Reattach through a recipe that accepts only a session id. No prompt is
 -- passed on argv or stdin; a missing recipe or id leaves the outcome detached.
@@ -870,7 +1056,16 @@ runRecovery :: Cli -> SessionState -> Active -> IO BackendOutcome
 runRecovery cli state turn = do
   stored <- readWirePostSession (cliSessionFile cli)
   outcome <- case (stored, cliRecoveryArgv cli) of
-    (Just sid, Just recoveryArgv) -> runCli cli state turn stored True (recoveryArgv sid) ""
+    (Just sid, Just recoveryArgv) ->
+      let run0 =
+            CliRun
+              { cliRunRecipe = cli,
+                cliRunArgv = recoveryArgv sid,
+                cliRunStdin = "",
+                cliRunStored = stored,
+                cliRunRecovering = True
+              }
+       in runCliIO (ioCliLegs state turn) run0
     _ -> pure (Detached "no stored session or no-prompt recovery recipe" emptyEvidence)
   pure $ case outcome of
     Failed kind why evidence -> Detached ("reattachment " <> T.pack (show kind) <> ": " <> why) evidence
@@ -878,87 +1073,92 @@ runRecovery cli state turn = do
     Unavailable why -> Detached ("reattachment unavailable: " <> why) emptyEvidence
     _ -> outcome
 
-runCli :: Cli -> SessionState -> Active -> Maybe Text -> Bool -> [String] -> String -> IO BackendOutcome
-runCli cli state turn stored recovering argv input = do
-  cancelled <- readIORef (activeCancelled turn)
-  if cancelled
-    then pure (Cancelled emptyEvidence)
-    else do
-      forM_ (cliSessionReport cli) $ \path ->
-        catch (removeFile path) (\(_ :: IOException) -> pure ())
+runCliIO :: CliLegs IO h -> CliRun -> IO BackendOutcome
+runCliIO legs run0 = do
+  cancelledFirst <- cliCancelled legs
+  case cliPreSpawn cancelledFirst of
+    Just outcome -> pure outcome
+    Nothing -> do
+      cliClearReport legs (cliSessionReport (cliRunRecipe run0))
+      spawned <- cliSpawn legs (cliCommand (cliRunRecipe run0)) (cliRunArgv run0)
+      case spawned of
+        Left err -> pure (Unavailable err)
+        Right handle ->
+          runCliHandle legs run0 handle
+            `onException` (cliTerminate legs handle >> void (cliWait legs handle))
+
+data CliProcess = CliProcess
+  { cliProcessHandle :: ProcessHandle,
+    cliProcessStdin :: Handle,
+    cliProcessOut :: MVar BS.ByteString,
+    cliProcessErr :: MVar BS.ByteString
+  }
+
+ioCliLegs :: SessionState -> Active -> CliLegs IO CliProcess
+ioCliLegs state turn =
+  CliLegs
+    { cliSpawn = spawn,
+      cliWrite = write,
+      cliRead = readPipes,
+      cliWait = wait,
+      cliTerminate = terminate,
+      cliTee = tee,
+      cliPersist = persist,
+      cliEmit = \output -> emitText state (outputChannel output) (outputText output),
+      cliCancelled = readIORef (activeCancelled turn),
+      cliClearReport = \mPath ->
+        forM_ mPath $ \path ->
+          catch (removeFile path) (\(_ :: IOException) -> pure ()),
+      cliReadReport = \mPath -> maybe (pure (Nothing, Nothing)) readRunReport mPath
+    }
+  where
+    spawn command argv = do
       created <-
         try @IOException $
           createProcess
-            (proc (cliCommand cli) argv)
+            (proc command argv)
               { Process.std_in = CreatePipe,
                 Process.std_out = CreatePipe,
                 Process.std_err = CreatePipe
               }
       case created of
-        Left err -> pure (Unavailable (T.pack (displayException err)))
-        Right (Just stdinH, Just stdoutH, Just stderrH, handle) ->
-          flip onException (terminateProcess handle >> void (waitForProcess handle)) $ do
-            writeIORef (activeProcess turn) (Just handle)
-            cancelledNow <- readIORef (activeCancelled turn)
-            when cancelledNow (terminateProcess handle)
-            outVar <- newEmptyMVar
-            errVar <- newEmptyMVar
-            _ <- forkIO (BS.hGetContents stdoutH >>= putMVar outVar)
-            _ <- forkIO (BS.hGetContents stderrH >>= putMVar errVar)
-            if null input
-              then hClose stdinH
-              else void $ forkIO $ catch (hPutStr stdinH input >> hClose stdinH) (\(_ :: IOException) -> pure ())
-            code <- waitForProcess handle
-            out <- TE.decodeUtf8 <$> readMVar outVar
-            err <- TE.decodeUtf8 <$> readMVar errVar
-            writeIORef (activeProcess turn) Nothing
-            forM_ (cliStderrTee cli) $ \path ->
+        Left err -> pure (Left (T.pack (displayException err)))
+        Right (Just stdinH, Just stdoutH, Just stderrH, handle) -> do
+          writeIORef (activeProcess turn) (Just handle)
+          outVar <- newEmptyMVar
+          errVar <- newEmptyMVar
+          _ <- forkIO (BS.hGetContents stdoutH >>= putMVar outVar)
+          _ <- forkIO (BS.hGetContents stderrH >>= putMVar errVar)
+          pure (Right (CliProcess handle stdinH outVar errVar))
+        Right _ -> pure (Left "createProcess did not return all requested pipes")
+    write process input =
+      if null input
+        then hClose (cliProcessStdin process)
+        else
+          void $
+            forkIO $
               catch
-                (createDirectoryIfMissing True (takeDirectory path) >> TIO.appendFile path err)
+                (hPutStr (cliProcessStdin process) input >> hClose (cliProcessStdin process))
                 (\(_ :: IOException) -> pure ())
-            (reportRaw, report) <- maybe (pure (Nothing, Nothing)) readRunReport (cliSessionReport cli)
-            wasCancelled <- readIORef (activeCancelled turn)
-            let raw = out <> err
-                routed = case cliStderr cli of
-                  StderrDrop -> ""
-                  StderrMerge -> err
-                  StderrMark
-                    | T.null (T.strip err) -> ""
-                    | otherwise -> "\n-- stderr --\n" <> err
-                reply = cliScrub cli (out <> routed)
-                sid = (report >>= reportSession) <|> cliSessionId cli raw
-                exit = case code of ExitSuccess -> 0; ExitFailure n -> n
-                evidence = BackendEvidence (Just exit) sid raw (report >>= reportExitReason) reportRaw Nothing
-                ceilingByReport = code == ExitFailure 2 && maybe False reportPartial report
-                interruptedByReport = maybe False reportInterrupted report
-                outcome
-                  | wasCancelled = Cancelled evidence
-                  | not recovering && isJust stored && cliStale cli code raw = Stale raw evidence
-                  | cliCeiling code raw || ceilingByReport = Ceiling raw evidence
-                  | cliInterrupted code raw || interruptedByReport = Interrupted raw evidence
-                  | cliExhausted cli code raw = Exhausted raw evidence
-                  | cliDetached code raw = Detached raw evidence
-                  | code /= ExitSuccess = Failed ProcessFailure ("process exited " <> T.pack (show exit)) evidence
-                  | otherwise = Completed evidence
-            -- Session identity is thread state: persist it whenever the backend
-            -- exposes it, not only on completion.
-            finalOutcome <- persist sid outcome evidence
-            case finalOutcome of
-              Completed _ -> emitText state ReplyOutput reply
-              _ -> do
-                emitText state StdoutOutput out
-                emitText state StderrOutput err
-            pure finalOutcome
-        Right _ -> pure (Unavailable "createProcess did not return all requested pipes")
-  where
-    persist Nothing outcome _ = pure outcome
-    persist (Just newSid) outcome evidence = do
-      written <- try @IOException (writeWirePostSession (cliSessionFile cli) newSid)
+    readPipes process = do
+      out <- TE.decodeUtf8 <$> readMVar (cliProcessOut process)
+      err <- TE.decodeUtf8 <$> readMVar (cliProcessErr process)
+      writeIORef (activeProcess turn) Nothing
+      pure (out, err)
+    wait process = waitForProcess (cliProcessHandle process)
+    terminate process =
+      catch
+        (terminateProcess (cliProcessHandle process))
+        (\(_ :: IOException) -> pure ())
+    tee path err =
+      catch
+        (createDirectoryIfMissing True (takeDirectory path) >> TIO.appendFile path err)
+        (\(_ :: IOException) -> pure ())
+    persist path sid = do
+      written <- try @IOException (writeWirePostSession path sid)
       pure $ case written of
-        Right () -> outcome
-        Left writeErr -> case outcome of
-          Detached why _ -> Detached (why <> "; session persistence failed: " <> T.pack (displayException writeErr)) evidence
-          _ -> Failed ProcessFailure (T.pack (displayException writeErr)) evidence
+        Right () -> Right ()
+        Left err -> Left (T.pack (displayException err))
 
 readWirePostSession :: FilePath -> IO (Maybe Text)
 readWirePostSession path = do
