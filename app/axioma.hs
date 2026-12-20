@@ -10,6 +10,7 @@ import Axioma.Backend.Gateway (gatewayTopic)
 import Axioma.Backend.StdPorts (stdPortsTopic)
 import Axioma.Backend.Usage (usageTopic)
 import Axioma.Cli.Bus (cliBusTopic)
+import Axioma.Parity (parityTopic)
 import Axioma.Protocol.Bus (busTopic)
 import Axioma.Protocol.BusFile (busFileTopic)
 import Axioma.Protocol.Heartbeat (heartbeatTopic)
@@ -37,6 +38,7 @@ topics =
     ("recovery", "detached process recovery through reattachment or continuation", recoveryTopic),
     ("stop", "red stop button, marker, and single live seat", stopTopic),
     ("acp", "ACP scripted protocol and body witnesses", acpTopic),
+    ("parity", "scripted Hermes/DSH differential parity matrix", parityTopic),
     ("activity", "independent activity sampling", activityTopic),
     ("usage", "Hermes latest-prompt usage anchor", usageTopic)
   ]

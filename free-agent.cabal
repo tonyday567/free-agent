@@ -116,6 +116,7 @@ executable free-agent-axioma
     Axioma.Protocol.RunnerTail
     Axioma.Protocol.Runtime
     Axioma.Protocol.Stop
+    Axioma.Parity
     Axioma.Test
 
   build-depends:
