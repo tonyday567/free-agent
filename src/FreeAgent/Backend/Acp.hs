@@ -28,6 +28,7 @@ module FreeAgent.Backend.Acp
     defaultAcpConfig,
     AcpProfile (..),
     AcpSettlement (..),
+    AcpTurnPolicy (..),
     kimiAcpProfile,
     dshAcpProfile,
     AcpSelection (..),
@@ -85,10 +86,9 @@ module FreeAgent.Backend.Acp
     AcpEmission (..),
     AcpProtocolError (..),
     renderAcpProtocolError,
-    AcpSessionHandle (..),
+    AcpClientLease (..),
     DshLegs (..),
     dshPromptLegs,
-    dshPromptLegsWith,
     dshLiveChannel,
     acquireDshHandle,
     releaseDshHandle,
@@ -142,6 +142,16 @@ data AcpSettlement
     AcpOrdered
   | -- | Kimi keeps draining trailing updates for the given microseconds.
     AcpDrain Int
+  deriving (Eq, Show)
+
+-- | Pure prompt-turn policy: prompt deadline window and post-response
+-- settlement. One owner for policy; 'DshLegs' carries only effect actions.
+data AcpTurnPolicy = AcpTurnPolicy
+  { -- | Prompt response deadline in microseconds.
+    turnPromptMicros :: Int,
+    -- | Post-response update settlement.
+    turnSettlement :: AcpSettlement
+  }
   deriving (Eq, Show)
 
 -- | Small backend-profile record separating ACP protocol core from quirks.
@@ -914,13 +924,11 @@ renderAcpProtocolError = \case
   AcpEmitAfterSettlement -> "acp: emit after prompt settlement"
   AcpEmitPoisoned -> "acp: emit after prompt timeout"
 
--- | The live ACP client/session resource payload carried by a 'DshChannel'
--- while its 'dshHandle' is 'Just'. The production runner supplies it through
--- the acquire/release effect legs; pure interpretations use an opaque token.
-data AcpSessionHandle = AcpSessionHandle
-  { acpHandleClient :: AcpClient,
-    acpHandleSession :: SessionId
-  }
+-- | Lease payload carried by a 'DshChannel' while its 'dshHandle' is 'Just'.
+-- The session id lives only in 'dshSession'; the production runner acquires
+-- this lease through the acquire/release effect legs and pure interpretations
+-- use an opaque token.
+newtype AcpClientLease = AcpClientLease {acpLeaseClient :: AcpClient}
 
 -- | Pure dsh prompt-turn protocol state with the resource lifecycle visible:
 -- @dshHandle@ moves @Nothing -> Just handle -> Nothing@ under acquire/release.
@@ -943,9 +951,9 @@ data AcpEmission
   deriving (Eq, Show)
 
 -- | Named effect legs of one prompt turn. Production supplies IO legs; pure
--- witnesses supply scripted legs in a deterministic state monad. Clocks and
--- deadlines are passed to the pure transitions as inputs; 'dshClock' is the
--- runner seam that supplies the current time.
+-- witnesses supply scripted legs in a deterministic state monad. Policy
+-- (prompt window and settlement) lives in 'AcpTurnPolicy'; clocks and
+-- deadlines are supplied through 'dshClock' at event time.
 data DshLegs m h = DshLegs
   { dshAcquire :: m h,
     dshRelease :: h -> m (),
@@ -954,42 +962,36 @@ data DshLegs m h = DshLegs
     dshReadFrame :: h -> Int -> m (Maybe Json),
     dshClock :: m UTCTime,
     dshAnswerReverse :: h -> Int -> Text -> Json -> m (),
-    dshLogTranscript :: Text -> Text -> m (),
-    dshAfterSend :: m (),
-    dshSettlement :: AcpSettlement
+    dshAfterSend :: m ()
   }
 
 -- | Production prompt-turn legs over one ACP client. The caller owns the
--- process lifecycle; acquire wraps the client as a live handle and release
--- drops that lease in the visible lifecycle channel. 'dshPromptLegsWith'
--- lets an owning runner supply a real release effect.
-dshPromptLegs :: AcpClient -> SessionId -> IO () -> DshLegs IO AcpSessionHandle
-dshPromptLegs = dshPromptLegsWith (\_ -> pure ())
-
-dshPromptLegsWith :: (AcpSessionHandle -> IO ()) -> AcpClient -> SessionId -> IO () -> DshLegs IO AcpSessionHandle
-dshPromptLegsWith release client sid afterPrompt = legs
+-- process/session close across turns; 'dshRelease' is the explicit default
+-- lease drop, and an owning runner can fill 'dshRelease' in its own
+-- 'DshLegs' record when it owns the resource close.
+dshPromptLegs :: AcpClient -> IO () -> DshLegs IO AcpClientLease
+dshPromptLegs client afterPrompt =
+  DshLegs
+    { dshAcquire = pure (AcpClientLease client),
+      dshRelease = \_ -> pure (),
+      dshSendRequest = \handle method params ->
+        acpSendRequestWithLog logger (acpLeaseClient handle) method params,
+      dshSendCancel = \handle session ->
+        acpCancelWithLog logger (acpLeaseClient handle) session,
+      dshReadFrame = \handle micros ->
+        acpReadFrameWithLog logger (acpLeaseClient handle) micros,
+      dshClock = getCurrentTime,
+      dshAnswerReverse = \handle rid method params ->
+        acpAnswerWithLog logger (acpLeaseClient handle) rid method params,
+      dshAfterSend = afterPrompt
+    }
   where
-    legs =
-      DshLegs
-        { dshAcquire = pure (AcpSessionHandle client sid),
-          dshRelease = release,
-          dshSendRequest = \handle method params ->
-            acpSendRequestWithLog (dshLogTranscript legs) (acpHandleClient handle) method params,
-          dshSendCancel = \handle session ->
-            acpCancelWithLog (dshLogTranscript legs) (acpHandleClient handle) session,
-          dshReadFrame = \handle micros ->
-            acpReadFrameWithLog (dshLogTranscript legs) (acpHandleClient handle) micros,
-          dshClock = getCurrentTime,
-          dshAnswerReverse = \handle rid method params ->
-            acpAnswerWithLog (dshLogTranscript legs) (acpHandleClient handle) rid method params,
-          dshLogTranscript = logFrame client,
-          dshAfterSend = afterPrompt,
-          dshSettlement = acpProfileSettlement (acpProfile (acpConfig client))
-        }
+    logger = logFrame client
 
--- | A live prompt-channel state holding the given client/session handle.
-dshLiveChannel :: AcpClient -> SessionId -> DshChannel AcpSessionHandle
-dshLiveChannel client sid = DshChannel (Just (AcpSessionHandle client sid)) sid AcpDone []
+-- | A live prompt-channel state holding a lease on the given client. Session
+-- identity is carried only by the channel.
+dshLiveChannel :: AcpClient -> SessionId -> DshChannel AcpClientLease
+dshLiveChannel client sid = DshChannel (Just (AcpClientLease client)) sid AcpDone []
 
 -- | Acquire the live handle into a closed channel state.
 acquireDshHandle :: h -> DshChannel h -> Either AcpProtocolError (DshChannel h)
@@ -1041,15 +1043,16 @@ dshPromptParams sid promptText =
 
 -- | Pure commit transition for one act. The prompt deadline is anchored at
 -- the event time sampled through 'dshClock' after the send and after-send
--- effects, so send/after-send latency cannot shorten the prompt budget.
+-- effects; its window comes from 'turnPromptMicros' in the supplied
+-- 'AcpTurnPolicy'.
 dshCommit ::
   (Monad m) =>
   DshLegs m h ->
-  Int ->
+  AcpTurnPolicy ->
   DshAct ->
   DshChannel h ->
   m (Either AcpProtocolError (DshChannel h))
-dshCommit legs micros act channel = case dshHandle channel of
+dshCommit legs policy act channel = case dshHandle channel of
   Nothing -> pure (Left AcpNoHandle)
   Just handle -> case act of
     Cancel -> do
@@ -1060,7 +1063,7 @@ dshCommit legs micros act channel = case dshHandle channel of
         rid <- dshSendRequest legs handle "session/prompt" (dshPromptParams (dshSession channel) promptText)
         dshAfterSend legs
         sentAt <- dshClock legs
-        let deadline = addUTCTime (fromIntegral micros / 1_000_000) sentAt
+        let deadline = addUTCTime (fromIntegral (turnPromptMicros policy) / 1_000_000) sentAt
         pure (Right channel {dshPhase = AcpAwaiting rid deadline, dshMessages = []})
       AcpPoisoned -> pure (Left AcpPromptPoisoned)
       _ -> pure (Left AcpPromptAlreadyActive)
@@ -1069,16 +1072,17 @@ dshCommit legs micros act channel = case dshHandle channel of
 -- 'dshClock' for the expiry guard and read budget before reading, and samples
 -- it again after a correlated response arrives under 'AcpDrain' so the drain
 -- window is anchored at response time rather than before the blocking read.
--- Frame classification, request correlation, reverse-RPC dispatch, ordered
--- versus drained settlement, drain window, timeout poison, and terminal
--- emission are all decided here.
+-- Settlement policy is owned once by the supplied 'AcpTurnPolicy'. Frame
+-- classification, request correlation, reverse-RPC dispatch, ordered versus
+-- drained settlement, drain window, timeout poison, and terminal emission are
+-- all decided here.
 dshEmit ::
   (Monad m) =>
   DshLegs m h ->
-  AcpSettlement ->
+  AcpTurnPolicy ->
   DshChannel h ->
   m (Either AcpProtocolError (DshChannel h, AcpEmission))
-dshEmit legs settlement channel = case dshHandle channel of
+dshEmit legs policy channel = case dshHandle channel of
   Nothing -> pure (Left AcpNoHandle)
   Just handle -> case dshPhase channel of
     AcpDone -> pure (Left AcpEmitAfterSettlement)
@@ -1096,7 +1100,7 @@ dshEmit legs settlement channel = case dshHandle channel of
                   updated = channel {dshMessages = raw : dshMessages channel}
               serviceReverse legs handle frame
               if dshResponseMatches rid frame
-                then case settlement of
+                then case turnSettlement policy of
                   AcpOrdered -> pure (Right (settleDshChannel updated (Just raw) AcpDone))
                   AcpDrain drainMicros -> do
                     respondedAt <- dshClock legs
@@ -1133,12 +1137,12 @@ settleDshChannel channel response phase =
 
 -- | The decomposed dsh ACP machine. Its first component acquires a visible
 -- handle when the initial channel is closed, then commits the first act; the
--- body commit and emit legs use the same pure transitions with runner legs.
--- The supplied post-prompt action is runner-local.
+-- body commit and emit transitions take the same pure 'AcpTurnPolicy' and
+-- runner legs. The supplied post-prompt action is runner-local.
 type DshBody h = (K IO DshAct (DshChannel h), Body (,) (,) (DshChannel h) (DshChannel h) (K IO) DshAct AcpEmission)
 
-dshBody :: DshLegs IO h -> Int -> DshChannel h -> DshBody h
-dshBody legs micros initial =
+dshBody :: DshLegs IO h -> AcpTurnPolicy -> DshChannel h -> DshBody h
+dshBody legs policy initial =
   ( K $ \act -> openInitial >>= \channel -> commitChannel (channel, act),
     Channel (K commitChannel) (K emitChannel)
   )
@@ -1149,10 +1153,10 @@ dshBody legs micros initial =
         opened <- openDshChannel legs (dshSession initial)
         either (ioError . userError . T.unpack . renderAcpProtocolError) pure opened
     commitChannel (channel, act) = do
-      result <- dshCommit legs micros act channel
+      result <- dshCommit legs policy act channel
       either (ioError . userError . T.unpack . renderAcpProtocolError) pure result
     emitChannel channel = do
-      result <- dshEmit legs (dshSettlement legs) channel
+      result <- dshEmit legs policy channel
       either (ioError . userError . T.unpack . renderAcpProtocolError) pure result
 
 budgetLeft :: Int -> UTCTime -> IO Int
@@ -1188,7 +1192,8 @@ acpPromptWithResponse = acpPromptWithResponseOnSend (pure ())
 -- cancellation installation ordered after prompt submission.
 acpPromptWithResponseOnSend :: IO () -> AcpClient -> Int -> SessionId -> Text -> IO (Maybe Json, PromptResult)
 acpPromptWithResponseOnSend onSend client micros sid promptText = do
-  let legs = dshPromptLegs client sid onSend
+  let legs = dshPromptLegs client onSend
+      policy = AcpTurnPolicy micros (acpProfileSettlement (acpProfile (acpConfig client)))
   bracket
     (openDshChannel legs sid)
     ( \openedResult -> case openedResult of
@@ -1200,7 +1205,7 @@ acpPromptWithResponseOnSend onSend client micros sid promptText = do
     ( \openedResult -> case openedResult of
         Left err -> ioError (userError (T.unpack (renderAcpProtocolError err)))
         Right opened -> do
-          let (initialise, Channel _ emitBody) = dshBody legs micros opened
+          let (initialise, Channel _ emitBody) = dshBody legs policy opened
           channel <- runK initialise (Prompt promptText)
           (_, response, messages) <- collect emitBody channel
           pure (response, promptResult response messages)

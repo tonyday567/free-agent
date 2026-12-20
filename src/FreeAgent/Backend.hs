@@ -70,7 +70,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
-import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpSelection (..), AcpSessionInfo (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpApplySelection, acpCancel, acpCloseSession, acpConfigOptionsFromResponse, acpInitialize, acpNewSessionInfo, acpResumeSession, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBody, dshPromptLegs, emptyAcpSelection, frameUpdate, jsonToInt, openAcp, openDshChannel, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult, renderAcpProtocolError)
+import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpSelection (..), AcpSessionInfo (..), AcpTurnPolicy (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpApplySelection, acpCancel, acpCloseSession, acpConfig, acpConfigOptionsFromResponse, acpInitialize, acpNewSessionInfo, acpResumeSession, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBody, dshPromptLegs, emptyAcpSelection, frameUpdate, jsonToInt, openAcp, openDshChannel, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult, renderAcpProtocolError)
 import FreeAgent.Backend.Cli (Cli (..), StderrPolicy (..), cliCeiling, cliDetached, cliExhausted, cliInterrupted, cliScrub, cliStale, dshCli, hermesCli, kimiCli)
 import FreeAgent.Backend.Gateway (GatewayClient (..), GatewayConfig (..), openGateway, parseSseFrame)
 import FreeAgent.Backend.StdPorts (frameAgent, sseMarks)
@@ -952,7 +952,8 @@ runAcp micros systemPrompt client sid cancellable cardState state turn request =
               writeIORef (activeCancel turn) cancelPrompt
               cancelledNow <- readIORef (activeCancelled turn)
               when cancelledNow cancelPrompt
-          legs = dshPromptLegs client sid installCancel
+          legs = dshPromptLegs client installCancel
+          policy = AcpTurnPolicy micros (acpProfileSettlement (acpProfile (acpConfig client)))
       result <-
         try @IOException $
           bracket
@@ -966,7 +967,7 @@ runAcp micros systemPrompt client sid cancellable cardState state turn request =
             ( \openedResult -> case openedResult of
                 Left err -> ioError (userError (T.unpack (renderAcpProtocolError err)))
                 Right opened -> do
-                  let (initialise, Channel _ emitFrame) = dshBody legs micros opened
+                  let (initialise, Channel _ emitFrame) = dshBody legs policy opened
                       drive channel = do
                         (next, emission) <- runK emitFrame channel
                         case emission of
