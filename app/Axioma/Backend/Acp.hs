@@ -11,7 +11,7 @@ import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
-import Control.Exception (IOException, bracket, try)
+import Control.Exception (IOException, bracket, throwIO, try)
 import Control.Monad (when)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe, isNothing, mapMaybe)
@@ -44,7 +44,7 @@ import FreeAgent.Backend
     sessionCapabilities,
     sessionStartupFailure,
   )
-import FreeAgent.Backend.Acp (AcpClient (..), AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpProtocolError (..), AcpRoute (..), AcpSelection (..), AcpSessionInfo (..), AcpSettlement (..), AcpTurnPolicy (..), DshAct (..), DshChannel (..), DshLegs (..), Frame (..), PromptResult (..), Update (..), acpAdvertisedRoute, acpApplySelection, acpCloseSession, acpInitialize, acpNewSession, acpNewSessionInfo, acpPrompt, acpResumeSessionInfo, acquireDshHandle, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBody, dshCommit, dshEmit, dshLiveChannel, dshPromptLegs, dshResponseMatches, dshReverseRequest, frameUpdate, jsonToInt, kimiAcpProfile, openDshChannel, promptResult, releaseDshHandle)
+import FreeAgent.Backend.Acp (AcpClient (..), AcpClientLease (..), AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpProtocolError (..), AcpRoute (..), AcpSelection (..), AcpSessionInfo (..), AcpSettlement (..), AcpTurnPolicy (..), DshAct (..), DshChannel (..), DshLegs (..), Frame (..), PromptResult (..), Update (..), acpAdvertisedRoute, acpApplySelection, acpCloseSession, acpInitialize, acpNewSession, acpNewSessionInfo, acpPrompt, acpResumeSessionInfo, acquireDshHandle, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBody, dshCommit, dshEmit, dshLiveChannel, dshPromptLegs, dshResponseMatches, dshReverseRequest, frameUpdate, jsonToInt, kimiAcpProfile, openDshChannel, promptResult, releaseDshHandle)
 import FreeAgent.Backend.Activity
 import FreeAgent.Backend.StdPorts (DoubleStep (..), scriptedDouble)
 import System.Directory (doesFileExist, removePathForcibly)
@@ -1217,6 +1217,10 @@ dshAcceptanceWitness verbosity = do
   when (verbosity == Axioms) $ putStrLn "ACP DSH cleanup acceptance witnesses"
   root <- tempRoot "free-agent-acp-dsh-acceptance"
   let responseLine line = acpResponse (acpRidOf line) "{\"stopReason\":\"end_turn\"}"
+      replyLine text =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\""
+          <> text
+          <> "\"}}}}"
 
   -- Production raw-frame logging without dshLogTranscript on DshLegs.
   let transcript1 = root </> "transcript.jsonl"
@@ -1238,9 +1242,13 @@ dshAcceptanceWitness verbosity = do
     checkV verbosity "acceptance: production raw-frame transcript logging still works after dshLogTranscript leaves DshLegs" transcriptOk
 
   -- Dropping a lease clears DshChannel state while the outer client remains
-  -- usable for a second prompt through a newly acquired lease.
+  -- usable for a second prompt that settles with its reply.
   let transcript2 = root </> "lease.jsonl"
-  pp2 <- scriptedDouble [Reply responseLine, Reply responseLine]
+  pp2 <-
+    scriptedDouble
+      [ ReplyMany (\line -> [replyLine "lease reply", responseLine line]),
+        ReplyMany (\line -> [replyLine "lease reply", responseLine line])
+      ]
   nref2 <- newIORef 1
   let client2 = AcpClient pp2 (defaultAcpConfig {acpTranscript = Just transcript2, acpProfile = dshAcpProfile}) nref2
       legs2 = dshPromptLegs client2 (pure ())
@@ -1265,49 +1273,98 @@ dshAcceptanceWitness verbosity = do
         isNothing handleAfterDrop
           && phaseAfterDrop == AcpDone
           && case response of
-            Just _ -> prStopReason result == Just "end_turn"
+            Just _ -> prReply result == "lease reply" && prStopReason result == Just "end_turn"
             Nothing -> False
       leaseDropOk =
         leaseTurnOk firstTurn
           && leaseTurnOk secondTurn
           && promptFrames == 2
   leaseDropVerdict <-
-    checkV verbosity "acceptance: dropping a lease leaves the outer client usable for a second prompt" leaseDropOk
+    checkV verbosity "acceptance: dropping a lease leaves the outer client usable for a second prompt that settles with its reply" leaseDropOk
 
-  -- Bracketed release runs on normal and throwing/cancel paths (the same
-  -- bracket shape used by acpPromptWithResponseOnSend and Backend.runAcp).
+  -- Bracketed release: record dshRelease, closeDshChannel state, and exercise
+  -- normal cancel plus a throwing body (same bracket shape as the owning
+  -- runners acpPromptWithResponseOnSend and Backend.runAcp).
+  let transcript3 = root </> "bracket-frames.jsonl"
+  pp3 <- scriptedDouble [ReplyMany (\line -> [responseLine line]), Quiet]
+  nref3 <- newIORef 1
+  let client3 = AcpClient pp3 (defaultAcpConfig {acpTranscript = Just transcript3, acpProfile = dshAcpProfile}) nref3
+      policy3 = clientPolicy client3 2_000_000
+      liveChannel = dshLiveChannel client1 "lease-identity"
+      leaseIdentityOk = case dshHandle liveChannel of
+        Just lease ->
+          dshSession liveChannel == "lease-identity"
+            && acpTranscript (acpConfig (acpLeaseClient lease)) == acpTranscript (acpConfig client1)
+        Nothing -> False
   releaseCount <- newIORef (0 :: Int)
+  closedFlags <- newIORef ([] :: [Bool])
   let countedLegs =
-        (dshPromptLegs client1 (pure ()))
+        (dshPromptLegs client3 (pure ()))
           { dshRelease = \_ -> modifyIORef' releaseCount (+ 1)
           }
       releaseOpened openedResult = case openedResult of
         Right opened -> do
-          _ <- closeDshChannel countedLegs opened
-          pure ()
+          closed <- closeDshChannel countedLegs opened
+          modifyIORef' closedFlags (isNothing (dshHandle closed) :)
         Left _ -> pure ()
-      useNormal openedResult = case openedResult of
-        Right _ -> pure ()
+      normalCancelBody openedResult = case openedResult of
+        Right opened -> do
+          let (initialise, Channel commitBody _) = dshBody countedLegs policy3 opened
+          seeded <- runK initialise (Prompt "normal cancel")
+          _ <- runK commitBody (seeded, Cancel)
+          pure ()
         Left _ -> pure ()
       useThrow openedResult = case openedResult of
         Right _ -> ioError (userError "cancel/exception path")
         Left _ -> pure ()
-  _ <- bracket (openDshChannel countedLegs "bracket-normal") releaseOpened useNormal
+  _ <- bracket (openDshChannel countedLegs "bracket-normal") releaseOpened normalCancelBody
   normalReleases <- readIORef releaseCount
   exceptionResult <-
     try @IOException $
       bracket (openDshChannel countedLegs "bracket-cancel") releaseOpened useThrow
   afterException <- readIORef releaseCount
-  let bracketReleaseOk =
+  flags <- readIORef closedFlags
+  frames3 <- readRawFrames transcript3
+  let promptFrames3 = [frame | frame <- frames3, "session/prompt" `T.isInfixOf` frame]
+      cancelFrames3 = [frame | frame <- frames3, "session/cancel" `T.isInfixOf` frame]
+      sessionFramesOk =
+        not (null promptFrames3)
+          && not (null cancelFrames3)
+          && all
+            (\frame -> "sessionId" `T.isInfixOf` frame && "bracket-normal" `T.isInfixOf` frame)
+            (promptFrames3 <> cancelFrames3)
+      bracketReleaseOk =
         normalReleases == 1
           && afterException == 2
+          && length flags == 2
+          && and flags
           && case exceptionResult of
             Left _ -> True
             Right _ -> False
   bracketVerdict <-
-    checkV verbosity "acceptance: bracketed release runs on normal, exception and cancel paths" bracketReleaseOk
+    checkV verbosity "acceptance: bracketed release runs on normal cancel and exception paths, calls release once, and leaves channel closed Nothing" bracketReleaseOk
+  leaseIdentityVerdict <-
+    checkV verbosity "acceptance: session id lives only in DshChannel.dshSession, AcpClientLease holds only the client, and prompt/cancel frames carry the channel session id" $
+      leaseIdentityOk && sessionFramesOk
+
+  -- Named mutation: skip the release finalizer when the body throws; the
+  -- release count must then fail the bracketed-release expectation.
+  let mutantBracket action = do
+        openedResult <- openDshChannel countedLegs "bracket-mutant"
+        result <- try @IOException (action openedResult)
+        case result of
+          Right value -> do
+            releaseOpened openedResult
+            pure value
+          Left err -> throwIO err
+  _ <- try @IOException (mutantBracket useThrow)
+  afterMutant <- readIORef releaseCount
+  let mutantSkipped = afterMutant == afterException
+  bracketMutationVerdict <-
+    checkV verbosity "named mutation: skipping release on exception leaves release count unchanged and fails the bracketed-release witness" $
+      bracketReleaseOk && mutantSkipped
   removePathForcibly root
-  pure [transcriptVerdict, leaseDropVerdict, bracketVerdict]
+  pure [transcriptVerdict, leaseDropVerdict, bracketVerdict, leaseIdentityVerdict, bracketMutationVerdict]
 
 fakeAcpServer :: T.Text
 fakeAcpServer =
