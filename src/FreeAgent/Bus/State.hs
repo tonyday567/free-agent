@@ -31,12 +31,34 @@ module FreeAgent.Bus.State
     modifyBusState,
     saveBusState,
     checkpointBusState,
+    mergeCheckpoint,
+    StateLockChannel (..),
+    stateLockClosed,
+    acquireStateLock,
+    releaseStateLock,
+    StateLockDecision (..),
+    stateLockDecision,
+    stateLockMaxAttempts,
+    stateLockRetryMicros,
+    StateLegs (..),
+    ioStateLegs,
+    acquireStateLockLegs,
+    releaseStateLockLegs,
+    withStateLockLegs,
+    StateKernelError (..),
+    readBusStateWith,
+    writeBusStateWith,
+    updateBusStateWith,
+    loadBusStateWith,
+    SeatAcquireDecision (..),
+    seatProbePid,
+    seatAcquireDecision,
   )
 where
 
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Concurrent (threadDelay)
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, bracket, try)
 import Control.Monad (void)
 import Data.Foldable (toList)
 import Data.Map (Map)
@@ -52,7 +74,7 @@ import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
 import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
-import System.FileLock (SharedExclusive (Exclusive, Shared), withTryFileLock)
+import System.FileLock (FileLock, SharedExclusive (Exclusive, Shared), tryLockFile, unlockFile)
 import System.FilePath ((<.>), (</>))
 import System.Posix.Types (CPid)
 
@@ -131,29 +153,52 @@ recoverTransaction completed current = do
       | pid > cursor -> Just pid
       | otherwise -> Nothing
 
+-- | Which other recorded PID needs a liveness probe before acquisition?
+seatProbePid :: Text -> CPid -> BusState -> Maybe CPid
+seatProbePid name self state = case Map.lookup name (busPids state) of
+  Just pid | pid /= self -> Just pid
+  _ -> Nothing
+
+-- | Pure acquisition decision. A live other PID blocks acquisition; a dead or
+-- absent one (or the caller's own recorded PID) installs the caller. The
+-- caller supplies the optional IO alive-probe result for 'seatProbePid'.
+data SeatAcquireDecision
+  = SeatBlocked CPid
+  | SeatInstall BusState
+  deriving (Eq, Show)
+
+seatAcquireDecision :: Text -> CPid -> Maybe Bool -> BusState -> SeatAcquireDecision
+seatAcquireDecision name self probe state =
+  case seatProbePid name self state of
+    Just pid
+      | probe == Just True -> SeatBlocked pid
+    _ -> SeatInstall (install state)
+  where
+    install current = current {busPids = Map.insert name self (busPids current)}
+
 -- | Atomically acquire one seat name across OS processes. A live recorded PID
 -- wins; a dead or absent PID is replaced while holding the exclusive lock.
 acquireSeat :: FilePath -> BusState -> Text -> CPid -> (CPid -> IO Bool) -> IO (Either Text (Either CPid BusState))
 acquireSeat root initial name self alive = do
   result <- try @IOException $ withBusStateLock root Exclusive $ do
-    exists <- doesFileExist (busStatePath root)
+    exists <- stateFileExists ioStateLegs (busStatePath root)
     loaded <- if exists then readBusState root else pure (Right initial)
     case loaded of
       Left why -> pure (Left why)
-      Right current -> case Map.lookup name (busPids current) of
-        Just pid
-          | pid /= self -> do
-              live <- alive pid
-              if live then pure (Right (Left pid)) else acquire current
-        _ -> acquire current
+      Right current -> case seatProbePid name self current of
+        Just pid -> do
+          live <- alive pid
+          applyDecision (seatAcquireDecision name self (Just live) current)
+        Nothing -> applyDecision (seatAcquireDecision name self Nothing current)
   pure $ case result of
     Left err -> Left (saveError root err)
     Right acquired -> acquired
   where
-    acquire current = do
-      let next = current {busPids = Map.insert name self (busPids current)}
-      writeBusState root next
-      pure (Right (Right next))
+    applyDecision decision = case decision of
+      SeatBlocked holder -> pure (Right (Left holder))
+      SeatInstall next -> do
+        writeBusState root next
+        pure (Right (Right next))
 
 -- | Release a recorded seat PID only when it still belongs to the caller.
 -- Use this to roll back a successful acquisition when a later check (such as
@@ -167,9 +212,159 @@ releaseSeat name self state =
 busStatePath :: FilePath -> FilePath
 busStatePath root = root </> "state.json"
 
+-- ---------------------------------------------------------------------------
+-- Lock lifecycle, retry transition, and explicit legs
+-- ---------------------------------------------------------------------------
+
+-- | Visible state-lock handle lifecycle state.
+newtype StateLockChannel h = StateLockChannel
+  { stateLockHandle :: Maybe h
+  }
+  deriving (Eq, Show)
+
+stateLockClosed :: StateLockChannel h
+stateLockClosed = StateLockChannel Nothing
+
+acquireStateLock :: h -> StateLockChannel h -> StateLockChannel h
+acquireStateLock handle channel = channel {stateLockHandle = Just handle}
+
+releaseStateLock :: StateLockChannel h -> (Maybe h, StateLockChannel h)
+releaseStateLock channel = (stateLockHandle channel, channel {stateLockHandle = Nothing})
+
+-- | Pure retry decision after one failed state-lock attempt. The historical
+-- budget is 20,000 tries with a fixed 500 us delay (about 10 s).
+data StateLockDecision
+  = StateWait Int Int
+  | StateTimedOut
+  deriving (Eq, Show)
+
+stateLockMaxAttempts :: Int
+stateLockMaxAttempts = 20_000
+
+stateLockRetryMicros :: Int
+stateLockRetryMicros = 500
+
+stateLockDecision :: Int -> StateLockDecision
+stateLockDecision remaining
+  | remaining <= 0 = StateTimedOut
+  | otherwise = StateWait (remaining - 1) stateLockRetryMicros
+
+-- | Storage-kernel effect legs. Production supplies 'ioStateLegs'; pure
+-- witnesses substitute scripted lock/file/delay legs.
+data StateLegs m h = StateLegs
+  { stateCreateDirectory :: FilePath -> m (),
+    stateTryLock :: FilePath -> SharedExclusive -> m (Maybe h),
+    stateUnlock :: h -> m (),
+    stateDelayMicros :: Int -> m (),
+    stateFileExists :: FilePath -> m Bool,
+    stateReadFile :: FilePath -> m Text,
+    stateWriteFile :: FilePath -> Text -> m ()
+  }
+
+ioStateLegs :: StateLegs IO FileLock
+ioStateLegs =
+  StateLegs
+    { stateCreateDirectory = createDirectoryIfMissing True,
+      stateTryLock = tryLockFile,
+      stateUnlock = unlockFile,
+      stateDelayMicros = threadDelay,
+      stateFileExists = doesFileExist,
+      stateReadFile = TIO.readFile,
+      stateWriteFile = \path content -> TIO.writeFile path content
+    }
+
+acquireStateLockLegs :: (Monad m) => StateLegs m h -> FilePath -> SharedExclusive -> m (Either FilePath (StateLockChannel h))
+acquireStateLockLegs legs root mode = loop stateLockMaxAttempts
+  where
+    lockPath = busStatePath root <.> "lock"
+    loop remaining
+      | remaining <= 0 = pure (Left lockPath)
+      | otherwise = do
+          result <- stateTryLock legs lockPath mode
+          case result of
+            Just handle -> pure (Right (acquireStateLock handle stateLockClosed))
+            Nothing -> case stateLockDecision remaining of
+              StateTimedOut -> pure (Left lockPath)
+              StateWait next delay -> do
+                stateDelayMicros legs delay
+                loop next
+
+releaseStateLockLegs :: (Monad m) => StateLegs m h -> StateLockChannel h -> m (StateLockChannel h)
+releaseStateLockLegs legs channel = case releaseStateLock channel of
+  (Nothing, closed) -> pure closed
+  (Just handle, closed) -> stateUnlock legs handle >> pure closed
+
+withStateLockLegs :: (Monad m) => StateLegs m h -> FilePath -> SharedExclusive -> (StateLockChannel h -> m a) -> m (Either FilePath a)
+withStateLockLegs legs root mode action = do
+  stateCreateDirectory legs root
+  opened <- acquireStateLockLegs legs root mode
+  case opened of
+    Left lockPath -> pure (Left lockPath)
+    Right channel -> do
+      value <- action channel
+      _ <- releaseStateLockLegs legs channel
+      pure (Right value)
+
+stateLockTimeoutMessage :: FilePath -> String
+stateLockTimeoutMessage lockPath =
+  "FreeAgent.Bus.State: could not acquire " <> lockPath <> " within 10s; lock holder stuck?"
+
+-- ---------------------------------------------------------------------------
+-- Generic snapshot operations and thin IO wrappers
+-- ---------------------------------------------------------------------------
+
+data StateKernelError
+  = StateLockTimedOut FilePath
+  | StateUpdateFailed Text
+  deriving (Eq, Show)
+
+readBusStateWith :: (Monad m) => StateLegs m h -> FilePath -> m (Either Text BusState)
+readBusStateWith legs root = do
+  let path = busStatePath root
+  exists <- stateFileExists legs path
+  if not exists
+    then pure (Right defaultBusState)
+    else do
+      raw <- stateReadFile legs path
+      pure (decodeBusState raw)
+
+writeBusStateWith :: (Monad m) => StateLegs m h -> FilePath -> BusState -> m ()
+writeBusStateWith legs root state =
+  stateWriteFile legs (busStatePath root) (encodeBusState state <> "\n")
+
+updateLockedWith :: (Monad m) => StateLegs m h -> FilePath -> (BusState -> BusState) -> m (Either Text BusState)
+updateLockedWith legs root transition = do
+  loaded <- readBusStateWith legs root
+  case loaded of
+    Left why -> pure (Left why)
+    Right current -> do
+      let next = transition current
+      writeBusStateWith legs root next
+      pure (Right next)
+
+updateBusStateWith :: (Monad m) => StateLegs m h -> FilePath -> (BusState -> BusState) -> m (Either StateKernelError BusState)
+updateBusStateWith legs root transition = do
+  outcome <- withStateLockLegs legs root Exclusive $ \_channel -> updateLockedWith legs root transition
+  pure $ case outcome of
+    Left lockPath -> Left (StateLockTimedOut lockPath)
+    Right (Left why) -> Left (StateUpdateFailed why)
+    Right (Right next) -> Right next
+
+loadBusStateWith :: (Monad m) => StateLegs m h -> FilePath -> m (Either StateKernelError BusState)
+loadBusStateWith legs root = do
+  exists <- stateFileExists legs (busStatePath root)
+  if not exists
+    then pure (Right defaultBusState)
+    else do
+      outcome <- withStateLockLegs legs root Shared $ \_channel -> readBusStateWith legs root
+      pure $ case outcome of
+        Left lockPath -> Left (StateLockTimedOut lockPath)
+        Right (Left why) -> Left (StateUpdateFailed why)
+        Right (Right loaded) -> Right loaded
+
 loadBusState :: FilePath -> IO (Either Text BusState)
 loadBusState root = do
-  exists <- doesFileExist (busStatePath root)
+  exists <- stateFileExists ioStateLegs (busStatePath root)
   if not exists
     then pure (Right defaultBusState)
     else do
@@ -180,15 +375,10 @@ loadBusState root = do
 
 readBusState :: FilePath -> IO (Either Text BusState)
 readBusState root = do
-  let path = busStatePath root
-  exists <- doesFileExist path
-  if not exists
-    then pure (Right defaultBusState)
-    else do
-      content <- try @IOException (TIO.readFile path)
-      pure $ case content of
-        Left err -> Left (readError root err)
-        Right raw -> decodeBusState raw
+  content <- try @IOException (readBusStateWith ioStateLegs root)
+  pure $ case content of
+    Left err -> Left (readError root err)
+    Right loaded -> loaded
 
 readError :: FilePath -> IOException -> Text
 readError root err =
@@ -228,14 +418,7 @@ mergeCheckpoint name local current =
 
 updateBusState :: FilePath -> (BusState -> BusState) -> IO (Either Text BusState)
 updateBusState root transition = do
-  result <- try @IOException $ withBusStateLock root Exclusive $ do
-    loaded <- readBusState root
-    case loaded of
-      Left why -> pure (Left why)
-      Right current -> do
-        let next = transition current
-        writeBusState root next
-        pure (Right next)
+  result <- try @IOException $ withBusStateLock root Exclusive $ updateLockedWith ioStateLegs root transition
   pure $ case result of
     Left err -> Left (saveError root err)
     Right updated -> updated
@@ -251,8 +434,7 @@ saveBusState root state = do
     Right () -> Right ()
 
 writeBusState :: FilePath -> BusState -> IO ()
-writeBusState root state =
-  TIO.writeFile (busStatePath root) (encodeBusState state <> "\n")
+writeBusState root state = writeBusStateWith ioStateLegs root state
 
 saveError :: FilePath -> IOException -> Text
 saveError root err =
@@ -260,20 +442,11 @@ saveError root err =
 
 withBusStateLock :: FilePath -> SharedExclusive -> IO a -> IO a
 withBusStateLock root mode action = do
-  createDirectoryIfMissing True root
-  go (20_000 :: Int)
-  where
-    lockPath = busStatePath root <.> "lock"
-    go 0 =
-      ioError
-        ( userError
-            ("FreeAgent.Bus.State: could not acquire " <> lockPath <> " within 10s; lock holder stuck?")
-        )
-    go n = do
-      result <- withTryFileLock lockPath mode (\_lock -> action)
-      case result of
-        Just value -> pure value
-        Nothing -> threadDelay 500 >> go (n - 1)
+  stateCreateDirectory ioStateLegs root
+  opened <- acquireStateLockLegs ioStateLegs root mode
+  case opened of
+    Left lockPath -> ioError (userError (stateLockTimeoutMessage lockPath))
+    Right channel -> bracket (pure channel) (releaseStateLockLegs ioStateLegs) (const action)
 
 encodeBusState :: BusState -> Text
 encodeBusState state =
