@@ -436,11 +436,7 @@ openAcpBackend backend cfg micros systemPrompt sessionFile cancellable = do
   case opened of
     Left err -> failedSession (capabilitiesFor backend) (Unavailable err)
     Right client -> do
-      initial <-
-        trySync $
-          case stored of
-            Just sid -> fmap (,False) <$> resumeAcpSession client micros workspace sid
-            Nothing -> fmap (,True) <$> openAcpSession client micros workspace
+      initial <- trySync (startAcpSession client micros workspace stored)
       case initial of
         Left err -> do
           closeAcp client
@@ -572,6 +568,11 @@ sessionChoiceSupported support choice = case (support, choice) of
   (NoSessions, ResumeSession _) -> False
   (NoSessions, _) -> True
   (FileSessions, _) -> True
+  -- ServerSessions binds the session when the backend is opened (stored
+  -- session file or fresh); switching or naming a session per turn would
+  -- require a multi-session connection envelope. Keep explicit FreshSession /
+  -- ResumeSession as a named capability boundary for now; native resume is
+  -- exercised through the stored session file at open time.
   (ServerSessions, AutomaticSession) -> True
   (ServerSessions, _) -> False
 
@@ -894,46 +895,86 @@ textAt path value = go path value
 
 -- ACP -----------------------------------------------------------------------
 
-openAcpSession :: AcpClient -> Int -> FilePath -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
-openAcpSession client micros cwd = do
+-- | A stale stored-session resume error is the narrow case that may fall back
+-- to a fresh session. Initialize, transport, timeout, selection and unrelated
+-- protocol failures stay startup failures.
+acpStaleResumeOutcome :: BackendOutcome -> Bool
+acpStaleResumeOutcome outcome = case outcome of
+  Failed ProtocolFailure why _ ->
+    let lower = T.toLower why
+     in any
+          (`T.isInfixOf` lower)
+          [ "session not found",
+            "no session found",
+            "unknown session",
+            "session does not exist",
+            "no such session"
+          ]
+  _ -> False
+
+initializeAcpSession :: AcpClient -> Int -> IO (Either BackendOutcome [Json])
+initializeAcpSession client micros = do
   (response, messages) <- acpInitialize client micros
-  case response of
-    Nothing -> pure (Left (Failed TimeoutFailure "ACP initialize timed out" (acpEvidence Nothing messages Nothing [])))
+  pure $ case response of
+    Nothing -> Left (Failed TimeoutFailure "ACP initialize timed out" (acpEvidence Nothing messages Nothing []))
     Just value
       | Just err <- jsonField "error" value ->
-          pure (Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) (acpEvidence Nothing messages Nothing [])))
-      | otherwise -> do
-          (info, newMessages) <- acpNewSessionInfo client micros cwd
-          let allMessages = messages <> newMessages
-          pure $ case info of
-            Just sessionInfo -> Right (acpSessionInfoId sessionInfo, acpSessionInfoConfig sessionInfo)
-            Nothing
-              | not (any (isResponse . classifyFrame) newMessages) ->
-                  Left (Failed TimeoutFailure "ACP session/new timed out" (acpEvidence Nothing allMessages Nothing []))
-              | otherwise ->
-                  Left (Failed ProtocolFailure "ACP session/new returned no session id" (acpEvidence Nothing allMessages Nothing []))
+          Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) (acpEvidence Nothing messages Nothing []))
+      | otherwise -> Right messages
+
+newAcpSessionAfterInitialize ::
+  AcpClient -> Int -> FilePath -> [Json] -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
+newAcpSessionAfterInitialize client micros cwd priorMessages = do
+  (info, newMessages) <- acpNewSessionInfo client micros cwd
+  let allMessages = priorMessages <> newMessages
+  pure $ case info of
+    Just sessionInfo -> Right (acpSessionInfoId sessionInfo, acpSessionInfoConfig sessionInfo)
+    Nothing
+      | not (any (isResponse . classifyFrame) newMessages) ->
+          Left (Failed TimeoutFailure "ACP session/new timed out" (acpEvidence Nothing allMessages Nothing []))
+      | otherwise ->
+          Left (Failed ProtocolFailure "ACP session/new returned no session id" (acpEvidence Nothing allMessages Nothing []))
   where
     isResponse (Just (Response _ _)) = True
     isResponse _ = False
 
-resumeAcpSession :: AcpClient -> Int -> FilePath -> SessionId -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
-resumeAcpSession client micros cwd sid = do
-  (response, messages) <- acpInitialize client micros
-  case response of
-    Nothing -> pure (Left (Failed TimeoutFailure "ACP initialize timed out" (acpEvidence Nothing messages Nothing [])))
-    Just value
-      | Just err <- jsonField "error" value ->
-          pure (Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) (acpEvidence Nothing messages Nothing [])))
-      | otherwise -> do
-          (resumed, resumeMessages) <- acpResumeSession client micros sid cwd
-          let allMessages = messages <> resumeMessages
-              evidence = acpEvidence (Just sid) allMessages Nothing []
-          pure $ case resumed of
-            Nothing -> Left (Failed TimeoutFailure "ACP session/resume timed out" evidence)
-            Just value'
-              | Just err <- jsonField "error" value' ->
-                  Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) evidence)
-              | otherwise -> Right (sid, acpConfigOptionsFromResponse value')
+resumeAcpSessionAfterInitialize ::
+  AcpClient -> Int -> FilePath -> SessionId -> [Json] -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
+resumeAcpSessionAfterInitialize client micros cwd sid priorMessages = do
+  (resumed, resumeMessages) <- acpResumeSession client micros sid cwd
+  let allMessages = priorMessages <> resumeMessages
+      evidence = acpEvidence (Just sid) allMessages Nothing []
+  pure $ case resumed of
+    Nothing -> Left (Failed TimeoutFailure "ACP session/resume timed out" evidence)
+    Just value'
+      | Just err <- jsonField "error" value' ->
+          Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) evidence)
+      | otherwise -> Right (sid, acpConfigOptionsFromResponse value')
+
+-- | Initialize one ACP connection and select fresh or stored-session startup.
+-- A stale stored-session resume error retries as a fresh @session/new@ on the
+-- same initialized connection; other startup failures are returned untouched.
+startAcpSession ::
+  AcpClient ->
+  Int ->
+  FilePath ->
+  Maybe SessionId ->
+  IO (Either BackendOutcome ((SessionId, [AcpConfigOption]), Bool))
+startAcpSession client micros cwd stored = do
+  initialized <- initializeAcpSession client micros
+  case initialized of
+    Left outcome -> pure (Left outcome)
+    Right initMessages -> case stored of
+      Nothing -> fmap (,True) <$> newAcpSessionAfterInitialize client micros cwd initMessages
+      Just sid -> do
+        resumed <- resumeAcpSessionAfterInitialize client micros cwd sid initMessages
+        case resumed of
+          Right value -> pure (Right (value, False))
+          Left outcome
+            | acpStaleResumeOutcome outcome -> do
+                fresh <- newAcpSessionAfterInitialize client micros cwd initMessages
+                pure (fmap (,True) fresh)
+            | otherwise -> pure (Left outcome)
 
 runAcp :: Int -> Text -> AcpClient -> SessionId -> Bool -> Maybe (IORef Bool) -> SessionState -> Active -> BackendRequest -> IO BackendOutcome
 runAcp micros systemPrompt client sid cancellable cardState state turn request = do

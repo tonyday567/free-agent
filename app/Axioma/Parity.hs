@@ -263,6 +263,9 @@ fakeDshScript =
       "        if sid == 'stale-sid':",
       "            log('stale:' + sid)",
       "            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'session not found'}})",
+      "        elif sid == 'broken-sid':",
+      "            log('broken:' + sid)",
+      "            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32001, 'message': 'resume refused'}})",
       "        else:",
       "            session = sid",
       "            log('resume:' + sid)",
@@ -629,13 +632,18 @@ scenarioRestartResume verbosity = do
   let hExplicitOk = case hExplicitTurns of
         [(events, Right ())] -> maybe False ((== "completed") . tsKind) (summarizeEvents events)
         _ -> False
+  let dExplicitTranscript = peRoot envD </> "explicit.jsonl"
   (_, _, dExplicitTurns) <-
     runTurns
-      (dshAt envD (peRoot envD </> "explicit.jsonl"))
+      (dshAt envD dExplicitTranscript)
       [BackendRequest "probe PARITY_REPLY=explicit" (ResumeSession (fromMaybe "dsh-session-1" dSid2))]
+  dExplicitFrames <- readTranscriptFrames dExplicitTranscript
+  dExplicitSidAfter <- readSidMaybe (peDshSession envD)
   let dExplicitRefused = case dExplicitTurns of
         [(_, Left SendUnsupportedSession)] -> True
         _ -> False
+      dExplicitNoPrompt = not (any ("session/prompt" `T.isInfixOf`) dExplicitFrames)
+      dExplicitSidUnchanged = dExplicitSidAfter == dSid2
   checks <-
     sequence
       [ checkV verbosity "scenario 2 process restart and native resume: both retain stored session id and complete a resumed turn" $
@@ -650,8 +658,8 @@ scenarioRestartResume verbosity = do
             && dshFirstFresh
             && dshClosed,
         checkV verbosity "mutation: a second-turn session/new transcript fails the native-resume comparison" mutationRejected,
-        checkV verbosity "scenario 2 capability difference recorded: explicit ResumeSession is accepted by Hermes FileSessions and refused (SendUnsupportedSession) by DSH ServerSessions" $
-          hExplicitOk && dExplicitRefused
+        checkV verbosity "scenario 2 capability boundary: explicit ResumeSession is accepted by Hermes FileSessions; DSH ServerSessions (session bound at open) refuses SendUnsupportedSession without prompting or changing the stored id" $
+          hExplicitOk && dExplicitRefused && dExplicitNoPrompt && dExplicitSidUnchanged
       ]
   removePathForcibly (peRoot envH)
   removePathForcibly (peRoot envD)
@@ -808,7 +816,7 @@ scenarioLifecycle verbosity = do
   closeVerdict <- checkV verbosity "scenario 4c explicit close: both reject later sends with SendClosed; DSH sends session/close before closing its process" closeCheck
   closeMutationVerdict <- checkV verbosity "mutation: missing session/close frame fails the clean-close comparison" closeMutation
 
-  -- stale resume (named parity failure)
+  -- stale resume: both recover with a fresh retry after a stale stored session
   envHS <- newParityEnv "h-stale"
   envDS <- newParityEnv "d-stale"
   TIO.writeFile (peHermesSession envHS) "stale-sid\n"
@@ -821,25 +829,55 @@ scenarioLifecycle verbosity = do
   (dStaleResult, dStalePosts, _) <-
     runSeatOnce (peRoot envDS) (dshAt envDS dStaleTranscript) hStalePrompt
   dStaleFrames <- readTranscriptFrames dStaleTranscript
+  dStaleCalls <- readTextMaybe (peRoot envDS </> "dsh-calls.log")
+  dStaleSid <- readSidMaybe (peDshSession envDS)
   let hermesRecovered =
         hStaleResult == Right ()
           && any (\p -> to (snd p) == ["completed"]) hStalePosts
           && "stale:stale-sid" `T.isInfixOf` hCalls
           && "fresh:" `T.isInfixOf` hCalls
-      dshStartupFailed = case dStaleResult of
-        Left (RuntimeBackendStartup (Failed ProtocolFailure _ _)) -> True
-        _ -> False
-      dshNoFreshRetry =
-        dshStartupFailed
-          && not (any ("session/prompt" `T.isInfixOf`) dStaleFrames)
-          && null [p | p <- dStalePosts, to (snd p) == ["completed"]]
-      staleParity = hermesRecovered && dshNoFreshRetry
-  staleVerdict <- checkV verbosity "named parity failure: stale session outcome retries fresh in Hermes seat but DSH resume failure aborts startup with no prompt or retry" staleParity
-  let dshRecovered = not dshStartupFailed
-      staleAgree = hermesRecovered == dshRecovered
+      dshRecovered =
+        dStaleResult == Right ()
+          && any (\p -> to (snd p) == ["completed"]) dStalePosts
+          && not (any (\p -> to (snd p) == ["failed"]) dStalePosts)
+          && "stale:stale-sid" `T.isInfixOf` dStaleCalls
+          && "new:" `T.isInfixOf` dStaleCalls
+          && "prompt:" `T.isInfixOf` dStaleCalls
+          && isJust dStaleSid
+          && dStaleSid /= Just "stale-sid"
+          && any ("session/resume" `T.isInfixOf`) dStaleFrames
+          && any ("session/new" `T.isInfixOf`) dStaleFrames
+          && any ("session/prompt" `T.isInfixOf`) dStaleFrames
+          && any ("session/close" `T.isInfixOf`) dStaleFrames
+          && "session not found" `T.isInfixOf` T.concat dStaleFrames
+      staleRecoveryAgrees hermes dsh = hermes && dsh
+      staleAgree = staleRecoveryAgrees hermesRecovered dshRecovered
+      -- Named asymmetric-recovery mutant: DSH stale recovery is dropped while
+      -- Hermes remains recovered; the agreement witness must fail.
+      staleMutation = staleAgree && not (staleRecoveryAgrees hermesRecovered False)
+  staleVerdict <- checkV verbosity "scenario 4d stale session recovery: both Hermes and DSH retry fresh after a stale stored session and complete the seat with a new session id" staleAgree
   staleMutationVerdict <-
-    checkV verbosity "mutation: asymmetric stale recovery fails the stale-recovery comparison" $
-      not (staleAgree)
+    checkV verbosity "mutation: asymmetric stale recovery (DSH missing fresh retry) fails the stale-recovery agreement" staleMutation
+
+  -- unrelated resume failure remains a startup failure, not stale recovery
+  envDB <- newParityEnv "d-broken"
+  TIO.writeFile (peDshSession envDB) "broken-sid\n"
+  let dBrokenTranscript = peRoot envDB </> "broken.jsonl"
+  (_, dBrokenStartup, dBrokenTurns) <-
+    runTurns (dshAt envDB dBrokenTranscript) [defaultRequest "probe PARITY_REPLY=never"]
+  dBrokenFrames <- readTranscriptFrames dBrokenTranscript
+  let dBrokenFailure = case dBrokenStartup of
+        Just (Failed ProtocolFailure why _) -> "resume refused" `T.isInfixOf` why
+        _ -> False
+      dBrokenNoFallback =
+        not (any ("session/new" `T.isInfixOf`) dBrokenFrames)
+          && not (any ("session/prompt" `T.isInfixOf`) dBrokenFrames)
+          && case dBrokenTurns of
+            [(_, Left SendClosed)] -> True
+            _ -> False
+  brokenVerdict <-
+    checkV verbosity "scenario 4d unrelated resume failure remains a startup failure without stale fresh fallback or prompt" $
+      dBrokenFailure && dBrokenNoFallback
   removePathForcibly (peRoot envHC)
   removePathForcibly (peRoot envDC)
   removePathForcibly (peRoot envHF)
@@ -848,6 +886,7 @@ scenarioLifecycle verbosity = do
   removePathForcibly (peRoot envDX)
   removePathForcibly (peRoot envHS)
   removePathForcibly (peRoot envDS)
+  removePathForcibly (peRoot envDB)
   pure
     [ cancelVerdict,
       cancelMutationVerdict,
@@ -856,7 +895,8 @@ scenarioLifecycle verbosity = do
       closeVerdict,
       closeMutationVerdict,
       staleVerdict,
-      staleMutationVerdict
+      staleMutationVerdict,
+      brokenVerdict
     ]
 
 -- ---------------------------------------------------------------------------
