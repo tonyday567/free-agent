@@ -96,7 +96,9 @@ import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, 
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (-<.>))
 import System.IO (hClose, hPutStr)
-import System.Process (ProcessHandle, StdStream (CreatePipe), createProcess, proc, terminateProcess, waitForProcess)
+import System.Posix.Signals (Signal, nullSignal, sigKILL, sigTERM, signalProcessGroup)
+import System.Posix.Types (ProcessGroupID)
+import System.Process (CreateProcess (..), ProcessHandle, StdStream (CreatePipe), createProcess, getPid, getProcessExitCode, proc, terminateProcess, waitForProcess)
 import System.Process qualified as Process
 
 -- | Backend implementation selected by a constructor.
@@ -534,7 +536,9 @@ sessionMarkClosed envelope = envelope {sessionPhase = SessionClosed}
 
 data Active = Active
   { activeCancelled :: IORef Bool,
+    activeKilled :: IORef Bool,
     activeProcess :: IORef (Maybe ProcessHandle),
+    activeGroup :: IORef (Maybe ProcessGroupID),
     activeCancel :: IORef (IO ()),
     activeDone :: MVar (),
     activeOutcome :: MVar BackendOutcome
@@ -583,7 +587,15 @@ closeSession :: Session -> IO ()
 closeSession = sessionClose
 
 newActive :: IO Active
-newActive = Active <$> newIORef False <*> newIORef Nothing <*> newIORef (pure ()) <*> newEmptyMVar <*> newEmptyMVar
+newActive =
+  Active
+    <$> newIORef False
+    <*> newIORef False
+    <*> newIORef Nothing
+    <*> newIORef Nothing
+    <*> newIORef (pure ())
+    <*> newEmptyMVar
+    <*> newEmptyMVar
 
 emptyEvidence :: BackendEvidence
 emptyEvidence = BackendEvidence Nothing Nothing "" Nothing Nothing Nothing
@@ -652,11 +664,7 @@ openAcpBackend backend cfg micros systemPrompt sessionFile cancellable = do
   case opened of
     Left err -> failedSession (capabilitiesFor backend) (Unavailable err)
     Right client -> do
-      initial <-
-        trySync $
-          case stored of
-            Just sid -> fmap (,False) <$> resumeAcpSession client micros workspace sid
-            Nothing -> fmap (,True) <$> openAcpSession client micros workspace
+      initial <- trySync (startAcpSession client micros workspace stored)
       case initial of
         Left err -> do
           closeAcp client
@@ -750,8 +758,9 @@ newSession caps closeResource run recoveryRun = do
       stopActive turn = do
         writeIORef (activeCancelled turn) True
         process <- readIORef (activeProcess turn)
+        group <- readIORef (activeGroup turn)
         forM_ process $ \handle ->
-          catch (terminateProcess handle) (\(_ :: IOException) -> pure ())
+          void (terminateCliProcessGroup (activeKilled turn) group handle)
         cancelAction <- readIORef (activeCancel turn)
         catch cancelAction (\(_ :: IOException) -> pure ())
       waitActive turn = do
@@ -814,6 +823,11 @@ sessionChoiceSupported support choice = case (support, choice) of
   (NoSessions, ResumeSession _) -> False
   (NoSessions, _) -> True
   (FileSessions, _) -> True
+  -- ServerSessions binds the session when the backend is opened (stored
+  -- session file or fresh); switching or naming a session per turn would
+  -- require a multi-session connection envelope. Keep explicit FreshSession /
+  -- ResumeSession as a named capability boundary for now; native resume is
+  -- exercised through the stored session file at open time.
   (ServerSessions, AutomaticSession) -> True
   (ServerSessions, _) -> False
 
@@ -878,6 +892,85 @@ runRecovery cli state turn = do
     Unavailable why -> Detached ("reattachment unavailable: " <> why) emptyEvidence
     _ -> outcome
 
+-- | The spawned CLI process group id (with @create_group = True@ the child
+-- leads its own group so tool descendants share the group).
+cliProcessGroupId :: ProcessHandle -> IO (Maybe ProcessGroupID)
+cliProcessGroupId handle = fmap fromIntegral <$> getPid handle
+
+signalCliGroup :: Signal -> ProcessGroupID -> IO Bool
+signalCliGroup signal group =
+  catch
+    (signalProcessGroup signal group >> pure True)
+    (\(_ :: IOException) -> pure False)
+
+cliGroupAlive :: ProcessGroupID -> IO Bool
+cliGroupAlive = signalCliGroup nullSignal
+
+waitCliGroupGone :: ProcessGroupID -> Int -> IO Bool
+waitCliGroupGone group attempts = do
+  alive <- cliGroupAlive group
+  if not alive
+    then pure False
+    else
+      if attempts <= 0
+        then pure True
+        else threadDelay 20_000 >> waitCliGroupGone group (attempts - 1)
+
+-- | Terminate a CLI process and its whole process group with a bounded TERM
+-- grace period followed by KILL fallback. The killed flag is set before
+-- signalling a live group so cancellation cannot lose the race against the
+-- worker's classification (normal-completion evidence still takes precedence).
+terminateCliProcessGroup :: IORef Bool -> Maybe ProcessGroupID -> ProcessHandle -> IO Bool
+terminateCliProcessGroup killedFlag mgroup handle = do
+  exitCode <- getProcessExitCode handle
+  let markKilled = writeIORef killedFlag True
+      fallback = case exitCode of
+        Just _ -> pure False
+        Nothing -> do
+          markKilled
+          catch (terminateProcess handle) (\(_ :: IOException) -> pure ())
+          pure True
+  case mgroup of
+    Nothing -> fallback
+    Just group -> do
+      alive <- cliGroupAlive group
+      if not alive
+        then fallback
+        else do
+          markKilled
+          void (signalCliGroup sigTERM group)
+          stillAlive <- waitCliGroupGone group 10
+          when stillAlive $ do
+            void (signalCliGroup sigKILL group)
+            void (waitCliGroupGone group 10)
+          pure True
+
+cleanupCliProcess :: Active -> Maybe ProcessGroupID -> ProcessHandle -> IO ()
+cleanupCliProcess turn group handle = do
+  void (terminateCliProcessGroup (activeKilled turn) group handle)
+  catch (void (waitForProcess handle)) (\(_ :: IOException) -> pure ())
+  writeIORef (activeProcess turn) Nothing
+  writeIORef (activeGroup turn) Nothing
+
+cliReportCancelled :: Maybe RunReport -> Bool
+cliReportCancelled report =
+  maybe
+    False
+    ( \run ->
+        reportInterrupted run
+          || maybe
+            False
+            ( \reason ->
+                let lower = T.toLower reason
+                 in lower == "cancelled"
+                      || lower == "canceled"
+                      || lower == "interrupted"
+                      || lower == "aborted"
+            )
+            (reportExitReason run)
+    )
+    report
+
 runCli :: Cli -> SessionState -> Active -> Maybe Text -> Bool -> [String] -> String -> IO BackendOutcome
 runCli cli state turn stored recovering argv input = do
   cancelled <- readIORef (activeCancelled turn)
@@ -892,15 +985,19 @@ runCli cli state turn stored recovering argv input = do
             (proc (cliCommand cli) argv)
               { Process.std_in = CreatePipe,
                 Process.std_out = CreatePipe,
-                Process.std_err = CreatePipe
+                Process.std_err = CreatePipe,
+                create_group = True
               }
       case created of
         Left err -> pure (Unavailable (T.pack (displayException err)))
-        Right (Just stdinH, Just stdoutH, Just stderrH, handle) ->
-          flip onException (terminateProcess handle >> void (waitForProcess handle)) $ do
-            writeIORef (activeProcess turn) (Just handle)
+        Right (Just stdinH, Just stdoutH, Just stderrH, handle) -> do
+          group <- cliProcessGroupId handle
+          writeIORef (activeGroup turn) group
+          writeIORef (activeProcess turn) (Just handle)
+          flip onException (cleanupCliProcess turn group handle) $ do
             cancelledNow <- readIORef (activeCancelled turn)
-            when cancelledNow (terminateProcess handle)
+            when cancelledNow $
+              void (terminateCliProcessGroup (activeKilled turn) group handle)
             outVar <- newEmptyMVar
             errVar <- newEmptyMVar
             _ <- forkIO (BS.hGetContents stdoutH >>= putMVar outVar)
@@ -912,12 +1009,14 @@ runCli cli state turn stored recovering argv input = do
             out <- TE.decodeUtf8 <$> readMVar outVar
             err <- TE.decodeUtf8 <$> readMVar errVar
             writeIORef (activeProcess turn) Nothing
+            writeIORef (activeGroup turn) Nothing
             forM_ (cliStderrTee cli) $ \path ->
               catch
                 (createDirectoryIfMissing True (takeDirectory path) >> TIO.appendFile path err)
                 (\(_ :: IOException) -> pure ())
             (reportRaw, report) <- maybe (pure (Nothing, Nothing)) readRunReport (cliSessionReport cli)
             wasCancelled <- readIORef (activeCancelled turn)
+            killedByCancel <- readIORef (activeKilled turn)
             let raw = out <> err
                 routed = case cliStderr cli of
                   StderrDrop -> ""
@@ -931,9 +1030,21 @@ runCli cli state turn stored recovering argv input = do
                 evidence = BackendEvidence (Just exit) sid raw (report >>= reportExitReason) reportRaw Nothing
                 ceilingByReport = code == ExitFailure 2 && maybe False reportPartial report
                 interruptedByReport = maybe False reportInterrupted report
+                staleResponse = not recovering && isJust stored && cliStale cli code raw
+                finishedNormally =
+                  code == ExitSuccess
+                    && not interruptedByReport
+                    && not ceilingByReport
+                    && not (cliReportCancelled report)
+                    && not (cliInterrupted code raw)
+                    && not staleResponse
+                    && not (cliCeiling code raw)
+                    && not (cliExhausted cli code raw)
+                    && not (cliDetached code raw)
+                abortedByCancellation = wasCancelled && killedByCancel && not finishedNormally
                 outcome
-                  | wasCancelled = Cancelled evidence
-                  | not recovering && isJust stored && cliStale cli code raw = Stale raw evidence
+                  | abortedByCancellation = Cancelled evidence
+                  | staleResponse = Stale raw evidence
                   | cliCeiling code raw || ceilingByReport = Ceiling raw evidence
                   | cliInterrupted code raw || interruptedByReport = Interrupted raw evidence
                   | cliExhausted cli code raw = Exhausted raw evidence
@@ -1147,46 +1258,86 @@ textAt path value = go path value
 
 -- ACP -----------------------------------------------------------------------
 
-openAcpSession :: AcpClient -> Int -> FilePath -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
-openAcpSession client micros cwd = do
+-- | A stale stored-session resume error is the narrow case that may fall back
+-- to a fresh session. Initialize, transport, timeout, selection and unrelated
+-- protocol failures stay startup failures.
+acpStaleResumeOutcome :: BackendOutcome -> Bool
+acpStaleResumeOutcome outcome = case outcome of
+  Failed ProtocolFailure why _ ->
+    let lower = T.toLower why
+     in any
+          (`T.isInfixOf` lower)
+          [ "session not found",
+            "no session found",
+            "unknown session",
+            "session does not exist",
+            "no such session"
+          ]
+  _ -> False
+
+initializeAcpSession :: AcpClient -> Int -> IO (Either BackendOutcome [Json])
+initializeAcpSession client micros = do
   (response, messages) <- acpInitialize client micros
-  case response of
-    Nothing -> pure (Left (Failed TimeoutFailure "ACP initialize timed out" (acpEvidence Nothing messages Nothing [])))
+  pure $ case response of
+    Nothing -> Left (Failed TimeoutFailure "ACP initialize timed out" (acpEvidence Nothing messages Nothing []))
     Just value
       | Just err <- jsonField "error" value ->
-          pure (Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) (acpEvidence Nothing messages Nothing [])))
-      | otherwise -> do
-          (info, newMessages) <- acpNewSessionInfo client micros cwd
-          let allMessages = messages <> newMessages
-          pure $ case info of
-            Just sessionInfo -> Right (acpSessionInfoId sessionInfo, acpSessionInfoConfig sessionInfo)
-            Nothing
-              | not (any (isResponse . classifyFrame) newMessages) ->
-                  Left (Failed TimeoutFailure "ACP session/new timed out" (acpEvidence Nothing allMessages Nothing []))
-              | otherwise ->
-                  Left (Failed ProtocolFailure "ACP session/new returned no session id" (acpEvidence Nothing allMessages Nothing []))
+          Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) (acpEvidence Nothing messages Nothing []))
+      | otherwise -> Right messages
+
+newAcpSessionAfterInitialize ::
+  AcpClient -> Int -> FilePath -> [Json] -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
+newAcpSessionAfterInitialize client micros cwd priorMessages = do
+  (info, newMessages) <- acpNewSessionInfo client micros cwd
+  let allMessages = priorMessages <> newMessages
+  pure $ case info of
+    Just sessionInfo -> Right (acpSessionInfoId sessionInfo, acpSessionInfoConfig sessionInfo)
+    Nothing
+      | not (any (isResponse . classifyFrame) newMessages) ->
+          Left (Failed TimeoutFailure "ACP session/new timed out" (acpEvidence Nothing allMessages Nothing []))
+      | otherwise ->
+          Left (Failed ProtocolFailure "ACP session/new returned no session id" (acpEvidence Nothing allMessages Nothing []))
   where
     isResponse (Just (Response _ _)) = True
     isResponse _ = False
 
-resumeAcpSession :: AcpClient -> Int -> FilePath -> SessionId -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
-resumeAcpSession client micros cwd sid = do
-  (response, messages) <- acpInitialize client micros
-  case response of
-    Nothing -> pure (Left (Failed TimeoutFailure "ACP initialize timed out" (acpEvidence Nothing messages Nothing [])))
-    Just value
-      | Just err <- jsonField "error" value ->
-          pure (Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) (acpEvidence Nothing messages Nothing [])))
-      | otherwise -> do
-          (resumed, resumeMessages) <- acpResumeSession client micros sid cwd
-          let allMessages = messages <> resumeMessages
-              evidence = acpEvidence (Just sid) allMessages Nothing []
-          pure $ case resumed of
-            Nothing -> Left (Failed TimeoutFailure "ACP session/resume timed out" evidence)
-            Just value'
-              | Just err <- jsonField "error" value' ->
-                  Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) evidence)
-              | otherwise -> Right (sid, acpConfigOptionsFromResponse value')
+resumeAcpSessionAfterInitialize ::
+  AcpClient -> Int -> FilePath -> SessionId -> [Json] -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
+resumeAcpSessionAfterInitialize client micros cwd sid priorMessages = do
+  (resumed, resumeMessages) <- acpResumeSession client micros sid cwd
+  let allMessages = priorMessages <> resumeMessages
+      evidence = acpEvidence (Just sid) allMessages Nothing []
+  pure $ case resumed of
+    Nothing -> Left (Failed TimeoutFailure "ACP session/resume timed out" evidence)
+    Just value'
+      | Just err <- jsonField "error" value' ->
+          Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) evidence)
+      | otherwise -> Right (sid, acpConfigOptionsFromResponse value')
+
+-- | Initialize one ACP connection and select fresh or stored-session startup.
+-- A stale stored-session resume error retries as a fresh @session/new@ on the
+-- same initialized connection; other startup failures are returned untouched.
+startAcpSession ::
+  AcpClient ->
+  Int ->
+  FilePath ->
+  Maybe SessionId ->
+  IO (Either BackendOutcome ((SessionId, [AcpConfigOption]), Bool))
+startAcpSession client micros cwd stored = do
+  initialized <- initializeAcpSession client micros
+  case initialized of
+    Left outcome -> pure (Left outcome)
+    Right initMessages -> case stored of
+      Nothing -> fmap (,True) <$> newAcpSessionAfterInitialize client micros cwd initMessages
+      Just sid -> do
+        resumed <- resumeAcpSessionAfterInitialize client micros cwd sid initMessages
+        case resumed of
+          Right value -> pure (Right (value, False))
+          Left outcome
+            | acpStaleResumeOutcome outcome -> do
+                fresh <- newAcpSessionAfterInitialize client micros cwd initMessages
+                pure (fmap (,True) fresh)
+            | otherwise -> pure (Left outcome)
 
 runAcp :: Int -> Text -> AcpClient -> SessionId -> Bool -> Maybe (IORef Bool) -> SessionState -> Active -> BackendRequest -> IO BackendOutcome
 runAcp micros systemPrompt client sid cancellable cardState state turn request = do
