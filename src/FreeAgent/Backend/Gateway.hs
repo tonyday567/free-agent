@@ -12,6 +12,16 @@ module FreeAgent.Backend.Gateway
     GatewayClient (..),
     openGateway,
     parseSseFrame,
+
+    -- * Pure SSE fold
+    SseFold (..),
+    SseEvent (..),
+    emptySseFold,
+    sseEventLine,
+    classifySseEvent,
+    appendSseRaw,
+    foldSseEvent,
+    foldSseEvents,
   )
 where
 
@@ -108,6 +118,71 @@ parseSseFrame f = do
   where
     listToMaybe [] = Nothing
     listToMaybe (x : _) = Just x
+
+-- ---------------------------------------------------------------------------
+-- Pure SSE fold
+-- ---------------------------------------------------------------------------
+
+-- | Pure accumulator of one gateway SSE stream: concatenated deltas, the
+-- last completed reply (if any), and the raw event lines retained as evidence.
+data SseFold = SseFold
+  { sseDeltas :: Text,
+    sseCompleted :: Maybe Text,
+    sseRawEvents :: [Text]
+  }
+  deriving (Eq, Show)
+
+emptySseFold :: SseFold
+emptySseFold = SseFold "" Nothing []
+
+-- | Semantic action of one decoded SSE event.
+data SseEvent
+  = SseDelta Text
+  | SseCompleted Text
+  | SseRunFailed Text
+  | SseDone
+  | SseOther
+  deriving (Eq, Show)
+
+-- | Canonical raw evidence line for one decoded event.
+sseEventLine :: (Text, Json) -> Text
+sseEventLine (event, value) = event <> " " <> decodeUtf8 (encodeJson value)
+
+-- | Classify one decoded SSE event by its event name.
+classifySseEvent :: (Text, Json) -> SseEvent
+classifySseEvent (event, value) = case event of
+  "assistant.delta" -> SseDelta (textAt ["delta"] value)
+  "assistant.completed" -> SseCompleted (textAt ["content"] value)
+  "run.failed" -> SseRunFailed (textAt ["error"] value)
+  "done" -> SseDone
+  _ -> SseOther
+
+-- | Append one raw event line to a fold without changing its semantic state.
+appendSseRaw :: SseFold -> (Text, Json) -> SseFold
+appendSseRaw fold0 event =
+  fold0 {sseRawEvents = sseRawEvents fold0 <> [sseEventLine event]}
+
+-- | Fold one decoded event into the pure SSE accumulator: raw evidence always
+-- extends, deltas concatenate, and a completed event replaces the reply.
+foldSseEvent :: SseFold -> (Text, Json) -> (SseFold, SseEvent)
+foldSseEvent fold0 event =
+  let next = appendSseRaw fold0 event
+      action = classifySseEvent event
+      fold' = case action of
+        SseDelta delta -> next {sseDeltas = sseDeltas next <> delta}
+        SseCompleted reply -> next {sseCompleted = Just reply}
+        _ -> next
+   in (fold', action)
+
+-- | Left-to-right fold of an event list into the pure accumulator plus its
+-- ordered semantic actions.
+foldSseEvents :: SseFold -> [(Text, Json)] -> (SseFold, [SseEvent])
+foldSseEvents = go []
+  where
+    go actions fold0 [] = (fold0, reverse actions)
+    go actions fold0 (event : events) =
+      let (fold', action) = foldSseEvent fold0 event
+       in go (action : actions) fold' events
 
 -- ---------------------------------------------------------------------------
 -- Internal helpers

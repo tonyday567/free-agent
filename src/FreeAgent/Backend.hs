@@ -75,6 +75,25 @@ module FreeAgent.Backend
     applyCliPersistence,
     cliPreSpawn,
     runCliWith,
+    GatewayTurn (..),
+    gatewayTurnStart,
+    gatewayTurnEvent,
+    gatewayTurnEvents,
+    gatewayDone,
+    gatewayEofOutcome,
+    GatewayStream (..),
+    GatewayRead (..),
+    GatewayOpenError (..),
+    GatewayLegs (..),
+    gatewayOpenOutcome,
+    runGatewayWith,
+    HttpClassified (..),
+    classifyHttpResponse,
+    httpFailure,
+    httpTransportFailure,
+    httpRequestFor,
+    HttpLegs (..),
+    runHttpWith,
   )
 where
 
@@ -83,8 +102,8 @@ import Circuit.Channel (Channel (..), Moore)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Applicative ((<|>))
 import Control.Concurrent (Chan, MVar, forkIO, modifyMVar, modifyMVar_, newChan, newEmptyMVar, newMVar, putMVar, readChan, readMVar, threadDelay, writeChan)
-import Control.Exception (AsyncException, IOException, SomeException, bracket, catch, displayException, fromException, onException, throwIO, try)
-import Control.Monad (foldM, forM_, unless, void, when)
+import Control.Exception (AsyncException, IOException, SomeException, bracket, catch, displayException, finally, fromException, onException, throwIO, try)
+import Control.Monad (forM_, unless, void, when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC8
 import Data.ByteString.Lazy qualified as BL
@@ -97,7 +116,7 @@ import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
 import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpSelection (..), AcpSessionInfo (..), AcpTurnPolicy (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpApplySelection, acpCancel, acpCloseSession, acpConfig, acpConfigOptionsFromResponse, acpInitialize, acpNewSessionInfo, acpResumeSession, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBody, dshPromptLegs, emptyAcpSelection, frameUpdate, jsonToInt, openAcp, openDshChannel, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult, renderAcpProtocolError)
 import FreeAgent.Backend.Cli (Cli (..), StderrPolicy (..), cliCeiling, cliDetached, cliExhausted, cliInterrupted, cliScrub, cliStale, dshCli, hermesCli, kimiCli, routeStderr)
-import FreeAgent.Backend.Gateway (GatewayClient (..), GatewayConfig (..), openGateway, parseSseFrame)
+import FreeAgent.Backend.Gateway (GatewayClient (..), GatewayConfig (..), SseEvent (..), SseFold (..), appendSseRaw, emptySseFold, foldSseEvent, openGateway, parseSseFrame)
 import FreeAgent.Backend.StdPorts (frameAgent, sseMarks)
 import Network.HTTP.Client hiding (defaultRequest)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
@@ -1201,46 +1220,111 @@ markSessionClosed state =
 -- Direct HTTP ---------------------------------------------------------------
 
 runHttp :: BareConfig -> Text -> Manager -> Request -> SessionState -> Active -> BackendRequest -> IO BackendOutcome
-runHttp cfg systemPrompt manager initial state _ request = do
-  let body =
-        BL.fromStrict $
-          encodeJson $
-            JObject
-              [ ("model", JString (model cfg)),
-                ( "messages",
-                  JArray
-                    ( V.fromList
-                        [ JObject [("role", JString "system"), ("content", JString systemPrompt)],
-                          JObject [("role", JString "user"), ("content", JString (requestText request))]
-                        ]
-                    )
-                ),
-                ("max_tokens", JNumber 4096)
-              ]
-      httpRequest =
-        initial
-          { method = "POST",
-            requestHeaders = [("Content-Type", "application/json"), ("Authorization", "Bearer " <> BC8.pack (T.unpack (key cfg)))],
-            requestBody = RequestBodyLBS body
-          }
-  response <- try @HttpException (httpLbs httpRequest manager)
-  case response of
-    Left err -> pure (Failed ProcessFailure (T.pack (displayException err)) emptyEvidence)
-    Right value -> do
-      let status = statusCode (responseStatus value)
-          raw = TE.decodeUtf8 (BL.toStrict (responseBody value))
+runHttp cfg systemPrompt manager initial state _ request =
+  runHttpWith (ioHttpLegs manager state (httpRequestFor cfg systemPrompt request initial))
+
+-- | Pure HTTP response classification result: terminal outcome, routed
+-- output emissions, and retained evidence.
+data HttpClassified = HttpClassified
+  { httpOutcome :: BackendOutcome,
+    httpOutputs :: [BackendOutput],
+    httpEvidence :: BackendEvidence
+  }
+  deriving (Eq, Show)
+
+-- | Pure HTTP response classification/evidence shared by direct HTTP and
+-- gateway non-2xx handling: raw evidence plus status failure and RawOutput.
+httpFailure :: Int -> BS.ByteString -> HttpClassified
+httpFailure status body =
+  let raw = TE.decodeUtf8 body
+      evidence = emptyEvidence {evidenceRawOutput = raw}
+      outcome = Failed (HttpFailure status) ("HTTP " <> T.pack (show status)) evidence
+   in HttpClassified
+        { httpOutcome = outcome,
+          httpOutputs = [BackendOutput RawOutput raw | not (T.null raw)],
+          httpEvidence = evidence
+        }
+
+-- | Pure transport-failure outcome for HTTP/stream effect errors.
+httpTransportFailure :: Text -> BackendOutcome
+httpTransportFailure err = Failed ProcessFailure err emptyEvidence
+
+-- | Pure direct HTTP response classification: status, JSON decode, chat
+-- content, evidence, and routed output emissions.
+classifyHttpResponse :: Int -> BS.ByteString -> HttpClassified
+classifyHttpResponse status body
+  | status < 200 || status >= 300 = httpFailure status body
+  | otherwise =
+      let raw = TE.decodeUtf8 body
           evidence = emptyEvidence {evidenceRawOutput = raw}
-      if status < 200 || status >= 300
-        then do
-          emitText state RawOutput raw
-          pure (Failed (HttpFailure status) ("HTTP " <> T.pack (show status)) evidence)
-        else case decodeJson (BL.toStrict (responseBody value)) of
-          Left err -> pure (Failed DecodeFailure (T.pack err) evidence)
-          Right json -> case chatContent json of
-            Nothing -> pure (Failed DecodeFailure "missing choices[0].message.content" evidence)
-            Just reply -> do
-              emitText state ReplyOutput reply
-              pure (Completed evidence)
+       in case decodeJson body of
+            Left err ->
+              HttpClassified (Failed DecodeFailure (T.pack err) evidence) [] evidence
+            Right json -> case chatContent json of
+              Nothing ->
+                HttpClassified (Failed DecodeFailure "missing choices[0].message.content" evidence) [] evidence
+              Just reply ->
+                HttpClassified
+                  (Completed evidence)
+                  [BackendOutput ReplyOutput reply | not (T.null reply)]
+                  evidence
+
+-- | Pure direct HTTP request construction from the backend recipe.
+httpRequestFor :: BareConfig -> Text -> BackendRequest -> Request -> Request
+httpRequestFor cfg systemPrompt request initial =
+  initial
+    { method = "POST",
+      requestHeaders = [("Content-Type", "application/json"), ("Authorization", "Bearer " <> BC8.pack (T.unpack (key cfg)))],
+      requestBody = RequestBodyLBS body
+    }
+  where
+    body =
+      BL.fromStrict $
+        encodeJson $
+          JObject
+            [ ("model", JString (model cfg)),
+              ( "messages",
+                JArray
+                  ( V.fromList
+                      [ JObject [("role", JString "system"), ("content", JString systemPrompt)],
+                        JObject [("role", JString "user"), ("content", JString (requestText request))]
+                      ]
+                  )
+              ),
+              ("max_tokens", JNumber 4096)
+            ]
+
+-- | Named HTTP effect legs: the send primitive returns status/body for the
+-- already-built request and emit publishes routed outputs; all classification
+-- lives in 'classifyHttpResponse'.
+data HttpLegs m = HttpLegs
+  { httpSend :: m (Either Text (Int, BS.ByteString)),
+    httpEmit :: BackendOutput -> m ()
+  }
+
+-- | Thin HTTP runner: run the send leg, apply the pure classifier, emit its
+-- routed outputs, and return its outcome.
+runHttpWith :: (Monad m) => HttpLegs m -> m BackendOutcome
+runHttpWith legs = do
+  sent <- httpSend legs
+  case sent of
+    Left err -> pure (httpTransportFailure err)
+    Right (status, body) -> do
+      let classified = classifyHttpResponse status body
+      mapM_ (httpEmit legs) (httpOutputs classified)
+      pure (httpOutcome classified)
+
+ioHttpLegs :: Manager -> SessionState -> Request -> HttpLegs IO
+ioHttpLegs manager state httpRequest =
+  HttpLegs
+    { httpSend = do
+        response <- try @HttpException (httpLbs httpRequest manager)
+        pure $ case response of
+          Left err -> Left (T.pack (displayException err))
+          Right value ->
+            Right (statusCode (responseStatus value), BL.toStrict (responseBody value)),
+      httpEmit = \output -> emitText state (outputChannel output) (outputText output)
+    }
 
 chatContent :: Json -> Maybe Text
 chatContent json = do
@@ -1256,94 +1340,208 @@ jsonField _ _ = Nothing
 
 -- Gateway SSE ---------------------------------------------------------------
 
+-- | Pure gateway turn: the SSE fold plus a terminal outcome latched by
+-- run.failed or a done/EOF transition.
+data GatewayTurn = GatewayTurn
+  { gatewayFold :: SseFold,
+    gatewayTerminal :: Maybe BackendOutcome
+  }
+  deriving (Eq, Show)
+
 runCell :: Moore (,) s (->) a b -> s -> a -> (b, s)
 runCell (Channel step output) state input =
   let next = step (state, input) in (snd (output next), next)
 
-runGateway :: Text -> GatewayClient -> SessionState -> Active -> BackendRequest -> IO BackendOutcome
-runGateway systemPrompt client state _ request = do
-  created <- try @HttpException $ do
-    initial <- parseRequest (T.unpack (gwBaseUrl (gcConfig client)) <> "/api/sessions/" <> T.unpack (gcSessionId client) <> "/chat/stream")
-    pure $
-      initial
-        { method = "POST",
-          requestHeaders = [("Authorization", "Bearer " <> gcKey client), ("Content-Type", "application/json")],
-          requestBody = RequestBodyLBS (BL.fromStrict (encodeJson (JObject [("message", JString (systemPrompt <> "\n\nUser messages:\n" <> requestText request))])))
-        }
-  case created of
-    Left err -> pure (Unavailable (T.pack (displayException err)))
-    Right httpRequest -> do
-      response <- try @HttpException (withResponse httpRequest (gcManager client) (consumeGateway state))
-      pure $ case response of
-        Left err -> Failed ProcessFailure (T.pack (displayException err)) emptyEvidence
-        Right outcome -> outcome
+gatewayTurnStart :: GatewayTurn
+gatewayTurnStart = GatewayTurn emptySseFold Nothing
 
-consumeGateway :: SessionState -> Response BodyReader -> IO BackendOutcome
-consumeGateway state response = do
-  let status = statusCode (responseStatus response)
-  if status < 200 || status >= 300
-    then do
-      bytes <- brReadSome (responseBody response) 4096
-      let raw = TE.decodeUtf8 (BL.toStrict bytes)
-          evidence = emptyEvidence {evidenceRawOutput = raw}
-      emitText state RawOutput raw
-      pure (Failed (HttpFailure status) ("HTTP " <> T.pack (show status)) evidence)
-    else loop (responseBody response) (BS.empty, []) "" Nothing []
+-- | Pure fold of one decoded SSE event into a gateway turn. A latched terminal
+-- only extends raw evidence; delta/completed events emit and advance the fold;
+-- run.failed latches the protocol failure using the fold up to that event.
+gatewayTurnEvent :: GatewayTurn -> (Text, Json) -> (GatewayTurn, [BackendOutput])
+gatewayTurnEvent turn event = case gatewayTerminal turn of
+  Just _ -> (turn {gatewayFold = appendSseRaw (gatewayFold turn) event}, [])
+  Nothing ->
+    let (fold', action) = foldSseEvent (gatewayFold turn) event
+        next = turn {gatewayFold = fold'}
+     in case action of
+          SseDelta delta -> (next, [BackendOutput DeltaOutput delta | not (T.null delta)])
+          SseCompleted reply -> (next, [BackendOutput ReplyOutput reply | not (T.null reply)])
+          SseRunFailed message ->
+            ( next
+                { gatewayTerminal =
+                    Just
+                      ( Failed
+                          ProtocolFailure
+                          ("run.failed: " <> message)
+                          (gatewayEvidence (sseDeltas fold') (sseRawEvents fold'))
+                      )
+                },
+              []
+            )
+          SseDone -> (next, [])
+          SseOther -> (next, [])
+
+-- | Pure fold of an event chunk in stream order.
+gatewayTurnEvents :: GatewayTurn -> [(Text, Json)] -> (GatewayTurn, [BackendOutput])
+gatewayTurnEvents turn0 events = go turn0 [] events
   where
-    framing = frameAgent sseMarks id
-    loop body framingState deltas completed rawEvents = do
-      chunk <- brRead body
-      let input = if BS.null chunk then Nothing else Just chunk
-          (frames, nextState) = runCell framing framingState input
-          events = mapMaybe parseSseFrame frames
-      if BS.null chunk
-        then pure (Failed ProtocolFailure "stream ended before done" (gatewayEvidence deltas rawEvents))
-        else do
-          stepped <- foldM (stepGateway state) (deltas, completed, rawEvents, Nothing) events
-          let (deltas', completed', rawEvents', terminal) = stepped
-          case terminal of
-            Just outcome -> pure outcome
-            Nothing
-              | any ((== "done") . fst) events ->
-                  let reply = fromMaybe deltas' completed'
-                      evidence = gatewayEvidence reply rawEvents'
-                   in if T.null (T.strip reply)
-                        then pure (Failed EmptyReply "empty reply stream" evidence)
-                        else do
-                          unless (isJust completed') (emitText state ReplyOutput reply)
-                          pure (Completed evidence)
-              | otherwise -> loop body nextState deltas' completed' rawEvents'
+    go turn acc [] = (turn, acc)
+    go turn acc (event : rest) =
+      let (next, emits) = gatewayTurnEvent turn event
+       in go next (acc <> emits) rest
 
-stepGateway :: SessionState -> (Text, Maybe Text, [Text], Maybe BackendOutcome) -> (Text, Json) -> IO (Text, Maybe Text, [Text], Maybe BackendOutcome)
-stepGateway _ (deltas, completed, rawEvents, Just outcome) (event, value) = do
-  let raw = event <> " " <> TE.decodeUtf8 (encodeJson value)
-  pure (deltas, completed, rawEvents <> [raw], Just outcome)
-stepGateway state (deltas, completed, rawEvents, Nothing) (event, value) = do
-  let raw = event <> " " <> TE.decodeUtf8 (encodeJson value)
-      rawEvents' = rawEvents <> [raw]
-  case event of
-    "assistant.delta" -> do
-      let delta = textAt ["delta"] value
-      emitText state DeltaOutput delta
-      pure (deltas <> delta, completed, rawEvents', Nothing)
-    "assistant.completed" -> do
-      let reply = textAt ["content"] value
-      emitText state ReplyOutput reply
-      pure (deltas, Just reply, rawEvents', Nothing)
-    "run.failed" ->
-      pure (deltas, completed, rawEvents', Just (Failed ProtocolFailure ("run.failed: " <> textAt ["error"] value) (gatewayEvidence deltas rawEvents')))
-    _ -> pure (deltas, completed, rawEvents', Nothing)
+-- | Pure done-marker transition: completed reply wins over concatenated
+-- deltas, an empty reply is EmptyReply, and the fallback delta reply is
+-- emitted only when no completed event supplied one.
+gatewayDone :: GatewayTurn -> (GatewayTurn, [BackendOutput])
+gatewayDone turn = case gatewayTerminal turn of
+  Just _ -> (turn, [])
+  Nothing ->
+    let fold0 = gatewayFold turn
+        reply = fromMaybe (sseDeltas fold0) (sseCompleted fold0)
+        evidence = gatewayEvidence reply (sseRawEvents fold0)
+        emptyReply = T.null (T.strip reply)
+        outcome
+          | emptyReply = Failed EmptyReply "empty reply stream" evidence
+          | otherwise = Completed evidence
+        emits
+          | emptyReply = []
+          | isJust (sseCompleted fold0) = []
+          | otherwise = [BackendOutput ReplyOutput reply | not (T.null reply)]
+     in (turn {gatewayTerminal = Just outcome}, emits)
+
+-- | Pure EOF transition: a stream that ends before done is a ProtocolFailure
+-- retaining the fold's deltas and raw events.
+gatewayEofOutcome :: GatewayTurn -> BackendOutcome
+gatewayEofOutcome turn =
+  let fold0 = gatewayFold turn
+   in Failed ProtocolFailure "stream ended before done" (gatewayEvidence (sseDeltas fold0) (sseRawEvents fold0))
+
+data GatewayRead = GatewayReadChunk | GatewayReadErrorBody Int
+  deriving (Eq, Show)
+
+data GatewayStream h = GatewayStream
+  { gatewayStreamStatus :: Int,
+    gatewayStreamBody :: h
+  }
+  deriving (Eq, Show)
+
+data GatewayOpenError
+  = GatewayRequestError Text
+  | GatewayResponseError Text
+  deriving (Eq, Show)
+
+gatewayOpenOutcome :: GatewayOpenError -> BackendOutcome
+gatewayOpenOutcome (GatewayRequestError err) = Unavailable err
+gatewayOpenOutcome (GatewayResponseError err) = httpTransportFailure err
+
+-- | Named gateway stream legs: emit routed outputs, open the HTTP stream,
+-- read one chunk/error-body slice, and close the response resource.
+data GatewayLegs m h = GatewayLegs
+  { gatewayEmit :: BackendOutput -> m (),
+    gatewayOpen :: m (Either GatewayOpenError (GatewayStream h)),
+    gatewayRead :: h -> GatewayRead -> m (Either Text BS.ByteString),
+    gatewayClose :: h -> m ()
+  }
+
+-- | Thin gateway runner: open, run the canonical stream loop over the
+-- read/emit legs, then close the response.
+runGatewayWith :: (Monad m) => GatewayLegs m h -> m BackendOutcome
+runGatewayWith legs = do
+  opened <- gatewayOpen legs
+  case opened of
+    Left err -> pure (gatewayOpenOutcome err)
+    Right stream -> do
+      outcome <- runGatewayStream legs stream
+      gatewayClose legs (gatewayStreamBody stream)
+      pure outcome
+
+runGatewayIO :: GatewayLegs IO h -> IO BackendOutcome
+runGatewayIO legs = do
+  opened <- gatewayOpen legs
+  case opened of
+    Left err -> pure (gatewayOpenOutcome err)
+    Right stream ->
+      runGatewayStream legs stream
+        `finally` gatewayClose legs (gatewayStreamBody stream)
+
+runGatewayStream :: (Monad m) => GatewayLegs m h -> GatewayStream h -> m BackendOutcome
+runGatewayStream legs stream
+  | status < 200 || status >= 300 = do
+      bytesResult <- gatewayRead legs body (GatewayReadErrorBody 4096)
+      case bytesResult of
+        Left err -> pure (httpTransportFailure err)
+        Right bytes -> do
+          let classified = httpFailure status bytes
+          mapM_ (gatewayEmit legs) (httpOutputs classified)
+          pure (httpOutcome classified)
+  | otherwise = loop (BS.empty, []) gatewayTurnStart
+  where
+    status = gatewayStreamStatus stream
+    body = gatewayStreamBody stream
+    framing = frameAgent sseMarks id
+    loop framingState turn = do
+      chunkResult <- gatewayRead legs body GatewayReadChunk
+      case chunkResult of
+        Left err -> pure (httpTransportFailure err)
+        Right chunk -> do
+          let input = if BS.null chunk then Nothing else Just chunk
+              (frames, nextState) = runCell framing framingState input
+              events = mapMaybe parseSseFrame frames
+          if BS.null chunk
+            then pure (gatewayEofOutcome turn)
+            else do
+              let (folded, emits) = gatewayTurnEvents turn events
+              mapM_ (gatewayEmit legs) emits
+              case gatewayTerminal folded of
+                Just outcome -> pure outcome
+                Nothing
+                  | any ((== "done") . fst) events -> do
+                      let (doneTurn, doneEmits) = gatewayDone folded
+                      mapM_ (gatewayEmit legs) doneEmits
+                      pure (fromMaybe (gatewayEofOutcome doneTurn) (gatewayTerminal doneTurn))
+                  | otherwise -> loop nextState folded
 
 gatewayEvidence :: Text -> [Text] -> BackendEvidence
 gatewayEvidence reply rawEvents = emptyEvidence {evidenceRawOutput = T.unlines rawEvents, evidenceStopReason = if T.null reply then Nothing else Just "done"}
 
-textAt :: [Text] -> Json -> Text
-textAt path value = go path value
+ioGatewayLegs :: Text -> GatewayClient -> SessionState -> BackendRequest -> GatewayLegs IO (Response BodyReader)
+ioGatewayLegs systemPrompt client state request =
+  GatewayLegs
+    { gatewayEmit = \output -> emitText state (outputChannel output) (outputText output),
+      gatewayOpen = open,
+      gatewayRead = readChunk,
+      gatewayClose = responseClose
+    }
   where
-    go [] (JString text) = text
-    go [] _ = ""
-    go (name : rest) (JObject fields) = maybe "" (go rest) (lookup name fields)
-    go _ _ = ""
+    open = do
+      created <- try @HttpException $ do
+        initial <- parseRequest (T.unpack (gwBaseUrl (gcConfig client)) <> "/api/sessions/" <> T.unpack (gcSessionId client) <> "/chat/stream")
+        pure $
+          initial
+            { method = "POST",
+              requestHeaders = [("Authorization", "Bearer " <> gcKey client), ("Content-Type", "application/json")],
+              requestBody = RequestBodyLBS (BL.fromStrict (encodeJson (JObject [("message", JString (systemPrompt <> "\n\nUser messages:\n" <> requestText request))])))
+            }
+      case created of
+        Left err -> pure (Left (GatewayRequestError (T.pack (displayException err))))
+        Right httpRequest -> do
+          response <- try @HttpException (responseOpen httpRequest (gcManager client))
+          pure $ case response of
+            Left err -> Left (GatewayResponseError (T.pack (displayException err)))
+            Right value -> Right (GatewayStream (statusCode (responseStatus value)) value)
+    readChunk response mode = do
+      result <- try @HttpException $ case mode of
+        GatewayReadChunk -> brRead (responseBody response)
+        GatewayReadErrorBody n -> BL.toStrict <$> brReadSome (responseBody response) n
+      pure $ case result of
+        Left err -> Left (T.pack (displayException err))
+        Right bytes -> Right bytes
+
+runGateway :: Text -> GatewayClient -> SessionState -> Active -> BackendRequest -> IO BackendOutcome
+runGateway systemPrompt client state _ request =
+  runGatewayIO (ioGatewayLegs systemPrompt client state request)
 
 -- ACP -----------------------------------------------------------------------
 
