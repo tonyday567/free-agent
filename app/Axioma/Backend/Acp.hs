@@ -22,7 +22,10 @@ import Data.Time (UTCTime, addUTCTime, diffUTCTime)
 import Data.Time.Clock (NominalDiffTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import FreeAgent.Backend
-  ( BackendCapabilities (..),
+  ( AcpAdapterError (..),
+    AcpAdapterLegs (..),
+    AcpCloseDecision (..),
+    BackendCapabilities (..),
     BackendContextUsage (..),
     BackendEvent (..),
     BackendEvidence (..),
@@ -34,17 +37,100 @@ import FreeAgent.Backend
     OutputChannel (..),
     SendError (..),
     SessionSupport (..),
+    acpAdapterFailure,
+    acpAdapterProtocolOutput,
+    acpApplyClose,
+    acpCloseDecision,
+    acpInitializeOutcome,
+    acpNewSessionResult,
+    acpPromptOutcome,
+    acpPromptOutputs,
+    acpResumeSessionResult,
     cancelSession,
     closeSession,
     defaultRequest,
     dshAcpBackendFromConfig,
     nextEvent,
     openBackend,
+    runAcpPromptBody,
     sendSession,
     sessionCapabilities,
     sessionStartupFailure,
   )
-import FreeAgent.Backend.Acp (AcpClient (..), AcpClientLease (..), AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpProtocolError (..), AcpRoute (..), AcpSelection (..), AcpSessionInfo (..), AcpSettlement (..), AcpTurnPolicy (..), DshAct (..), DshChannel (..), DshLegs (..), Frame (..), PromptResult (..), Update (..), acpAdvertisedRoute, acpApplySelection, acpCloseSession, acpInitialize, acpNewSession, acpNewSessionInfo, acpPrompt, acpResumeSessionInfo, acquireDshHandle, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBody, dshCommit, dshEmit, dshLiveChannel, dshPromptLegs, dshResponseMatches, dshReverseRequest, frameUpdate, jsonToInt, kimiAcpProfile, openDshChannel, promptResult, releaseDshHandle)
+import FreeAgent.Backend.Acp
+  ( AcpClient (..),
+    AcpClientLease (..),
+    AcpConfig (..),
+    AcpConfigOption (..),
+    AcpEmission (..),
+    AcpExchangeLegs (..),
+    AcpFrameResult (..),
+    AcpPhase (..),
+    AcpProfile (..),
+    AcpProtocolError (..),
+    AcpRequestState (..),
+    AcpReversePlan (..),
+    AcpRoute (..),
+    AcpSelection (..),
+    AcpSelectionLegs (..),
+    AcpSelectionStep (..),
+    AcpSessionInfo (..),
+    AcpSettlement (..),
+    AcpTurnPolicy (..),
+    DshAct (..),
+    DshBodyTyped (..),
+    DshChannel (..),
+    DshLegs (..),
+    Frame (..),
+    PromptResult (..),
+    SessionId,
+    Update (..),
+    acpAdvertisedRoute,
+    acpApplySelection,
+    acpApplySelectionWith,
+    acpCancelJson,
+    acpCheckSelectionOption,
+    acpCloseSession,
+    acpErrorJson,
+    acpInitialize,
+    acpNewSession,
+    acpNewSessionInfo,
+    acpPrompt,
+    acpRequestDeadline,
+    acpRequestFrame,
+    acpRequestJson,
+    acpRequestOnSendUsing,
+    acpRequestOnSendWith,
+    acpResultJson,
+    acpResumeSessionInfo,
+    acpReversePlan,
+    acpRouteValue,
+    acpSelectionSteps,
+    acpVerifySelectionResponse,
+    acquireDshHandle,
+    classifyFrame,
+    closeAcp,
+    closeDshChannel,
+    defaultAcpConfig,
+    dshAcpProfile,
+    dshBody,
+    dshBodyCommit,
+    dshBodyEmit,
+    dshBodyTyped,
+    dshCommit,
+    dshEmit,
+    dshLiveChannel,
+    dshPromptLegs,
+    dshResponseMatches,
+    dshReverseRequest,
+    frameUpdate,
+    jsonToInt,
+    kimiAcpProfile,
+    openDshChannel,
+    parseAcpConfigOptions,
+    promptResult,
+    releaseDshHandle,
+  )
 import FreeAgent.Backend.Activity
 import FreeAgent.Backend.StdPorts (DoubleStep (..), scriptedDouble)
 import System.Directory (doesFileExist, removePathForcibly)
@@ -332,7 +418,11 @@ data DshScript = DshScript
     scriptReads :: [Int],
     scriptSendLatency :: NominalDiffTime,
     scriptAfterSendLatency :: NominalDiffTime,
-    scriptReadLatency :: NominalDiffTime
+    scriptReadLatency :: NominalDiffTime,
+    scriptAdapterOutputs :: [BackendOutput],
+    scriptAdapterClosed :: [T.Text],
+    scriptSelectionResponses :: [Maybe Json],
+    scriptSelectionCalls :: [(T.Text, T.Text)]
   }
 
 newtype PureDsh a = PureDsh {runPureDsh :: DshScript -> (a, DshScript)}
@@ -427,7 +517,11 @@ newScript frames =
       scriptReads = [],
       scriptSendLatency = 0,
       scriptAfterSendLatency = 0,
-      scriptReadLatency = 0
+      scriptReadLatency = 0,
+      scriptAdapterOutputs = [],
+      scriptAdapterClosed = [],
+      scriptSelectionResponses = [],
+      scriptSelectionCalls = []
     }
 
 rawFrame :: T.Text -> Json
@@ -912,6 +1006,565 @@ sessionIdentityWitness =
                               && dshHandle cancelledChannel == Just "scripted-handle"
                           Left _ -> False
 
+-- ---------------------------------------------------------------------------
+-- A1+A2: client exchange, reverse-RPC, selection, typed body, adapter wiring
+-- ---------------------------------------------------------------------------
+
+a12EmptyEvidence :: BackendEvidence
+a12EmptyEvidence = BackendEvidence Nothing Nothing "" Nothing Nothing Nothing
+
+scriptExchangeLegs :: AcpExchangeLegs PureDsh String
+scriptExchangeLegs =
+  AcpExchangeLegs
+    { acpExchangeSend = \h method params -> dshSendRequest scriptDshLegs h method params,
+      acpExchangeRead = \h micros -> dshReadFrame scriptDshLegs h micros,
+      acpExchangeClock = dshClock scriptDshLegs,
+      acpExchangeAnswer = \h rid method params -> dshAnswerReverse scriptDshLegs h rid method params
+    }
+
+exchangeAfterSend :: PureDsh ()
+exchangeAfterSend =
+  PureDsh $ \s ->
+    ((), advanceScript (scriptAfterSendLatency s) s {scriptAfterSends = scriptAfterSends s + 1})
+
+scriptAdapterLegs :: AcpAdapterLegs PureDsh
+scriptAdapterLegs =
+  AcpAdapterLegs
+    { acpAdapterEmit = \output ->
+        PureDsh $ \s ->
+          ((), s {scriptAdapterOutputs = scriptAdapterOutputs s <> [output]}),
+      acpAdapterMarkClosed =
+        PureDsh $ \s ->
+          ((), s {scriptAdapterClosed = scriptAdapterClosed s <> ["mark"]}),
+      acpAdapterCancelPrompt =
+        PureDsh $ \s ->
+          ((), s {scriptAdapterClosed = scriptAdapterClosed s <> ["cancel"]}),
+      acpAdapterCloseClient =
+        PureDsh $ \s ->
+          ((), s {scriptAdapterClosed = scriptAdapterClosed s <> ["close"]})
+    }
+
+selectionLegs :: AcpSelectionLegs PureDsh
+selectionLegs =
+  AcpSelectionLegs
+    { acpSelectionSetOption = \_ configId wanted ->
+        PureDsh $ \s ->
+          let (response, rest) = case scriptSelectionResponses s of
+                [] -> (Nothing, [])
+                (r : rs) -> (r, rs)
+           in ( response,
+                s
+                  { scriptSelectionResponses = rest,
+                    scriptSelectionCalls = scriptSelectionCalls s <> [(configId, wanted)]
+                  }
+              )
+    }
+
+wireBuilderWitness :: Bool
+wireBuilderWitness =
+  acpRequestJson 7 "session/new" (JObject [("cwd", JString ".")])
+    == JObject
+      [ ("jsonrpc", JString "2.0"),
+        ("id", JNumber 7),
+        ("method", JString "session/new"),
+        ("params", JObject [("cwd", JString ".")])
+      ]
+    && acpResultJson 2 (JObject [])
+      == JObject [("jsonrpc", JString "2.0"), ("id", JNumber 2), ("result", JObject [])]
+    && acpErrorJson 3 (-32601) "nope"
+      == JObject
+        [ ("jsonrpc", JString "2.0"),
+          ("id", JNumber 3),
+          ("error", JObject [("code", JNumber (-32601)), ("message", JString "nope")])
+        ]
+    && acpCancelJson "sid"
+      == JObject
+        [ ("jsonrpc", JString "2.0"),
+          ("method", JString "session/cancel"),
+          ("params", JObject [("sessionId", JString "sid")])
+        ]
+
+requestFrameWitness :: (AcpRequestState -> Maybe Json -> AcpFrameResult) -> Bool
+requestFrameWitness frameFn =
+  let legs = scriptExchangeLegs
+      wrongRaw = responseFrame 99 "end_turn"
+      rightRaw = responseFrame 1 "end_turn"
+      script0 = newScript [Just wrongRaw, Just rightRaw]
+      (result, state1) =
+        runPureDsh
+          (acpRequestOnSendUsing frameFn legs (pure ()) "handle" 2_000_000 "session/prompt" (JObject []))
+          script0
+   in result == (Just rightRaw, [wrongRaw, rightRaw])
+        && any ((== "session/prompt") . fst) (scriptSends state1)
+        && length (scriptReads state1) == 2
+
+mutantAcceptWrongResponse :: AcpRequestState -> Maybe Json -> AcpFrameResult
+mutantAcceptWrongResponse state mraw = case mraw of
+  Just raw -> case classifyFrame raw of
+    Just (Response _ _) ->
+      let seen' = raw : acpRequestSeen state
+          state' = state {acpRequestSeen = seen'}
+       in AcpFrameResult Nothing (Just (Just raw, reverse seen')) state'
+    _ -> acpRequestFrame state mraw
+  Nothing -> acpRequestFrame state mraw
+
+requestReverseWitness :: AcpExchangeLegs PureDsh String -> Bool
+requestReverseWitness legs =
+  let reverseRaw = reverseFrame 41 "fs/read_text_file"
+      rightRaw = responseFrame 1 "end_turn"
+      script0 = newScript [Just reverseRaw, Just rightRaw]
+      (result, state1) =
+        runPureDsh
+          (acpRequestOnSendWith legs (pure ()) "handle" 2_000_000 "session/new" (JObject []))
+          script0
+   in result == (Just rightRaw, [reverseRaw, rightRaw])
+        && length (scriptReads state1) == 2
+        && case scriptReverse state1 of
+          [(41, "fs/read_text_file", _)] -> True
+          _ -> False
+
+mutantWrongReverseLegs :: AcpExchangeLegs PureDsh String
+mutantWrongReverseLegs =
+  scriptExchangeLegs
+    { acpExchangeAnswer = \_ rid method _ ->
+        PureDsh $ \s ->
+          ((), s {scriptReverse = (rid, "wrong/" <> method, JObject []) : scriptReverse s})
+    }
+
+requestClockWitness :: AcpExchangeLegs PureDsh String -> Bool
+requestClockWitness legs =
+  let responseRaw = responseFrame 1 "end_turn"
+      scriptOk =
+        (newScript [Just responseRaw])
+          { scriptSendLatency = 0.2,
+            scriptAfterSendLatency = 0.1,
+            scriptReadLatency = 0.4
+          }
+      (okResult, okState) =
+        runPureDsh
+          (acpRequestOnSendUsing acpRequestFrame legs exchangeAfterSend "handle" 1_000_000 "initialize" (JObject []))
+          scriptOk
+      wrongRaw = responseFrame 99 "late"
+      scriptTimeout = (newScript [Just wrongRaw]) {scriptReadLatency = 0.75}
+      (timeoutResult, timeoutState) =
+        runPureDsh
+          (acpRequestOnSendUsing acpRequestFrame legs exchangeAfterSend "handle" 500_000 "initialize" (JObject []))
+          scriptTimeout
+      deadlineOk =
+        acpRequestDeadline (AcpRequestState 1 scriptT0 1_000_000 [])
+          == addUTCTime 1 scriptT0
+   in deadlineOk
+        && okResult == (Just responseRaw, [responseRaw])
+        && scriptReads okState == [1_000_000]
+        && timeoutResult == (Nothing, [wrongRaw])
+        && scriptReads timeoutState == [500_000]
+        && scriptNow timeoutState == addUTCTime 0.75 scriptT0
+
+mutantStuckClockLegs :: AcpExchangeLegs PureDsh String
+mutantStuckClockLegs = scriptExchangeLegs {acpExchangeClock = pure scriptT0}
+
+reversePlanWitness :: (AcpProfile -> T.Text -> Json -> AcpReversePlan) -> Bool
+reversePlanWitness planFn =
+  planFn kimiAcpProfile "fs/read_text_file" (JObject [("path", JString "/tmp/x")])
+    == AcpReverseReadFile "/tmp/x"
+    && planFn kimiAcpProfile "fs/read_text_file" (JObject [])
+      == AcpReverseError (-32602) "fs/read_text_file: missing uri/path"
+    && planFn
+      kimiAcpProfile
+      "fs/write_text_file"
+      (JObject [("uri", JString "file:///tmp/w"), ("content", JString "data")])
+      == AcpReverseWriteFile "/tmp/w" "data"
+    && planFn kimiAcpProfile "session/request_permission" permissionParams
+      == AcpReverseResult
+        ( JObject
+            [ ( "outcome",
+                JObject
+                  [ ("outcome", JString ("selected" :: T.Text)),
+                    ("optionId", JString "allow_once")
+                  ]
+              )
+            ]
+        )
+    && planFn dshAcpProfile "fs/read_text_file" (JObject [("path", JString "/tmp/x")])
+      == AcpReverseError (-32601) "method not found: fs/read_text_file"
+    && planFn kimiAcpProfile "bogus" (JObject [])
+      == AcpReverseError (-32601) "method not found: bogus"
+  where
+    permissionParams = rawFrame "{\"options\":[{\"optionId\":\"allow_once\"}]}"
+
+mutantReversePlanWrong :: AcpProfile -> T.Text -> Json -> AcpReversePlan
+mutantReversePlanWrong profile method params = case acpReversePlan profile method params of
+  AcpReverseReadFile p -> AcpReverseReadFile (p <> ".wrong")
+  AcpReverseWriteFile p content -> AcpReverseWriteFile p (content <> "!")
+  AcpReverseResult _ -> AcpReverseResult (JObject [])
+  AcpReverseError code msg -> AcpReverseError code ("wrong: " <> msg)
+
+selectionResponse :: T.Text -> T.Text -> Maybe Json
+selectionResponse currentModel currentReasoning =
+  Just
+    ( JObject
+        [ ("jsonrpc", JString "2.0"),
+          ("id", JNumber 1),
+          ( "result",
+            JObject
+              [ ("configOptions", rawFrame (configOptionsArray currentModel currentReasoning))
+              ]
+          )
+        ]
+    )
+
+selectionRunWith ::
+  (AcpSelectionStep -> [AcpConfigOption] -> Either T.Text ()) ->
+  AcpSelection ->
+  [AcpConfigOption] ->
+  DshScript ->
+  (Either T.Text [AcpConfigOption], DshScript)
+selectionRunWith checkFn selection options0 s0 =
+  case acpSelectionSteps selection of
+    Left why -> (Left why, s0)
+    Right steps -> runPureDsh (go options0 steps) s0
+  where
+    go current [] = pure (Right current)
+    go current (step : rest) = case checkFn step current of
+      Left why -> pure (Left why)
+      Right () -> do
+        response <- acpSelectionSetOption selectionLegs "sid" (acpSelectionConfigId step) (acpSelectionValue step)
+        case acpVerifySelectionResponse step response of
+          Left why -> pure (Left why)
+          Right nextOptions -> go nextOptions rest
+
+selectionWitness :: (AcpSelectionStep -> [AcpConfigOption] -> Either T.Text ()) -> Bool
+selectionWitness checkFn =
+  let options0 = configOptionsFor modelFlash "high"
+      successSelection = AcpSelection (Just "ollama") (Just "gemma4-house") (Just "max")
+      successScript =
+        (newScript [])
+          { scriptSelectionResponses =
+              [selectionResponse modelOllama "high", selectionResponse modelOllama "max"]
+          }
+      (successResult, successState) = selectionRunWith checkFn successSelection options0 successScript
+      mismatchSelection = AcpSelection (Just "ollama") (Just "unknown-model") Nothing
+      mismatchScript =
+        (newScript [])
+          { scriptSelectionResponses = [selectionResponse modelOllama "high"]
+          }
+      (mismatchResult, mismatchState) = selectionRunWith checkFn mismatchSelection options0 mismatchScript
+      incompleteSelection = AcpSelection (Just "ollama") Nothing Nothing
+      (incompleteResult, incompleteState) = selectionRunWith checkFn incompleteSelection options0 (newScript [])
+      successOk = case successResult of
+        Right finalOptions ->
+          acpAdvertisedRoute finalOptions == Just (AcpRoute "ollama" "gemma4-house")
+            && scriptSelectionCalls successState
+              == [ ("model", acpRouteValue (AcpRoute "ollama" "gemma4-house")),
+                   ("reasoning_effort", "max")
+                 ]
+        Left _ -> False
+      mismatchOk = case mismatchResult of
+        Left why -> "is not advertised" `T.isInfixOf` why && null (scriptSelectionCalls mismatchState)
+        Right _ -> False
+      incompleteOk = case incompleteResult of
+        Left why ->
+          "requires both provider and model" `T.isInfixOf` why
+            && null (scriptSelectionCalls incompleteState)
+        Right _ -> False
+   in successOk && mismatchOk && incompleteOk
+  where
+    modelFlash = "[\"deepseek-official\",\"deepseek-v4-flash\"]"
+    modelOllama = "[\"ollama\",\"gemma4-house\"]"
+
+configOptionsFor :: T.Text -> T.Text -> [AcpConfigOption]
+configOptionsFor modelValue reasoning =
+  parseAcpConfigOptions (rawFrame (configOptionsArray modelValue reasoning))
+
+selectionCanonicalWitness :: Bool
+selectionCanonicalWitness =
+  let options0 = configOptionsFor "[\"deepseek-official\",\"deepseek-v4-flash\"]" "high"
+      selection = AcpSelection (Just "ollama") (Just "gemma4-house") (Just "max")
+      script0 =
+        (newScript [])
+          { scriptSelectionResponses =
+              [ selectionResponse "[\"ollama\",\"gemma4-house\"]" "high",
+                selectionResponse "[\"ollama\",\"gemma4-house\"]" "max"
+              ]
+          }
+      (result, state1) = runPureDsh (acpApplySelectionWith selectionLegs selection "sid" options0) script0
+   in case result of
+        Right finalOptions ->
+          acpAdvertisedRoute finalOptions == Just (AcpRoute "ollama" "gemma4-house")
+            && length (scriptSelectionCalls state1) == 2
+        Left _ -> False
+
+mutantSelectionIgnoreMismatch :: AcpSelectionStep -> [AcpConfigOption] -> Either T.Text ()
+mutantSelectionIgnoreMismatch _ _ = Right ()
+
+mutantSkipDrainEmit :: PureEmit
+mutantSkipDrainEmit legs policy channel =
+  dshEmit legs policy {acpTurnSettlement = AcpOrdered} channel
+
+mutantClearPoisonEmit :: PureEmit
+mutantClearPoisonEmit legs policy channel = do
+  result <- dshEmit legs policy channel
+  pure $ case result of
+    Right (next, emission)
+      | dshPhase next == AcpPoisoned -> Right (next {dshPhase = AcpDone}, emission)
+    other -> other
+
+poisonTimeoutWitness :: PureEmit -> Bool
+poisonTimeoutWitness emitFn =
+  let legs = scriptDshLegs
+      policy = scriptPolicy AcpOrdered
+      script0 = newScript []
+   in case openAndPrompt legs policy script0 of
+        (Left _, _) -> False
+        (Right prompted, s2) ->
+          case runPureDsh (emitFn legs policy prompted) s2 of
+            (Right (poisoned, emission), s3) ->
+              let (recommit, _) = runPureDsh (dshCommit legs policy (Prompt "later") poisoned) s3
+                  (reemit, _) = runPureDsh (emitFn legs policy poisoned) s3
+               in emission == AcpPromptDone Nothing []
+                    && dshPhase poisoned == AcpPoisoned
+                    && recommit == Left AcpPromptPoisoned
+                    && reemit == Left AcpEmitPoisoned
+            _ -> False
+
+typedBodyErrorWitness :: Bool
+typedBodyErrorWitness =
+  let legs = scriptDshLegs
+      policy = scriptPolicy AcpOrdered
+      poisoned = DshChannel (Just "scripted-handle") "pure-session" AcpPoisoned []
+      typedPoisoned = dshBodyTyped legs policy poisoned
+      (commitResult, _) = runPureDsh (dshBodyCommit typedPoisoned poisoned (Prompt "blocked")) (newScript [])
+      doneChannel = DshChannel (Just "scripted-handle") "pure-session" AcpDone []
+      typedDone = dshBodyTyped legs policy doneChannel
+      (emitResult, _) = runPureDsh (dshBodyEmit typedDone doneChannel) (newScript [])
+   in commitResult == Left AcpPromptPoisoned
+        && emitResult == Left AcpEmitAfterSettlement
+        && acpAdapterFailure "sid" (AcpAdapterProtocol AcpPromptPoisoned)
+          == Failed
+            ProcessFailure
+            "user error (acp: prompt on a timed-out channel)"
+            a12EmptyEvidence {evidenceSessionId = Just "sid"}
+
+adapterDriveWitness :: Bool
+adapterDriveWitness =
+  let legs = scriptDshLegs
+      policy = scriptPolicy AcpOrdered
+      updateRaw = updateFrame "agent_message_chunk" "live"
+      responseRaw = responseFrame 1 "end_turn"
+      script0 = newScript [Just updateRaw, Just responseRaw]
+      channel = DshChannel (Just "scripted-handle") "pure-session" AcpDone []
+      typed = dshBodyTyped legs policy channel
+      (nonIncremental, state1) = runPureDsh (runAcpPromptBody scriptAdapterLegs False typed "hello") script0
+      (incremental, state2) = runPureDsh (runAcpPromptBody scriptAdapterLegs True typed "hello") script0
+      nonIncrementalOk = case nonIncremental of
+        Right (Just response, collected) ->
+          response == responseRaw
+            && prReply collected == "live"
+            && scriptAdapterOutputs state1 == acpPromptOutputs False collected
+            && scriptAdapterOutputs state1 == [BackendOutput ReplyOutput "live"]
+        _ -> False
+      incrementalOk = case incremental of
+        Right (Just response, collected) ->
+          response == responseRaw
+            && prReply collected == "live"
+            && scriptAdapterOutputs state2 == [BackendOutput ReplyOutput "live"]
+            && acpAdapterProtocolOutput True updateRaw == Just (BackendOutput ReplyOutput "live")
+            && acpPromptOutputs True collected == []
+        _ -> False
+      poisoned = DshChannel (Just "scripted-handle") "pure-session" AcpPoisoned []
+      (errorResult, stateError) =
+        runPureDsh (runAcpPromptBody scriptAdapterLegs False (dshBodyTyped legs policy poisoned) "hello") script0
+      errorOk = case errorResult of
+        Left AcpPromptPoisoned -> null (scriptAdapterOutputs stateError)
+        _ -> False
+   in nonIncrementalOk && incrementalOk && errorOk
+
+stopResponse :: Maybe T.Text -> Json
+stopResponse stop =
+  rawFrame
+    ( "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":"
+        <> maybe "{}" (\s -> "{\"stopReason\":" <> jsonText s <> "}") stop
+        <> "}"
+    )
+
+startupOutcomeWitness :: Bool
+startupOutcomeWitness =
+  let message = rawFrame "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}"
+      errorResponse = rawFrame "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-1,\"message\":\"init failed\"}}"
+      timeoutOk = case acpInitializeOutcome Nothing [message] of
+        Left (Failed TimeoutFailure why evidence) ->
+          why == "ACP initialize timed out" && evidenceRawOutput evidence == T.unlines [decodeUtf8 (encodeJson message)]
+        _ -> False
+      errorOk = case acpInitializeOutcome (Just errorResponse) [errorResponse] of
+        Left (Failed ProtocolFailure why _) -> "init failed" `T.isInfixOf` why
+        _ -> False
+      initOk = acpInitializeOutcome (Just message) [message] == Right message
+      newOk =
+        case acpNewSessionResult [message] [] Nothing of
+          Left (Failed TimeoutFailure why evidence) ->
+            why == "ACP session/new timed out"
+              && evidenceRawOutput evidence == T.unlines [decodeUtf8 (encodeJson message)]
+          _ -> False
+      newProtocolOk =
+        case acpNewSessionResult [message] [message] Nothing of
+          Left (Failed ProtocolFailure why _) -> why == "ACP session/new returned no session id"
+          _ -> False
+      newSuccess = acpNewSessionResult [] [] (Just (AcpSessionInfo "sid" [])) == Right ("sid", [])
+      resumeTimeout =
+        case acpResumeSessionResult "sid" [message] [message] Nothing of
+          Left (Failed TimeoutFailure why evidence) ->
+            why == "ACP session/resume timed out" && evidenceSessionId evidence == Just "sid"
+          _ -> False
+      resumeError =
+        case acpResumeSessionResult "sid" [] [errorResponse] (Just errorResponse) of
+          Left (Failed ProtocolFailure why _) -> "init failed" `T.isInfixOf` why
+          _ -> False
+      resumeOk = acpResumeSessionResult "sid" [] [message] (Just (rawFrame "{\"result\":{\"configOptions\":[]}}")) == Right ("sid", [])
+   in timeoutOk && errorOk && initOk && newOk && newProtocolOk && newSuccess && resumeTimeout && resumeError && resumeOk
+
+terminalOutcomeWitness :: (SessionId -> Bool -> Maybe Json -> PromptResult -> BackendOutcome) -> Bool
+terminalOutcomeWitness outcomeFn =
+  let sid = "sid"
+      usageJson = JObject [("used", JNumber 7), ("size", JNumber 10)]
+      emptyCollected = PromptResult "ok" "" (Just "end_turn") [] []
+      errorResponse = rawFrame "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-1,\"message\":\"boom\"}}"
+      timeoutOk = case outcomeFn sid False Nothing emptyCollected of
+        Failed TimeoutFailure why evidence ->
+          why == "ACP prompt timed out; session closed against late responses"
+            && evidenceSessionId evidence == Just sid
+        _ -> False
+      errorOk = case outcomeFn sid False (Just errorResponse) (PromptResult "" "" Nothing [] [errorResponse]) of
+        Failed ProtocolFailure why evidence ->
+          "boom" `T.isInfixOf` why && evidenceSessionId evidence == Just sid
+        _ -> False
+      cancelledFlagOk = case outcomeFn sid True (Just (stopResponse (Just "end_turn"))) emptyCollected of
+        Cancelled _ -> True
+        _ -> False
+      stopOk stop reply = outcomeFn sid False (Just (stopResponse stop)) (PromptResult reply "" stop [] [])
+      cancelledOk = case stopOk (Just "cancelled") "partial" of
+        Cancelled _ -> True
+        _ -> False
+      exhaustedOk = case stopOk (Just "max_tokens") "" of
+        Exhausted why _ -> why == "ACP stop reason max_tokens"
+        _ -> False
+      ceilingOk = case stopOk (Just "max_turn_requests") "" of
+        Ceiling why _ -> why == "ACP stop reason max_turn_requests"
+        _ -> False
+      emptyOk = case stopOk (Just "end_turn") "  " of
+        Failed EmptyReply why _ -> why == "ACP end_turn with an empty reply"
+        _ -> False
+      completedOk = case stopOk (Just "end_turn") "done" of
+        Completed evidence ->
+          evidenceSessionId evidence == Just sid
+            && evidenceStopReason evidence == Just "end_turn"
+        _ -> False
+      noStopOk = case stopOk Nothing "done" of
+        Failed ProtocolFailure why _ -> why == "ACP prompt response has no stopReason"
+        _ -> False
+      otherStopOk = case stopOk (Just "other") "done" of
+        Failed ProtocolFailure why _ -> why == "unsupported ACP stop reason: other"
+        _ -> False
+      usageOk = case outcomeFn sid False (Just (stopResponse (Just "end_turn"))) (PromptResult "done" "" (Just "end_turn") [UsageUpdate usageJson] []) of
+        Completed evidence ->
+          evidenceUsage evidence == Just (T.unlines [decodeUtf8 (encodeJson usageJson)])
+            && evidenceContextUsage evidence == Just (BackendContextUsage 7 (Just 10))
+        _ -> False
+   in timeoutOk
+        && errorOk
+        && cancelledFlagOk
+        && cancelledOk
+        && exhaustedOk
+        && ceilingOk
+        && emptyOk
+        && completedOk
+        && noStopOk
+        && otherStopOk
+        && usageOk
+
+mutantMapTerminalOutcome :: SessionId -> Bool -> Maybe Json -> PromptResult -> BackendOutcome
+mutantMapTerminalOutcome sid wasCancelled response collected =
+  case acpPromptOutcome sid wasCancelled response collected of
+    Exhausted why evidence -> Ceiling why evidence
+    Ceiling why evidence -> Exhausted why evidence
+    Failed TimeoutFailure _ evidence -> Completed evidence
+    other -> other
+
+closeDecisionWitness :: (BackendOutcome -> AcpCloseDecision) -> Bool
+closeDecisionWitness decide =
+  decide (Failed TimeoutFailure "timeout" a12EmptyEvidence) == AcpCloseDecision True True True
+    && decide (Failed ProcessFailure "error" a12EmptyEvidence) == AcpCloseDecision True False True
+    && decide (Completed a12EmptyEvidence) == AcpCloseDecision False False False
+    && decide (Cancelled a12EmptyEvidence) == AcpCloseDecision False False False
+    && decide (Failed ProtocolFailure "protocol" a12EmptyEvidence) == AcpCloseDecision False False False
+
+scriptedCloseLegsWitness :: Bool
+scriptedCloseLegsWitness =
+  let timeoutOutcome = Failed TimeoutFailure "timeout" a12EmptyEvidence
+      (_, timeoutState) = runPureDsh (acpApplyClose scriptAdapterLegs True timeoutOutcome) (newScript [])
+      (_, nonCancelState) = runPureDsh (acpApplyClose scriptAdapterLegs False timeoutOutcome) (newScript [])
+      (_, errorState) =
+        runPureDsh
+          (acpApplyClose scriptAdapterLegs True (Failed ProcessFailure "error" a12EmptyEvidence))
+          (newScript [])
+      (_, completedState) =
+        runPureDsh (acpApplyClose scriptAdapterLegs True (Completed a12EmptyEvidence)) (newScript [])
+   in scriptAdapterClosed timeoutState == ["mark", "cancel", "close"]
+        && scriptAdapterClosed nonCancelState == ["mark", "close"]
+        && scriptAdapterClosed errorState == ["mark", "close"]
+        && null (scriptAdapterClosed completedState)
+
+wrapperA12Witness :: Bool
+wrapperA12Witness =
+  let noneLegs = scriptExchangeLegs {acpExchangeRead = \_ _ -> pure Nothing}
+      (noneResult, _) =
+        runPureDsh
+          (acpRequestOnSendWith noneLegs (pure ()) "handle" 1_000_000 "initialize" (JObject []))
+          (newScript [Just (responseFrame 1 "end_turn")])
+   in requestFrameWitness acpRequestFrame
+        && not (requestFrameWitness mutantAcceptWrongResponse)
+        && requestReverseWitness scriptExchangeLegs
+        && not (requestReverseWitness mutantWrongReverseLegs)
+        && requestClockWitness scriptExchangeLegs
+        && not (requestClockWitness mutantStuckClockLegs)
+        && reversePlanWitness acpReversePlan
+        && not (reversePlanWitness mutantReversePlanWrong)
+        && selectionWitness acpCheckSelectionOption
+        && not (selectionWitness mutantSelectionIgnoreMismatch)
+        && drainLatencyWitness dshEmit
+        && not (drainLatencyWitness mutantSkipDrainEmit)
+        && poisonTimeoutWitness dshEmit
+        && not (poisonTimeoutWitness mutantClearPoisonEmit)
+        && terminalOutcomeWitness acpPromptOutcome
+        && not (terminalOutcomeWitness mutantMapTerminalOutcome)
+        && closeDecisionWitness acpCloseDecision
+        && noneResult == (Nothing, [])
+
+a1a2Witnesses :: Verbosity -> IO [Bool]
+a1a2Witnesses verbosity = do
+  when (verbosity == Axioms) $ putStrLn "ACP A1+A2 client exchange, reverse-RPC, selection, typed body, adapter"
+  sequence
+    [ checkV verbosity "wire builders encode request/result/error/cancel JSON-RPC frames purely" wireBuilderWitness,
+      checkV verbosity "client request pure frame decision waits on wrong response id, answers reverse-RPC, and settles on matching id" (requestFrameWitness acpRequestFrame),
+      checkV verbosity "named mutation: accept wrong response id fails the client request frame witness" (requestFrameWitness acpRequestFrame && not (requestFrameWitness mutantAcceptWrongResponse)),
+      checkV verbosity "scripted client request answers reverse-RPC through the exchange leg before settling" (requestReverseWitness scriptExchangeLegs),
+      checkV verbosity "named mutation: answering reverse-RPC incorrectly fails the client exchange reverse witness" (requestReverseWitness scriptExchangeLegs && not (requestReverseWitness mutantWrongReverseLegs)),
+      checkV verbosity "supplied-clock request exchange anchors deadline after send/afterSend and passes remaining budget to reads" (requestClockWitness scriptExchangeLegs),
+      checkV verbosity "named mutation: ignoring supplied clock/deadline fails the supplied-clock request witness" (requestClockWitness scriptExchangeLegs && not (requestClockWitness mutantStuckClockLegs)),
+      checkV verbosity "pure reverse-RPC plan covers read/write/permission/unsupported under Kimi and DSH profiles" (reversePlanWitness acpReversePlan),
+      checkV verbosity "named mutation: incorrect reverse-RPC plan fails the pure reverse-RPC witness" (reversePlanWitness acpReversePlan && not (reversePlanWitness mutantReversePlanWrong)),
+      checkV verbosity "pure/scripted selection applies model then reasoning and rejects advertised mismatch before any set-config or prompt" (selectionWitness acpCheckSelectionOption && selectionCanonicalWitness),
+      checkV verbosity "named mutation: mismatch still prompts fails the selection witness" (selectionWitness acpCheckSelectionOption && not (selectionWitness mutantSelectionIgnoreMismatch)),
+      checkV verbosity "named mutation: skipping drain policy fails the drained settlement witness" (drainLatencyWitness dshEmit && not (drainLatencyWitness mutantSkipDrainEmit)),
+      checkV verbosity "named mutation: clearing poisoned timeout fails the timeout poison witness" (poisonTimeoutWitness dshEmit && not (poisonTimeoutWitness mutantClearPoisonEmit)),
+      checkV verbosity "typed prompt body surfaces AcpProtocolError values and adapter error mapping preserves failure text" typedBodyErrorWitness,
+      checkV verbosity "scripted adapter drive projects incremental/non-incremental outputs and typed body error without hidden outcome policy" adapterDriveWitness,
+      checkV verbosity "pure adapter startup response classification maps initialize/new/resume outcomes with evidence" startupOutcomeWitness,
+      checkV verbosity "pure adapter terminal outcome maps timeout/error/cancel/stops/empty/usage with evidence" (terminalOutcomeWitness acpPromptOutcome),
+      checkV verbosity "named mutation: mapping terminal ACP outcome wrong fails the adapter outcome witness" (terminalOutcomeWitness acpPromptOutcome && not (terminalOutcomeWitness mutantMapTerminalOutcome)),
+      checkV verbosity "pure adapter close decision and scripted close legs order mark/cancel/close only for timeout/error paths" (closeDecisionWitness acpCloseDecision && scriptedCloseLegsWitness),
+      checkV verbosity "wrapper refusal: canonical A1+A2 transitions shared pure/scripted/production, bypass fails named witness, legs substitutable" wrapperA12Witness
+    ]
+
 dshPureWitness :: Verbosity -> IO [Bool]
 dshPureWitness verbosity = do
   when (verbosity == Axioms) $ putStrLn "ACP DSH pure prompt-turn protocol witnesses"
@@ -946,8 +1599,9 @@ dshProtocolWitnesses verbosity = do
   settlementChecks <- dshSettlementWitness verbosity
   cancelChecks <- dshCancelWitness verbosity
   acceptanceChecks <- dshAcceptanceWitness verbosity
+  a1a2Checks <- a1a2Witnesses verbosity
   backendChecks <- dshBackendWitness verbosity
-  pure (pureChecks <> configChecks <> lifecycleChecks <> settlementChecks <> cancelChecks <> acceptanceChecks <> backendChecks)
+  pure (pureChecks <> configChecks <> lifecycleChecks <> settlementChecks <> cancelChecks <> acceptanceChecks <> a1a2Checks <> backendChecks)
 
 dshConfigWitness :: Verbosity -> IO [Bool]
 dshConfigWitness verbosity = do
