@@ -19,7 +19,7 @@ import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Parser.Json (Json (..), decodeJson)
 import Circuit.Post (OPost (..), Post (..), edge, from, post, to)
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, bracket, finally, try)
+import Control.Exception (IOException, SomeException, bracket, finally, try)
 import Control.Monad (when)
 import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Maybe (fromMaybe, isJust)
@@ -62,7 +62,10 @@ import System.Directory (createDirectoryIfMissing, doesFileExist, removePathForc
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>))
 import System.Posix.Files (setFileMode)
+import System.Posix.Signals (nullSignal, signalProcess, signalProcessGroup)
+import System.Posix.Types (CPid)
 import System.Timeout (timeout)
+import Text.Read (readMaybe)
 import Prelude
 
 -- ---------------------------------------------------------------------------
@@ -131,7 +134,7 @@ fakeHermesScript :: Text
 fakeHermesScript =
   T.unlines
     [ "#!/usr/bin/env python3",
-      "import sys, os, json, time, re, pathlib",
+      "import sys, os, json, time, re, pathlib, subprocess",
       "base = pathlib.Path(__file__).resolve().parent.parent",
       "args = sys.argv[1:]",
       "def opt(flag):",
@@ -188,8 +191,24 @@ fakeHermesScript =
       "    sid = resume if resume is not None else next_sid()",
       "    write_usage(sid, 'cancelled')",
       "    log('cancel:' + sid)",
-      "    pathlib.Path(cancel.group(1)).write_text('started' + chr(10))",
-      "    time.sleep(30)",
+      "    marker = pathlib.Path(cancel.group(1))",
+      "    child = subprocess.Popen(['sleep', '30'])",
+      "    marker.write_text('started' + chr(10))",
+      "    pathlib.Path(str(marker) + '.parent').write_text(str(os.getpid()))",
+      "    pathlib.Path(str(marker) + '.child').write_text(str(child.pid))",
+      "    child.wait()",
+      "    sys.exit(0)",
+      "race = re.search(r'PARITY_RACE=([^\\s]+)', prompt)",
+      "if race:",
+      "    sid = resume if resume is not None else next_sid()",
+      "    write_usage(sid, 'end_turn')",
+      "    log('race:' + sid)",
+      "    marker = pathlib.Path(race.group(1))",
+      "    child = subprocess.Popen(['sleep', '30'])",
+      "    pathlib.Path(str(marker) + '.parent').write_text(str(os.getpid()))",
+      "    pathlib.Path(str(marker) + '.child').write_text(str(child.pid))",
+      "    marker.write_text('started' + chr(10))",
+      "    print('race reply', flush=True)",
       "    sys.exit(0)",
       "if 'PARITY_FAIL' in prompt:",
       "    sid = resume if resume is not None else next_sid()",
@@ -723,6 +742,31 @@ waitUntil action attempts = do
         then pure False
         else threadDelay 20_000 >> waitUntil action (attempts - 1)
 
+readPidFile :: FilePath -> IO (Maybe Int)
+readPidFile path = do
+  raw <- readTextMaybe path
+  pure (readMaybe (T.unpack (T.strip raw)))
+
+processAlive :: Int -> IO Bool
+processAlive pid = do
+  result <- try @IOException (signalProcess nullSignal (fromIntegral pid :: CPid))
+  pure $ case result of
+    Right () -> True
+    Left _ -> False
+
+groupAlive :: Int -> IO Bool
+groupAlive pgid = do
+  result <- try @IOException (signalProcessGroup nullSignal (fromIntegral pgid :: CPid))
+  pure $ case result of
+    Right () -> True
+    Left _ -> False
+
+waitProcessDead :: Int -> IO Bool
+waitProcessDead pid = waitUntil (fmap not (processAlive pid)) 100
+
+waitGroupDead :: Int -> IO Bool
+waitGroupDead pgid = waitUntil (fmap not (groupAlive pgid)) 100
+
 closeAgree :: Either SendError () -> Either SendError () -> [Text] -> Bool
 closeAgree hermesSend dshSend frames =
   hermesSend == Left SendClosed
@@ -734,16 +778,42 @@ scenarioLifecycle verbosity = do
   -- cancellation
   envHC <- newParityEnv "h-cancel"
   envDC <- newParityEnv "d-cancel"
+  envHR <- newParityEnv "h-race"
   let marker = peRoot envHC </> "hermes-started"
-  (hCancelResult, hCancelSummary) <-
+      parentMarker = marker <> ".parent"
+      childMarker = marker <> ".child"
+  (hCancelResult, hCancelSummary, hCancelEvidence, hCancelPrompt, hCancelChildDead, hCancelGroupDead, hCancelPostClose) <-
     withHermesPath envHC $ do
       session <- openBackend (hermesAt envHC)
-      _ <- sendSession session (defaultRequest ("PARITY_CANCEL=" <> T.pack marker <> " PARITY_REPLY=cancel"))
-      started <- waitUntil (doesFileExist marker) 100
-      cancelled <- cancelSession session
+      accepted <- sendSession session (defaultRequest ("PARITY_CANCEL=" <> T.pack marker <> " PARITY_REPLY=cancel"))
+      let readyMarker = do
+            m <- doesFileExist marker
+            p <- doesFileExist parentMarker
+            c <- doesFileExist childMarker
+            pure (m && p && c)
+      started <- waitUntil readyMarker 100
+      parentPid <- readPidFile parentMarker
+      childPid <- readPidFile childMarker
+      childAliveBefore <- maybe (pure False) processAlive childPid
+      cancelled <- timeout 2_000_000 (cancelSession session)
       terminal <- nextSettled session
       closeSession session
-      pure (started && cancelled, terminal >>= summarizeEvents)
+      postClose <- sendSession session (defaultRequest "after close")
+      childDead <- maybe (pure False) waitProcessDead childPid
+      parentDead <- maybe (pure False) waitProcessDead parentPid
+      groupDead <- maybe (pure False) waitGroupDead parentPid
+      let evidenceOk = case terminal of
+            Just [Settled (Cancelled ev)] -> maybe False (/= 0) (evidenceExitCode ev)
+            _ -> False
+      pure
+        ( accepted == Right () && started && childAliveBefore && cancelled == Just True,
+          terminal >>= summarizeEvents,
+          evidenceOk,
+          cancelled == Just True,
+          childDead && parentDead,
+          groupDead,
+          postClose
+        )
   (dCancelResult, dCancelSummary, dCancelFrames) <-
     do
       let transcript = peRoot envDC </> "cancel.jsonl"
@@ -768,8 +838,62 @@ scenarioLifecycle verbosity = do
         case (hCancelSummary, dCancelSummary) of
           (Just h, Just d) -> cancelAgree && not (sharedTurnAgree h (d {tsKind = "completed"}))
           _ -> False
+      cancelLifecycleCheck =
+        hCancelPrompt
+          && hCancelEvidence
+          && hCancelChildDead
+          && hCancelGroupDead
+          && hCancelPostClose == Left SendClosed
+          && maybe False ((== "cancelled") . tsKind) hCancelSummary
   cancelVerdict <- checkV verbosity "scenario 4a cancellation: both terminate Cancelled and cancelSession observes the terminal outcome" cancelCheck
   cancelMutationVerdict <- checkV verbosity "mutation: a completed outcome fails the cancellation comparison" cancelMutation
+  cancelLifecycleVerdict <-
+    checkV verbosity "scenario 4a CLI/Hermes cancellation: prompt cancel, process group and child dead, non-zero Cancelled evidence, post-close SendClosed" cancelLifecycleCheck
+
+  -- normal completion racing a late cancel: must stay Completed, not masked
+  let raceMarker = peRoot envHR </> "hermes-race"
+      raceParent = raceMarker <> ".parent"
+      raceChild = raceMarker <> ".child"
+  (raceCancelResult, raceSummary, raceChildDead, raceGroupDead, racePostClose) <-
+    withHermesPath envHR $ do
+      session <- openBackend (hermesAt envHR)
+      accepted <- sendSession session (defaultRequest ("PARITY_RACE=" <> T.pack raceMarker <> " PARITY_REPLY=race"))
+      let readyRace = do
+            m <- doesFileExist raceMarker
+            p <- doesFileExist raceParent
+            c <- doesFileExist raceChild
+            pure (m && p && c)
+      started <- waitUntil readyRace 100
+      parentPid <- readPidFile raceParent
+      childPid <- readPidFile raceChild
+      parentDeadBefore <- maybe (pure False) waitProcessDead parentPid
+      childAliveBefore <- maybe (pure False) processAlive childPid
+      raceCancel <- timeout 2_000_000 (cancelSession session)
+      terminal <- nextSettled session
+      closeSession session
+      postClose <- sendSession session (defaultRequest "after close")
+      childDead <- maybe (pure False) waitProcessDead childPid
+      groupDead <- maybe (pure False) waitGroupDead parentPid
+      pure
+        ( if accepted == Right () && started && parentDeadBefore && childAliveBefore then raceCancel else Just True,
+          terminal >>= summarizeEvents,
+          childDead && parentDeadBefore,
+          groupDead,
+          postClose
+        )
+  let raceSummaryMasked = fmap (\summary -> summary {tsKind = "cancelled"}) raceSummary
+      raceCompletedWitness summary = case summary of
+        Just value -> tsKind value == "completed" && tsReply value == "race reply" && tsStop value == Just "end_turn"
+        Nothing -> False
+      raceCompleted = raceCancelResult == Just False && raceCompletedWitness raceSummary
+      raceMutationRejected = raceCompleted && not (raceCompletedWitness raceSummaryMasked)
+      raceLifecycle = raceCompleted && raceChildDead && raceGroupDead && racePostClose == Left SendClosed
+  raceVerdict <-
+    checkV verbosity "scenario 4a normal completion racing a late cancel remains Completed and is not masked as Cancelled" raceCompleted
+  raceMutationVerdict <-
+    checkV verbosity "mutation: masking a completed race outcome as Cancelled fails the normal-completion witness" raceMutationRejected
+  raceLifecycleVerdict <-
+    checkV verbosity "scenario 4a race cleanup: late-cancel child/group dead and post-close send SendClosed" raceLifecycle
 
   -- failure
   envHF <- newParityEnv "h-fail"
@@ -880,6 +1004,7 @@ scenarioLifecycle verbosity = do
       dBrokenFailure && dBrokenNoFallback
   removePathForcibly (peRoot envHC)
   removePathForcibly (peRoot envDC)
+  removePathForcibly (peRoot envHR)
   removePathForcibly (peRoot envHF)
   removePathForcibly (peRoot envDF)
   removePathForcibly (peRoot envHX)
@@ -890,6 +1015,10 @@ scenarioLifecycle verbosity = do
   pure
     [ cancelVerdict,
       cancelMutationVerdict,
+      cancelLifecycleVerdict,
+      raceVerdict,
+      raceMutationVerdict,
+      raceLifecycleVerdict,
       failVerdict,
       failMutationVerdict,
       closeVerdict,

@@ -57,7 +57,7 @@ import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Moore)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Applicative ((<|>))
-import Control.Concurrent (Chan, MVar, forkIO, modifyMVar, newChan, newEmptyMVar, newMVar, putMVar, readChan, readMVar, writeChan)
+import Control.Concurrent (Chan, MVar, forkIO, modifyMVar, newChan, newEmptyMVar, newMVar, putMVar, readChan, readMVar, threadDelay, writeChan)
 import Control.Exception (AsyncException, IOException, SomeException, bracket, catch, displayException, fromException, onException, throwIO, try)
 import Control.Monad (foldM, forM_, unless, void, when)
 import Data.ByteString qualified as BS
@@ -81,7 +81,9 @@ import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, 
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (-<.>))
 import System.IO (hClose, hPutStr)
-import System.Process (ProcessHandle, StdStream (CreatePipe), createProcess, proc, terminateProcess, waitForProcess)
+import System.Posix.Signals (Signal, nullSignal, sigKILL, sigTERM, signalProcessGroup)
+import System.Posix.Types (ProcessGroupID)
+import System.Process (CreateProcess (..), ProcessHandle, StdStream (CreatePipe), createProcess, getPid, getProcessExitCode, proc, terminateProcess, waitForProcess)
 import System.Process qualified as Process
 
 -- | Backend implementation selected by a constructor.
@@ -324,7 +326,9 @@ data Session = Session
 
 data Active = Active
   { activeCancelled :: IORef Bool,
+    activeKilled :: IORef Bool,
     activeProcess :: IORef (Maybe ProcessHandle),
+    activeGroup :: IORef (Maybe ProcessGroupID),
     activeCancel :: IORef (IO ()),
     activeDone :: MVar (),
     activeOutcome :: MVar BackendOutcome
@@ -372,7 +376,15 @@ closeSession :: Session -> IO ()
 closeSession = sessionClose
 
 newActive :: IO Active
-newActive = Active <$> newIORef False <*> newIORef Nothing <*> newIORef (pure ()) <*> newEmptyMVar <*> newEmptyMVar
+newActive =
+  Active
+    <$> newIORef False
+    <*> newIORef False
+    <*> newIORef Nothing
+    <*> newIORef Nothing
+    <*> newIORef (pure ())
+    <*> newEmptyMVar
+    <*> newEmptyMVar
 
 emptyEvidence :: BackendEvidence
 emptyEvidence = BackendEvidence Nothing Nothing "" Nothing Nothing Nothing
@@ -538,8 +550,9 @@ newSession caps closeResource run recoveryRun = do
               Just turn -> do
                 writeIORef (activeCancelled turn) True
                 process <- readIORef (activeProcess turn)
+                group <- readIORef (activeGroup turn)
                 forM_ process $ \handle ->
-                  catch (terminateProcess handle) (\(_ :: IOException) -> pure ())
+                  void (terminateCliProcessGroup (activeKilled turn) group handle)
                 cancelAction <- readIORef (activeCancel turn)
                 catch cancelAction (\(_ :: IOException) -> pure ())
                 readMVar (activeDone turn)
@@ -637,6 +650,85 @@ runRecovery cli state turn = do
     Unavailable why -> Detached ("reattachment unavailable: " <> why) emptyEvidence
     _ -> outcome
 
+-- | The spawned CLI process group id (with @create_group = True@ the child
+-- leads its own group so tool descendants share the group).
+cliProcessGroupId :: ProcessHandle -> IO (Maybe ProcessGroupID)
+cliProcessGroupId handle = fmap fromIntegral <$> getPid handle
+
+signalCliGroup :: Signal -> ProcessGroupID -> IO Bool
+signalCliGroup signal group =
+  catch
+    (signalProcessGroup signal group >> pure True)
+    (\(_ :: IOException) -> pure False)
+
+cliGroupAlive :: ProcessGroupID -> IO Bool
+cliGroupAlive = signalCliGroup nullSignal
+
+waitCliGroupGone :: ProcessGroupID -> Int -> IO Bool
+waitCliGroupGone group attempts = do
+  alive <- cliGroupAlive group
+  if not alive
+    then pure False
+    else
+      if attempts <= 0
+        then pure True
+        else threadDelay 20_000 >> waitCliGroupGone group (attempts - 1)
+
+-- | Terminate a CLI process and its whole process group with a bounded TERM
+-- grace period followed by KILL fallback. The killed flag is set before
+-- signalling a live group so cancellation cannot lose the race against the
+-- worker's classification (normal-completion evidence still takes precedence).
+terminateCliProcessGroup :: IORef Bool -> Maybe ProcessGroupID -> ProcessHandle -> IO Bool
+terminateCliProcessGroup killedFlag mgroup handle = do
+  exitCode <- getProcessExitCode handle
+  let markKilled = writeIORef killedFlag True
+      fallback = case exitCode of
+        Just _ -> pure False
+        Nothing -> do
+          markKilled
+          catch (terminateProcess handle) (\(_ :: IOException) -> pure ())
+          pure True
+  case mgroup of
+    Nothing -> fallback
+    Just group -> do
+      alive <- cliGroupAlive group
+      if not alive
+        then fallback
+        else do
+          markKilled
+          void (signalCliGroup sigTERM group)
+          stillAlive <- waitCliGroupGone group 10
+          when stillAlive $ do
+            void (signalCliGroup sigKILL group)
+            void (waitCliGroupGone group 10)
+          pure True
+
+cleanupCliProcess :: Active -> Maybe ProcessGroupID -> ProcessHandle -> IO ()
+cleanupCliProcess turn group handle = do
+  void (terminateCliProcessGroup (activeKilled turn) group handle)
+  catch (void (waitForProcess handle)) (\(_ :: IOException) -> pure ())
+  writeIORef (activeProcess turn) Nothing
+  writeIORef (activeGroup turn) Nothing
+
+cliReportCancelled :: Maybe RunReport -> Bool
+cliReportCancelled report =
+  maybe
+    False
+    ( \run ->
+        reportInterrupted run
+          || maybe
+            False
+            ( \reason ->
+                let lower = T.toLower reason
+                 in lower == "cancelled"
+                      || lower == "canceled"
+                      || lower == "interrupted"
+                      || lower == "aborted"
+            )
+            (reportExitReason run)
+    )
+    report
+
 runCli :: Cli -> SessionState -> Active -> Maybe Text -> Bool -> [String] -> String -> IO BackendOutcome
 runCli cli state turn stored recovering argv input = do
   cancelled <- readIORef (activeCancelled turn)
@@ -651,15 +743,19 @@ runCli cli state turn stored recovering argv input = do
             (proc (cliCommand cli) argv)
               { Process.std_in = CreatePipe,
                 Process.std_out = CreatePipe,
-                Process.std_err = CreatePipe
+                Process.std_err = CreatePipe,
+                create_group = True
               }
       case created of
         Left err -> pure (Unavailable (T.pack (displayException err)))
-        Right (Just stdinH, Just stdoutH, Just stderrH, handle) ->
-          flip onException (terminateProcess handle >> void (waitForProcess handle)) $ do
-            writeIORef (activeProcess turn) (Just handle)
+        Right (Just stdinH, Just stdoutH, Just stderrH, handle) -> do
+          group <- cliProcessGroupId handle
+          writeIORef (activeGroup turn) group
+          writeIORef (activeProcess turn) (Just handle)
+          flip onException (cleanupCliProcess turn group handle) $ do
             cancelledNow <- readIORef (activeCancelled turn)
-            when cancelledNow (terminateProcess handle)
+            when cancelledNow $
+              void (terminateCliProcessGroup (activeKilled turn) group handle)
             outVar <- newEmptyMVar
             errVar <- newEmptyMVar
             _ <- forkIO (BS.hGetContents stdoutH >>= putMVar outVar)
@@ -671,12 +767,14 @@ runCli cli state turn stored recovering argv input = do
             out <- TE.decodeUtf8 <$> readMVar outVar
             err <- TE.decodeUtf8 <$> readMVar errVar
             writeIORef (activeProcess turn) Nothing
+            writeIORef (activeGroup turn) Nothing
             forM_ (cliStderrTee cli) $ \path ->
               catch
                 (createDirectoryIfMissing True (takeDirectory path) >> TIO.appendFile path err)
                 (\(_ :: IOException) -> pure ())
             (reportRaw, report) <- maybe (pure (Nothing, Nothing)) readRunReport (cliSessionReport cli)
             wasCancelled <- readIORef (activeCancelled turn)
+            killedByCancel <- readIORef (activeKilled turn)
             let raw = out <> err
                 routed = case cliStderr cli of
                   StderrDrop -> ""
@@ -690,9 +788,21 @@ runCli cli state turn stored recovering argv input = do
                 evidence = BackendEvidence (Just exit) sid raw (report >>= reportExitReason) reportRaw Nothing
                 ceilingByReport = code == ExitFailure 2 && maybe False reportPartial report
                 interruptedByReport = maybe False reportInterrupted report
+                staleResponse = not recovering && isJust stored && cliStale cli code raw
+                finishedNormally =
+                  code == ExitSuccess
+                    && not interruptedByReport
+                    && not ceilingByReport
+                    && not (cliReportCancelled report)
+                    && not (cliInterrupted code raw)
+                    && not staleResponse
+                    && not (cliCeiling code raw)
+                    && not (cliExhausted cli code raw)
+                    && not (cliDetached code raw)
+                abortedByCancellation = wasCancelled && killedByCancel && not finishedNormally
                 outcome
-                  | wasCancelled = Cancelled evidence
-                  | not recovering && isJust stored && cliStale cli code raw = Stale raw evidence
+                  | abortedByCancellation = Cancelled evidence
+                  | staleResponse = Stale raw evidence
                   | cliCeiling code raw || ceilingByReport = Ceiling raw evidence
                   | cliInterrupted code raw || interruptedByReport = Interrupted raw evidence
                   | cliExhausted cli code raw = Exhausted raw evidence
