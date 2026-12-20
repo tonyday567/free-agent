@@ -1,11 +1,27 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Token usage for Hermes sessions and one-shot usage files.
+--
+-- Pure meter/sample calculations are separated from effect loader legs:
+-- session id reads, native DSH log discovery/reads, and Hermes session export
+-- are named legs in 'UsageLegs'; 'dshSessionMeter', 'hermesSessionMeter' and
+-- 'usageIdentityMeter' are canonical transitions shared by scripted pure
+-- interpretations and the production 'ioUsageLegs'. ACP @usage_update@ frames
+-- are occupancy only and are never interpreted as the exact refresh meter;
+-- missing native evidence fails closed.
 module FreeAgent.Backend.Usage
   ( promptTokensFromExport,
     readHermesUsage,
     UsageIdentity (..),
     UsageTotal (..),
+    MeterSample (..),
+    UsageLegs (..),
+    ioUsageLegs,
+    hermesExportSample,
+    dshLogSample,
+    dshSessionMeter,
+    hermesSessionMeter,
+    usageIdentityMeter,
     usageIdentityFromFile,
     usageShares,
     renderUsageIdentity,
@@ -22,6 +38,7 @@ where
 import Circuit.Parser.Json (Json (..), decodeJson)
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, try)
+import Data.Kind (Type)
 import Data.List (find, isSuffixOf, sort)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Scientific (toBoundedInteger)
@@ -35,6 +52,26 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.Process (proc, readCreateProcessWithExitCode, readProcessWithExitCode)
 import Text.Printf (printf)
+
+-- | One meter sample: the session identity carried by the source plus the
+-- exact latest-prompt token count. The sample is the explicit state handed
+-- across pure and production meter transitions.
+data MeterSample = MeterSample
+  { meterSession :: !Text,
+    meterPromptTokens :: !Int
+  }
+  deriving (Eq, Show)
+
+-- | Named effect legs for usage loaders. The transitions own validation,
+-- ordering, parsing and fail-closed policy; implementations supply only the
+-- filesystem or process operations.
+data UsageLegs (m :: Type -> Type) = UsageLegs
+  { meterReadSessionFile :: Text -> FilePath -> m (Either Text Text),
+    meterListDshLogs :: FilePath -> Text -> m (Either Text [FilePath]),
+    meterReadDshLog :: FilePath -> m (Either Text Text),
+    meterRunHermesExport :: Text -> m (Either Text Text),
+    meterReadUsageReport :: FilePath -> m (Either Text Text)
+  }
 
 -- | Extract the latest prompt size, never cumulative session input.
 --
@@ -59,6 +96,10 @@ promptTokensFromExport raw = do
       Just obj@(JObject _) -> Right obj
       Just (JString encoded) -> either (Left . T.pack) Right (decodeJson (encodeUtf8 encoded))
       _ -> Left invalid
+
+-- | Pure Hermes export sample: trimmed session identity plus the exact anchor.
+hermesExportSample :: Text -> Text -> Either Text MeterSample
+hermesExportSample session raw = MeterSample session <$> promptTokensFromExport raw
 
 -- | One exact model-attempt usage sampled from a DSH native session log.
 -- Counts are disjoint: prompt tokens are uncached input plus cache read/write.
@@ -175,9 +216,115 @@ latestDshPromptTokens attempts = dshAttemptPromptTokens <$> lastMaybe attempts
     lastMaybe [] = Nothing
     lastMaybe xs = Just (last xs)
 
+-- | Pure DSH log sample: parse attempts, take the latest exact prompt count,
+-- and fail closed when a log has no assistant usage evidence.
+dshLogSample :: Text -> FilePath -> Text -> Either Text MeterSample
+dshLogSample session path raw = do
+  attempts <- parseDshSessionLog raw
+  tokens <-
+    maybe
+      (Left ("DSH session log has no exact assistant usage: " <> T.pack path))
+      Right
+      (latestDshPromptTokens attempts)
+  pure (MeterSample session tokens)
+
+-- | Select the first located native log in sorted-workspace order, or fail
+-- closed with the missing-evidence diagnostic.
+selectDshLog :: FilePath -> Text -> [FilePath] -> Either Text FilePath
+selectDshLog dshHome session candidates =
+  case candidates of
+    [] -> Left ("No native DSH session log for session " <> session <> " under " <> T.pack dshHome)
+    (path : _) -> Right path
+
+-- | Canonical scripted/production DSH meter transition.
+dshSessionMeter ::
+  (Monad m) =>
+  UsageLegs m ->
+  FilePath ->
+  FilePath ->
+  m (Either Text MeterSample)
+dshSessionMeter legs dshHome sessionFile = do
+  rawSid <- meterReadSessionFile legs "DSH session" sessionFile
+  case rawSid of
+    Left err -> pure (Left err)
+    Right raw ->
+      let session = T.strip raw
+       in if T.null session
+            then pure (Left ("DSH session file is empty: " <> T.pack sessionFile))
+            else do
+              located <- meterListDshLogs legs dshHome session
+              case located >>= selectDshLog dshHome session of
+                Left err -> pure (Left err)
+                Right path -> do
+                  content <- meterReadDshLog legs path
+                  pure (content >>= dshLogSample session path)
+
+-- | Canonical scripted/production Hermes meter transition.
+hermesSessionMeter ::
+  (Monad m) =>
+  UsageLegs m ->
+  FilePath ->
+  m (Either Text MeterSample)
+hermesSessionMeter legs sessionFile = do
+  rawSid <- meterReadSessionFile legs "Hermes session" sessionFile
+  case rawSid of
+    Left err -> pure (Left err)
+    Right raw ->
+      let session = T.strip raw
+       in if T.null session
+            then pure (Left ("Hermes session file is empty: " <> T.pack sessionFile))
+            else do
+              exported <- meterRunHermesExport legs session
+              pure (exported >>= hermesExportSample session)
+
 -- | Locate the native session log for a session under @DSH_HOME@.
 findDshSessionLog :: FilePath -> Text -> IO (Either Text FilePath)
-findDshSessionLog dshHome sid = do
+findDshSessionLog dshHome session = do
+  located <- meterListDshLogs ioUsageLegs dshHome session
+  pure (located >>= selectDshLog dshHome session)
+
+-- | Read a DSH native session log, decompressing @.zstd@ with the local codec.
+readDshSessionLog :: FilePath -> IO (Either Text Text)
+readDshSessionLog = meterReadDshLog ioUsageLegs
+
+-- | Read exact latest-prompt tokens for a DSH session id file under @DSH_HOME@.
+readDshSessionUsage :: FilePath -> FilePath -> IO (Either Text (Text, Int))
+readDshSessionUsage dshHome sessionFile = do
+  sample <- dshSessionMeter ioUsageLegs dshHome sessionFile
+  pure (samplePair <$> sample)
+
+-- | Read a Hermes session id file and measure its latest prompt tokens.
+readHermesUsage :: FilePath -> IO (Either Text (Text, Int))
+readHermesUsage sessionFile = do
+  sample <- hermesSessionMeter ioUsageLegs sessionFile
+  pure (samplePair <$> sample)
+
+samplePair :: MeterSample -> (Text, Int)
+samplePair (MeterSample session tokens) = (session, tokens)
+
+-- | Production effect legs. These contain only filesystem/process primitives
+-- and their I/O error wording; validation, selection and fail-closed policy
+-- live in the transitions above.
+ioUsageLegs :: UsageLegs IO
+ioUsageLegs =
+  UsageLegs
+    { meterReadSessionFile = readSessionFileIO,
+      meterListDshLogs = listDshLogsIO,
+      meterReadDshLog = readDshLogIO,
+      meterRunHermesExport = runHermesExportIO,
+      meterReadUsageReport = readUsageReportIO
+    }
+
+readSessionFileIO :: Text -> FilePath -> IO (Either Text Text)
+readSessionFileIO label path = do
+  result <- try (TIO.readFile path) :: IO (Either IOException Text)
+  pure $
+    case result of
+      Left err -> Left ("Could not read " <> label <> " file " <> T.pack path <> ": " <> T.pack (show err))
+      Right raw -> Right raw
+
+listDshLogsIO :: FilePath -> Text -> IO (Either Text [FilePath])
+listDshLogsIO dshHome session = do
   let sessionsDir = dshHome </> "sessions"
   exists <- doesDirectoryExist sessionsDir
   if not exists
@@ -188,16 +335,13 @@ findDshSessionLog dshHome sid = do
         Left err -> pure (Left ("Could not list DSH sessions directory " <> T.pack sessionsDir <> ": " <> T.pack (show err)))
         Right workspaces -> search (sort workspaces) []
   where
-    search [] found =
-      pure $ case found of
-        [] -> Left ("No native DSH session log for session " <> sid <> " under " <> T.pack dshHome)
-        (path : _) -> Right path
+    search [] found = pure (Right found)
     search (workspace : rest) found = do
       isDir <- doesDirectoryExist (dshHome </> "sessions" </> workspace)
       if not isDir
         then search rest found
         else do
-          let sidDir = dshHome </> "sessions" </> workspace </> T.unpack sid
+          let sidDir = dshHome </> "sessions" </> workspace </> T.unpack session
           zstd <- doesFileExist (sidDir </> "session.v4.jsonl.zstd")
           plain <- doesFileExist (sidDir </> "session.v4.jsonl")
           let nextFound
@@ -206,9 +350,8 @@ findDshSessionLog dshHome sid = do
                 | otherwise = found
           search rest nextFound
 
--- | Read a DSH native session log, decompressing @.zstd@ with the local codec.
-readDshSessionLog :: FilePath -> IO (Either Text Text)
-readDshSessionLog path
+readDshLogIO :: FilePath -> IO (Either Text Text)
+readDshLogIO path
   | ".zstd" `isSuffixOf` path = do
       result <- try @IOException (readProcessWithExitCode "zstd" ["-dc", path] "")
       pure $ case result of
@@ -220,47 +363,23 @@ readDshSessionLog path
       result <- try @IOException (TIO.readFile path)
       pure $ either (\err -> Left ("Could not read DSH session log " <> T.pack path <> ": " <> T.pack (show err))) Right result
 
--- | Read exact latest-prompt tokens for a DSH session id file under @DSH_HOME@.
-readDshSessionUsage :: FilePath -> FilePath -> IO (Either Text (Text, Int))
-readDshSessionUsage dshHome sessionFile = do
-  sidResult <- try @IOException (TIO.readFile sessionFile)
-  case sidResult of
-    Left err -> pure (Left ("Could not read DSH session file " <> T.pack sessionFile <> ": " <> T.pack (show err)))
-    Right rawSid
-      | T.null sid -> pure (Left ("DSH session file is empty: " <> T.pack sessionFile))
-      | otherwise -> do
-          found <- findDshSessionLog dshHome sid
-          case found of
-            Left err -> pure (Left err)
-            Right path -> do
-              content <- readDshSessionLog path
-              pure $ do
-                raw <- content
-                attempts <- parseDshSessionLog raw
-                tokens <- maybe (Left ("DSH session log has no exact assistant usage: " <> T.pack path)) Right (latestDshPromptTokens attempts)
-                Right (sid, tokens)
-      where
-        sid = T.strip rawSid
+runHermesExportIO :: Text -> IO (Either Text Text)
+runHermesExportIO session = do
+  result <-
+    try (readCreateProcessWithExitCode (proc "hermes" ["sessions", "export", "--session-id", T.unpack session, "--format", "jsonl", "-"]) "") ::
+      IO (Either IOException (ExitCode, String, String))
+  pure $ case result of
+    Left err -> Left ("Could not run Hermes session export: " <> T.pack (show err))
+    Right (ExitFailure code, out, err) ->
+      Left ("Hermes session export exited " <> T.pack (show code) <> ": " <> T.takeEnd 200 (T.pack (out <> err)))
+    Right (ExitSuccess, out, _) -> Right (T.pack out)
 
--- | Read a Hermes session id file and measure its latest prompt tokens.
-readHermesUsage :: FilePath -> IO (Either Text (Text, Int))
-readHermesUsage path = do
-  sidResult <- try (TIO.readFile path) :: IO (Either IOException Text)
-  case sidResult of
-    Left e -> pure (Left ("Could not read Hermes session file " <> T.pack path <> ": " <> T.pack (show e)))
-    Right rawSid
-      | T.null sid -> pure (Left ("Hermes session file is empty: " <> T.pack path))
-      | otherwise -> do
-          result <-
-            try (readCreateProcessWithExitCode (proc "hermes" ["sessions", "export", "--session-id", T.unpack sid, "--format", "jsonl", "-"]) "") ::
-              IO (Either IOException (ExitCode, String, String))
-          pure $ case result of
-            Left e -> Left ("Could not run Hermes session export: " <> T.pack (show e))
-            Right (ExitFailure code, out, err) ->
-              Left ("Hermes session export exited " <> T.pack (show code) <> ": " <> T.takeEnd 200 (T.pack (out <> err)))
-            Right (ExitSuccess, out, _) -> (,) sid <$> promptTokensFromExport (T.pack out)
-      where
-        sid = T.strip rawSid
+readUsageReportIO :: FilePath -> IO (Either Text Text)
+readUsageReportIO path = do
+  result <- try (TIO.readFile path) :: IO (Either IOException Text)
+  pure $ case result of
+    Left err -> Left ("Could not read Hermes usage file " <> T.pack path <> ": " <> T.pack (show err))
+    Right raw -> Right raw
 
 -- | A request/token total from a Hermes usage report.
 data UsageTotal = UsageTotal
@@ -356,13 +475,19 @@ renderUsageIdentity u =
     pct = T.pack . printf "%.2f%%"
     renderTotal label t = label <> " requests=" <> tshow (utRequests t) <> " tokens=" <> tshow (utTokens t)
 
+-- | Canonical scripted/production Hermes usage report transition.
+usageIdentityMeter ::
+  (Monad m) =>
+  UsageLegs m ->
+  FilePath ->
+  m (Either Text UsageIdentity)
+usageIdentityMeter legs path = do
+  report <- meterReadUsageReport legs path
+  pure (report >>= usageIdentityFromFile)
+
 -- | Read a Hermes one-shot usage report from disk.
 readUsageIdentity :: FilePath -> IO (Either Text UsageIdentity)
-readUsageIdentity path = do
-  result <- try (TIO.readFile path) :: IO (Either IOException Text)
-  pure $ case result of
-    Left e -> Left ("Could not read Hermes usage file " <> T.pack path <> ": " <> T.pack (show e))
-    Right raw -> usageIdentityFromFile raw
+readUsageIdentity = usageIdentityMeter ioUsageLegs
 
 field :: Text -> Json -> Maybe Json
 field key (JObject fields) = lookup key fields

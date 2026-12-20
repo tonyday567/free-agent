@@ -8,20 +8,29 @@ where
 import Axioma.Test (tempRoot)
 import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Control.Monad (when)
-import Data.Either (isLeft)
+import Data.Either (fromRight, isLeft)
+import Data.Functor.Identity (Identity, runIdentity)
 import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import FreeAgent.Backend.Usage
   ( DshAttemptUsage (..),
+    MeterSample (..),
     UsageIdentity (..),
+    UsageLegs (..),
     UsageTotal (..),
+    dshLogSample,
+    dshSessionMeter,
+    hermesExportSample,
+    hermesSessionMeter,
     latestDshPromptTokens,
     parseDshSessionLog,
     promptTokensFromExport,
     readDshSessionUsage,
+    readUsageIdentity,
     renderUsageIdentity,
     usageIdentityFromFile,
+    usageIdentityMeter,
     usageShares,
   )
 import System.Directory (createDirectoryIfMissing, removePathForcibly)
@@ -124,17 +133,72 @@ usageTopic verbosity = do
   dshRoot <- tempRoot "free-agent-dsh-usage"
   let sessionFile = dshRoot </> "seat.sid"
       sessionDir = dshRoot </> "sessions" </> "--workspace--" </> "dsh-sid"
+      usageReportFile = dshRoot </> "usage.json"
   createDirectoryIfMissing True sessionDir
   TIO.writeFile sessionFile "dsh-sid\n"
   TIO.writeFile (sessionDir </> "session.v4.jsonl") dshLog
+  TIO.writeFile usageReportFile live
   meterResult <- readDshSessionUsage dshRoot sessionFile
   missingMeter <- readDshSessionUsage dshRoot (dshRoot </> "missing.sid")
+  productionIdentity <- readUsageIdentity usageReportFile
+  let hermesExport = "{\"model_config\":{\"_usage_anchor\":{\"prompt_tokens\":321}}}"
+      scriptedLegs =
+        UsageLegs
+          { meterReadSessionFile = \label _ ->
+              pure (Right (if label == "DSH session" then " dsh-sid\n" else "hermes-sid\n")),
+            meterListDshLogs = \_ _ -> pure (Right ["/native/session.v4.jsonl"]),
+            meterReadDshLog = \_ -> pure (Right dshLog),
+            meterRunHermesExport = \_ -> pure (Right hermesExport),
+            meterReadUsageReport = \_ -> pure (Right live)
+          } ::
+          UsageLegs Identity
+      scriptedDsh = runIdentity (dshSessionMeter scriptedLegs "/tmp/dsh" "/tmp/seat.sid")
+      scriptedHermes = runIdentity (hermesSessionMeter scriptedLegs "/tmp/hermes.sid")
+      scriptedIdentity = runIdentity (usageIdentityMeter scriptedLegs "/tmp/usage.json")
+      alternateLog =
+        "{\"type\":\"assistant/message\",\"seq\":1,\"data\":{\"usage\":{\"inputTokens\":40,\"outputTokens\":2,\"cacheReadTokens\":2,\"cacheWriteTokens\":0}}}\n"
+      alternateLegs = scriptedLegs {meterReadDshLog = \_ -> pure (Right alternateLog)}
+      alternateDsh = runIdentity (dshSessionMeter alternateLegs "/tmp/dsh" "/tmp/seat.sid")
+      missingLogLegs = scriptedLegs {meterListDshLogs = \_ _ -> pure (Right [])}
+      missingLogMeter = runIdentity (dshSessionMeter missingLogLegs "/tmp/dsh" "/tmp/seat.sid")
+      occupancyLog = "{\"sessionUpdate\":\"usage_update\",\"used\":999999,\"size\":1000000}\n"
+      occupancyLegs = scriptedLegs {meterReadDshLog = \_ -> pure (Right occupancyLog)}
+      occupancyMeter = runIdentity (dshSessionMeter occupancyLegs "/tmp/dsh" "/tmp/seat.sid")
+      mutantCacheWrite usage =
+        usage {dshAttemptPromptTokens = dshAttemptInputTokens usage + dshAttemptCacheReadTokens usage}
+      parsedAttempts = fromRight [] parsedDsh
+      mutantCachePrompts = map (dshAttemptPromptTokens . mutantCacheWrite) parsedAttempts
+      cacheWitness prompts = prompts == [1150, 520, 1210]
+      mutantLatest attempts = case attempts of
+        [] -> Nothing
+        xs -> Just (sum (map dshAttemptPromptTokens xs))
+      latestWitness f = either (const False) (\attempts -> f attempts == Just 1210) parsedDsh
+      mutantFallback = Right (MeterSample "dsh-sid" 999999)
   meterChecks <-
     sequence
       [ checkV verbosity "DSH session id resolves native log and returns exact latest prompt tokens" $
           meterResult == Right ("dsh-sid", 1210),
         checkV verbosity "missing DSH session evidence fails closed rather than falling back to occupancy" $
-          isLeft missingMeter
+          isLeft missingMeter,
+        checkV verbosity "pure meter calculations produce explicit samples" $
+          hermesExportSample "hermes-sid" valid == Right (MeterSample "hermes-sid" 24111)
+            && dshLogSample "dsh-sid" "/native/session.v4.jsonl" dshLog == Right (MeterSample "dsh-sid" 1210),
+        checkV verbosity "scripted pure legs and production IO run the same canonical meter transitions" $
+          scriptedDsh == Right (MeterSample "dsh-sid" 1210)
+            && scriptedHermes == Right (MeterSample "hermes-sid" 321)
+            && scriptedIdentity == parsed
+            && fmap (\(MeterSample sid tokens) -> (sid, tokens)) scriptedDsh == meterResult
+            && productionIdentity == parsed,
+        checkV verbosity "effect legs are substitutable without rewriting caller transitions" $
+          alternateDsh == Right (MeterSample "dsh-sid" 42),
+        checkV verbosity "missing native log and ACP occupancy-only log fail closed" $
+          isLeft missingLogMeter && isLeft occupancyMeter,
+        checkV verbosity "named mutation: dropping cache-write tokens fails the exact prompt-token witness" $
+          cacheWitness attemptPrompts && not (cacheWitness mutantCachePrompts),
+        checkV verbosity "named mutation: summing attempts instead of taking the latest fails the meter witness" $
+          latestWitness latestDshPromptTokens && not (latestWitness mutantLatest),
+        checkV verbosity "named mutation: occupancy or missing-log fallback fails the fail-closed witness" $
+          isLeft missingLogMeter && isLeft occupancyMeter && not (isLeft mutantFallback)
       ]
   removePathForcibly dshRoot
   pure (anchorChecks <> identityChecks <> exactChecks <> [occupancyCheck] <> meterChecks)
