@@ -94,6 +94,22 @@ module FreeAgent.Backend
     httpRequestFor,
     HttpLegs (..),
     runHttpWith,
+    AcpAdapterError (..),
+    acpAdapterFailure,
+    acpPromptOutcome,
+    acpEvidence,
+    acpInitializeOutcome,
+    acpNewSessionResult,
+    acpResumeSessionResult,
+    AcpCloseDecision (..),
+    acpCloseDecision,
+    AcpAdapterLegs (..),
+    acpApplyClose,
+    acpUpdateOutput,
+    acpAdapterProtocolOutput,
+    acpPromptOutputs,
+    driveAcpBody,
+    runAcpPromptBody,
   )
 where
 
@@ -114,7 +130,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
-import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpSelection (..), AcpSessionInfo (..), AcpTurnPolicy (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpApplySelection, acpCancel, acpCloseSession, acpConfig, acpConfigOptionsFromResponse, acpInitialize, acpNewSessionInfo, acpResumeSession, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBody, dshPromptLegs, emptyAcpSelection, frameUpdate, jsonToInt, openAcp, openDshChannel, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult, renderAcpProtocolError)
+import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpProfile (..), AcpProtocolError, AcpSelection (..), AcpSessionInfo (..), AcpTurnPolicy (..), DshAct (..), DshBodyTyped (..), DshChannel (..), Frame (..), PromptResult, SessionId, Update (..), acpApplySelection, acpCancel, acpCloseSession, acpConfig, acpConfigOptionsFromResponse, acpInitialize, acpNewSessionInfo, acpResumeSession, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBodyTyped, dshPromptLegs, emptyAcpSelection, frameUpdate, jsonToInt, openAcp, openDshChannel, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult, renderAcpProtocolError)
 import FreeAgent.Backend.Cli (Cli (..), StderrPolicy (..), cliCeiling, cliDetached, cliExhausted, cliInterrupted, cliScrub, cliStale, dshCli, hermesCli, kimiCli, routeStderr)
 import FreeAgent.Backend.Gateway (GatewayClient (..), GatewayConfig (..), SseEvent (..), SseFold (..), appendSseRaw, emptySseFold, foldSseEvent, openGateway, parseSseFrame)
 import FreeAgent.Backend.StdPorts (frameAgent, sseMarks)
@@ -1678,48 +1694,51 @@ acpStaleResumeOutcome outcome = case outcome of
           ]
   _ -> False
 
+-- | Pure ACP startup classification: initialize timeout/error before any
+-- session request, with the raw-message evidence built in one place.
+acpInitializeOutcome :: Maybe Json -> [Json] -> Either BackendOutcome Json
+acpInitializeOutcome response messages = case response of
+  Nothing ->
+    Left (Failed TimeoutFailure "ACP initialize timed out" (acpEvidence Nothing messages Nothing []))
+  Just value
+    | Just err <- jsonField "error" value ->
+        Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) (acpEvidence Nothing messages Nothing []))
+    | otherwise -> Right value
+
+-- | Pure session/new result/error classification with full startup evidence.
+acpNewSessionResult :: [Json] -> [Json] -> Maybe AcpSessionInfo -> Either BackendOutcome (SessionId, [AcpConfigOption])
+acpNewSessionResult allMessages newMessages info = case info of
+  Just sessionInfo -> Right (acpSessionInfoId sessionInfo, acpSessionInfoConfig sessionInfo)
+  Nothing
+    | not (any (isResponse . classifyFrame) newMessages) ->
+        Left (Failed TimeoutFailure "ACP session/new timed out" (acpEvidence Nothing allMessages Nothing []))
+    | otherwise ->
+        Left (Failed ProtocolFailure "ACP session/new returned no session id" (acpEvidence Nothing allMessages Nothing []))
+  where
+    isResponse (Just (Response _ _)) = True
+    isResponse _ = False
+
 initializeAcpSession :: AcpClient -> Int -> IO (Either BackendOutcome [Json])
 initializeAcpSession client micros = do
   (response, messages) <- acpInitialize client micros
-  pure $ case response of
-    Nothing -> Left (Failed TimeoutFailure "ACP initialize timed out" (acpEvidence Nothing messages Nothing []))
-    Just value
-      | Just err <- jsonField "error" value ->
-          Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) (acpEvidence Nothing messages Nothing []))
-      | otherwise -> Right messages
+  pure $ case acpInitializeOutcome response messages of
+    Left outcome -> Left outcome
+    Right _ -> Right messages
 
 newAcpSessionAfterInitialize ::
   AcpClient -> Int -> FilePath -> [Json] -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
 newAcpSessionAfterInitialize client micros cwd priorMessages = do
   (info, newMessages) <- acpNewSessionInfo client micros cwd
-  let allMessages = priorMessages <> newMessages
-  pure $ case info of
-    Just sessionInfo -> Right (acpSessionInfoId sessionInfo, acpSessionInfoConfig sessionInfo)
-    Nothing
-      | not (any (isResponse . classifyFrame) newMessages) ->
-          Left (Failed TimeoutFailure "ACP session/new timed out" (acpEvidence Nothing allMessages Nothing []))
-      | otherwise ->
-          Left (Failed ProtocolFailure "ACP session/new returned no session id" (acpEvidence Nothing allMessages Nothing []))
-  where
-    isResponse (Just (Response _ _)) = True
-    isResponse _ = False
+  pure (acpNewSessionResult (priorMessages <> newMessages) newMessages info)
 
+-- | Resume a stored session after initialize, classifying through the pure
+-- result transition.
 resumeAcpSessionAfterInitialize ::
   AcpClient -> Int -> FilePath -> SessionId -> [Json] -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
 resumeAcpSessionAfterInitialize client micros cwd sid priorMessages = do
   (resumed, resumeMessages) <- acpResumeSession client micros sid cwd
-  let allMessages = priorMessages <> resumeMessages
-      evidence = acpEvidence (Just sid) allMessages Nothing []
-  pure $ case resumed of
-    Nothing -> Left (Failed TimeoutFailure "ACP session/resume timed out" evidence)
-    Just value'
-      | Just err <- jsonField "error" value' ->
-          Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) evidence)
-      | otherwise -> Right (sid, acpConfigOptionsFromResponse value')
+  pure (acpResumeSessionResult sid priorMessages resumeMessages resumed)
 
--- | Initialize one ACP connection and select fresh or stored-session startup.
--- A stale stored-session resume error retries as a fresh @session/new@ on the
--- same initialized connection; other startup failures are returned untouched.
 startAcpSession ::
   AcpClient ->
   Int ->
@@ -1742,6 +1761,192 @@ startAcpSession client micros cwd stored = do
                 pure (fmap (,True) fresh)
             | otherwise -> pure (Left outcome)
 
+-- | Pure session/resume result/error classification retaining the requested
+-- session id as evidence.
+acpResumeSessionResult :: SessionId -> [Json] -> [Json] -> Maybe Json -> Either BackendOutcome (SessionId, [AcpConfigOption])
+acpResumeSessionResult sid initializeMessages resumeMessages resumed =
+  let allMessages = initializeMessages <> resumeMessages
+      evidence = acpEvidence (Just sid) allMessages Nothing []
+   in case resumed of
+        Nothing -> Left (Failed TimeoutFailure "ACP session/resume timed out" evidence)
+        Just value
+          | Just err <- jsonField "error" value ->
+              Left (Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) evidence)
+          | otherwise -> Right (sid, acpConfigOptionsFromResponse value)
+
+openAcpSession :: AcpClient -> Int -> FilePath -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
+openAcpSession client micros cwd = do
+  (response, messages) <- acpInitialize client micros
+  case acpInitializeOutcome response messages of
+    Left outcome -> pure (Left outcome)
+    Right _ -> do
+      (info, newMessages) <- acpNewSessionInfo client micros cwd
+      pure (acpNewSessionResult (messages <> newMessages) newMessages info)
+
+resumeAcpSession :: AcpClient -> Int -> FilePath -> SessionId -> IO (Either BackendOutcome (SessionId, [AcpConfigOption]))
+resumeAcpSession client micros cwd sid = do
+  (response, messages) <- acpInitialize client micros
+  case acpInitializeOutcome response messages of
+    Left outcome -> pure (Left outcome)
+    Right _ -> do
+      (resumed, resumeMessages) <- acpResumeSession client micros sid cwd
+      pure (acpResumeSessionResult sid messages resumeMessages resumed)
+
+-- | Typed adapter failure: a protocol error surfaced by the driven body or a
+-- real IO exception from the effect legs.
+data AcpAdapterError
+  = AcpAdapterProtocol AcpProtocolError
+  | AcpAdapterTransport Text
+  deriving (Eq, Show)
+
+acpAdapterFailure :: SessionId -> AcpAdapterError -> BackendOutcome
+acpAdapterFailure sid err =
+  let why = case err of
+        AcpAdapterProtocol proto ->
+          T.pack (displayException (userError (T.unpack (renderAcpProtocolError proto))))
+        AcpAdapterTransport text -> text
+   in Failed ProcessFailure why emptyEvidence {evidenceSessionId = Just sid}
+
+-- | Pure prompt adapter outcome mapping from response, cancellation flag, and
+-- collected prompt result; owns exact evidence construction.
+acpPromptOutcome :: SessionId -> Bool -> Maybe Json -> PromptResult -> BackendOutcome
+acpPromptOutcome sid wasCancelled response collected =
+  let messages = prMessages collected
+      reply = prReply collected
+      stop = prStopReason collected
+      usage = [json | UsageUpdate json <- prUpdates collected]
+      evidence = acpEvidence (Just sid) messages stop usage
+   in case response of
+        Nothing -> Failed TimeoutFailure "ACP prompt timed out; session closed against late responses" evidence
+        Just value
+          | Just err <- jsonField "error" value -> Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) evidence
+          | wasCancelled -> Cancelled evidence
+          | otherwise -> case stop of
+              Just "cancelled" -> Cancelled evidence
+              Just "max_tokens" -> Exhausted "ACP stop reason max_tokens" evidence
+              Just "max_turn_requests" -> Ceiling "ACP stop reason max_turn_requests" evidence
+              Just "end_turn"
+                | T.null (T.strip reply) -> Failed EmptyReply "ACP end_turn with an empty reply" evidence
+                | otherwise -> Completed evidence
+              Nothing -> Failed ProtocolFailure "ACP prompt response has no stopReason" evidence
+              Just other -> Failed ProtocolFailure ("unsupported ACP stop reason: " <> other) evidence
+
+-- | Pure close decision for an adapter outcome: timeouts close and cancel
+-- (when cancellable), error-path ProcessFailure closes without cancel, and
+-- every ordinary outcome leaves the outer resource open.
+data AcpCloseDecision = AcpCloseDecision
+  { acpCloseMarkClosed :: Bool,
+    acpCloseCancel :: Bool,
+    acpCloseCloseClient :: Bool
+  }
+  deriving (Eq, Show)
+
+acpCloseDecision :: BackendOutcome -> AcpCloseDecision
+acpCloseDecision outcome = case outcome of
+  Failed TimeoutFailure _ _ -> AcpCloseDecision True True True
+  Failed ProcessFailure _ _ -> AcpCloseDecision True False True
+  _ -> AcpCloseDecision False False False
+
+-- | Named adapter effect legs: routed output emission and close/mark/cancel
+-- primitives. Outcome, evidence, output selection, and close policy are pure.
+data AcpAdapterLegs m = AcpAdapterLegs
+  { acpAdapterEmit :: BackendOutput -> m (),
+    acpAdapterMarkClosed :: m (),
+    acpAdapterCancelPrompt :: m (),
+    acpAdapterCloseClient :: m ()
+  }
+
+-- | Apply the pure close decision through the adapter legs.
+acpApplyClose :: (Monad m) => AcpAdapterLegs m -> Bool -> BackendOutcome -> m ()
+acpApplyClose legs cancellable outcome = do
+  let decision = acpCloseDecision outcome
+  when (acpCloseMarkClosed decision) (acpAdapterMarkClosed legs)
+  when (acpCloseCancel decision && cancellable) (acpAdapterCancelPrompt legs)
+  when (acpCloseCloseClient decision) (acpAdapterCloseClient legs)
+
+-- | Pure output projection for one cancellable protocol update.
+acpUpdateOutput :: Update -> Maybe BackendOutput
+acpUpdateOutput update = case update of
+  AgentMessageChunk text
+    | not (T.null text) -> Just (BackendOutput ReplyOutput text)
+  AgentThoughtChunk text
+    | not (T.null text) -> Just (BackendOutput ThoughtOutput text)
+  ToolCall json -> Just (BackendOutput ToolOutput (TE.decodeUtf8 (encodeJson json)))
+  ToolCallUpdate json -> Just (BackendOutput ToolOutput (TE.decodeUtf8 (encodeJson json)))
+  UsageUpdate json -> Just (BackendOutput UsageOutput (TE.decodeUtf8 (encodeJson json)))
+  _ -> Nothing
+
+acpAdapterProtocolOutput :: Bool -> Json -> Maybe BackendOutput
+acpAdapterProtocolOutput cancellable raw
+  | not cancellable = Nothing
+  | otherwise = frameUpdate raw >>= acpUpdateOutput
+
+-- | Pure terminal output projection for non-incremental collection.
+acpPromptOutputs :: Bool -> PromptResult -> [BackendOutput]
+acpPromptOutputs cancellable collected
+  | cancellable = []
+  | otherwise =
+      [BackendOutput ReplyOutput (prReply collected) | not (T.null (prReply collected))]
+        <> [BackendOutput ThoughtOutput (prThoughts collected) | not (T.null (prThoughts collected))]
+        <> [ BackendOutput ToolOutput (TE.decodeUtf8 (encodeJson json))
+           | json <- toolJsons
+           ]
+        <> [ BackendOutput UsageOutput (TE.decodeUtf8 (encodeJson json))
+           | UsageUpdate json <- prUpdates collected
+           ]
+  where
+    toolJsons =
+      [ json
+      | update <- prUpdates collected,
+        json <- case update of
+          ToolCall value -> [value]
+          ToolCallUpdate value -> [value]
+          _ -> []
+      ]
+
+-- | Canonical adapter body driver over typed protocol body and emit leg.
+driveAcpBody ::
+  (Monad m) =>
+  AcpAdapterLegs m ->
+  Bool ->
+  DshBodyTyped m h ->
+  DshChannel h ->
+  m (Either AcpProtocolError (Maybe Json, PromptResult))
+driveAcpBody legs cancellable body channel = do
+  result <- dshBodyEmit body channel
+  case result of
+    Left err -> pure (Left err)
+    Right (next, emission) -> case emission of
+      AcpProtocol raw -> do
+        forM_ (acpAdapterProtocolOutput cancellable raw) (acpAdapterEmit legs)
+        driveAcpBody legs cancellable body next
+      AcpPromptDone response messages -> do
+        let collected = promptResult response messages
+        forM_ (acpPromptOutputs cancellable collected) (acpAdapterEmit legs)
+        pure (Right (response, collected))
+
+runAcpPromptBody ::
+  (Monad m) =>
+  AcpAdapterLegs m ->
+  Bool ->
+  DshBodyTyped m h ->
+  Text ->
+  m (Either AcpProtocolError (Maybe Json, PromptResult))
+runAcpPromptBody legs cancellable body promptText = do
+  initial <- dshBodyInitial body (Prompt promptText)
+  case initial of
+    Left err -> pure (Left err)
+    Right channel -> driveAcpBody legs cancellable body channel
+
+ioAcpAdapterLegs :: SessionState -> AcpClient -> IO () -> AcpAdapterLegs IO
+ioAcpAdapterLegs state client cancelPrompt =
+  AcpAdapterLegs
+    { acpAdapterEmit = \output -> emitText state (outputChannel output) (outputText output),
+      acpAdapterMarkClosed = markSessionClosed state,
+      acpAdapterCancelPrompt = catch cancelPrompt (\(_ :: IOException) -> pure ()),
+      acpAdapterCloseClient = catch (closeAcp client) (\(_ :: IOException) -> pure ())
+    }
+
 runAcp :: Int -> Text -> AcpClient -> SessionId -> Bool -> Maybe (IORef Bool) -> SessionState -> Active -> BackendRequest -> IO BackendOutcome
 runAcp micros systemPrompt client sid cancellable cardState state turn request = do
   cancelled <- readIORef (activeCancelled turn)
@@ -1761,86 +1966,40 @@ runAcp micros systemPrompt client sid cancellable cardState state turn request =
               when cancelledNow cancelPrompt
           legs = dshPromptLegs client installCancel
           policy = AcpTurnPolicy micros (acpProfileSettlement (acpProfile (acpConfig client)))
+          adapterLegs = ioAcpAdapterLegs state client cancelPrompt
       result <-
         try @IOException $
           bracket
             (openDshChannel legs sid)
             ( \openedResult -> case openedResult of
-                Right opened -> do
-                  _ <- closeDshChannel legs opened
-                  pure ()
+                Right opened -> void (closeDshChannel legs opened)
                 Left _ -> pure ()
             )
             ( \openedResult -> case openedResult of
-                Left err -> ioError (userError (T.unpack (renderAcpProtocolError err)))
-                Right opened -> do
-                  let (initialise, Channel _ emitFrame) = dshBody legs policy opened
-                      drive channel = do
-                        (next, emission) <- runK emitFrame channel
-                        case emission of
-                          AcpProtocol raw -> do
-                            when cancellable (forM_ (frameUpdate raw) (emitAcpUpdate state))
-                            drive next
-                          AcpPromptDone response messages -> do
-                            let collected = promptResult response messages
-                            unless cancellable $ do
-                              emitText state ReplyOutput (prReply collected)
-                              emitText state ThoughtOutput (prThoughts collected)
-                              forM_ (prUpdates collected) $ \case
-                                ToolCall json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
-                                ToolCallUpdate json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
-                                _ -> pure ()
-                              forM_ [json | UsageUpdate json <- prUpdates collected] $ \json ->
-                                emitText state UsageOutput (TE.decodeUtf8 (encodeJson json))
-                            pure (response, collected)
-                  runK initialise (Prompt prompt) >>= drive
+                Left err -> pure (Left err)
+                Right opened ->
+                  runAcpPromptBody
+                    adapterLegs
+                    cancellable
+                    (dshBodyTyped legs policy opened)
+                    prompt
             )
       writeIORef (activeCancel turn) (pure ())
       forM_ cardState $ \fresh -> writeIORef fresh False
       case result of
         Left err -> do
-          markSessionClosed state
-          catch (closeAcp client) (\(_ :: IOException) -> pure ())
-          pure (Failed ProcessFailure (T.pack (displayException err)) emptyEvidence {evidenceSessionId = Just sid})
-        Right (response, collected) -> do
-          let messages = prMessages collected
-              reply = prReply collected
-              stop = prStopReason collected
-              usage = [json | UsageUpdate json <- prUpdates collected]
-              evidence = acpEvidence (Just sid) messages stop usage
-          wasCancelled <- readIORef (activeCancelled turn)
-          let outcome = case response of
-                Nothing -> Failed TimeoutFailure "ACP prompt timed out; session closed against late responses" evidence
-                Just value
-                  | Just err <- jsonField "error" value -> Failed ProtocolFailure (TE.decodeUtf8 (encodeJson err)) evidence
-                  | wasCancelled -> Cancelled evidence
-                  | otherwise -> case stop of
-                      Just "cancelled" -> Cancelled evidence
-                      Just "max_tokens" -> Exhausted "ACP stop reason max_tokens" evidence
-                      Just "max_turn_requests" -> Ceiling "ACP stop reason max_turn_requests" evidence
-                      Just "end_turn"
-                        | T.null (T.strip reply) -> Failed EmptyReply "ACP end_turn with an empty reply" evidence
-                        | otherwise -> Completed evidence
-                      Nothing -> Failed ProtocolFailure "ACP prompt response has no stopReason" evidence
-                      Just other -> Failed ProtocolFailure ("unsupported ACP stop reason: " <> other) evidence
-          case outcome of
-            Failed TimeoutFailure _ _ -> do
-              -- A timed-out request may still be running remotely. Do not let a
-              -- later turn consume its response or reuse its in-flight session.
-              markSessionClosed state
-              when cancellable (catch cancelPrompt (\(_ :: IOException) -> pure ()))
-              catch (closeAcp client) (\(_ :: IOException) -> pure ())
-            _ -> pure ()
+          let outcome = acpAdapterFailure sid (AcpAdapterTransport (T.pack (displayException err)))
+          acpApplyClose adapterLegs cancellable outcome
           pure outcome
-
-emitAcpUpdate :: SessionState -> Update -> IO ()
-emitAcpUpdate state update = case update of
-  AgentMessageChunk text -> emitText state ReplyOutput text
-  AgentThoughtChunk text -> emitText state ThoughtOutput text
-  ToolCall json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
-  ToolCallUpdate json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
-  UsageUpdate json -> emitText state UsageOutput (TE.decodeUtf8 (encodeJson json))
-  _ -> pure ()
+        Right (Left protoErr) -> do
+          let outcome = acpAdapterFailure sid (AcpAdapterProtocol protoErr)
+          acpApplyClose adapterLegs cancellable outcome
+          pure outcome
+        Right (Right (response, collected)) -> do
+          wasCancelled <- readIORef (activeCancelled turn)
+          let outcome = acpPromptOutcome sid wasCancelled response collected
+          acpApplyClose adapterLegs cancellable outcome
+          pure outcome
 
 acpEvidence :: Maybe Text -> [Json] -> Maybe Text -> [Json] -> BackendEvidence
 acpEvidence sid messages stop usage =

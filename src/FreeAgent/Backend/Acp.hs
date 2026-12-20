@@ -36,6 +36,12 @@ module FreeAgent.Backend.Acp
     AcpRoute (..),
     acpRouteValue,
     acpAdvertisedRoute,
+    AcpSelectionStep (..),
+    acpSelectionSteps,
+    acpCheckSelectionOption,
+    acpVerifySelectionResponse,
+    AcpSelectionLegs (..),
+    acpApplySelectionWith,
 
     -- * Client
     AcpClient (..),
@@ -53,11 +59,26 @@ module FreeAgent.Backend.Acp
     Frame (..),
     classifyFrame,
     jsonToInt,
+    acpRequestJson,
+    acpResultJson,
+    acpErrorJson,
+    acpCancelJson,
+    AcpReversePlan (..),
+    acpReversePlan,
 
     -- * Session updates
     Update (..),
     parseUpdate,
     frameUpdate,
+
+    -- * Client request exchange
+    AcpExchangeLegs (..),
+    AcpRequestState (..),
+    AcpFrameResult (..),
+    acpRequestDeadline,
+    acpRequestFrame,
+    acpRequestOnSendWith,
+    acpRequestOnSendUsing,
 
     -- * Requests
     acpSendValue,
@@ -80,6 +101,8 @@ module FreeAgent.Backend.Acp
     -- * Prompt body
     SessionId,
     DshBody,
+    DshBodyTyped (..),
+    dshBodyTyped,
     DshAct (..),
     DshChannel (..),
     AcpPhase (..),
@@ -99,6 +122,7 @@ module FreeAgent.Backend.Acp
     dshCommit,
     dshEmit,
     dshBody,
+    acpPromptWithResponseOnSendTyped,
   )
 where
 
@@ -108,7 +132,7 @@ import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Circuit.Syntax (eval)
 import Circuit.Tensor (Const (..))
 import Control.Exception (SomeException, bracket, try)
-import Control.Monad (forM_)
+import Control.Monad (forM_, void, (>=>))
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.List (find)
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
@@ -321,70 +345,112 @@ acpAdvertisedRoute options = do
       _ -> Nothing
     _ -> Nothing
 
+-- | One ordered configuration selection mutation.
+data AcpSelectionStep = AcpSelectionStep
+  { acpSelectionConfigId :: Text,
+    acpSelectionValue :: Text
+  }
+  deriving (Eq, Show)
+
+-- | Pure selection plan: validate completeness and order model then reasoning.
+acpSelectionSteps :: AcpSelection -> Either Text [AcpSelectionStep]
+acpSelectionSteps selection =
+  case (acpSelectedProvider selection, acpSelectedModel selection) of
+    (Nothing, Nothing) -> Right (reasoningSteps selection)
+    (Just provider, Just model) ->
+      Right (AcpSelectionStep "model" (acpRouteValue (AcpRoute provider model)) : reasoningSteps selection)
+    _ -> Left "explicit route selection requires both provider and model"
+  where
+    reasoningSteps sel =
+      maybe [] (\effort -> [AcpSelectionStep "reasoning_effort" effort]) (acpSelectedReasoningEffort sel)
+
+-- | Pure pre-send advertisement check for one selection step.
+acpCheckSelectionOption :: AcpSelectionStep -> [AcpConfigOption] -> Either Text ()
+acpCheckSelectionOption (AcpSelectionStep configId wanted) currentOptions =
+  case find ((== configId) . acpOptionId) currentOptions of
+    Nothing -> Left ("ACP session did not advertise config option " <> configId)
+    Just option
+      | wanted `notElem` mapMaybe jsonTextValue (acpOptionValues option) ->
+          Left
+            ( "ACP selection mismatch: requested "
+                <> configId
+                <> " "
+                <> wanted
+                <> " is not advertised ("
+                <> T.intercalate ", " (mapMaybe jsonTextValue (acpOptionValues option))
+                <> ")"
+            )
+      | otherwise -> Right ()
+
+-- | Pure post-response verification: the server must accept the option and
+-- report the requested value as current.
+acpVerifySelectionResponse :: AcpSelectionStep -> Maybe Json -> Either Text [AcpConfigOption]
+acpVerifySelectionResponse (AcpSelectionStep configId wanted) response =
+  case response >>= resultOf of
+    Nothing ->
+      Left
+        ( "ACP selection mismatch: session/set_config_option "
+            <> configId
+            <> " was refused"
+        )
+    Just result -> case objLookup "configOptions" result of
+      Nothing ->
+        Left ("ACP selection mismatch: " <> configId <> " response carried no configOptions")
+      Just optionsJson ->
+        let nextOptions = parseAcpConfigOptions optionsJson
+         in case find ((== configId) . acpOptionId) nextOptions >>= acpOptionCurrent of
+              Just current
+                | jsonTextValue current == Just wanted -> Right nextOptions
+              _ ->
+                Left
+                  ( "ACP selection mismatch: session reported "
+                      <> configId
+                      <> " currentValue different from requested "
+                      <> wanted
+                  )
+
+-- | Named selection effect leg: send one session/set_config_option and return
+-- its response JSON.
+newtype AcpSelectionLegs m = AcpSelectionLegs
+  { acpSelectionSetOption :: SessionId -> Text -> Text -> m (Maybe Json)
+  }
+
+-- | Canonical selection runner: pure plan/check/verify transitions with one
+-- send leg; stops before any prompt or later step on a mismatch.
+acpApplySelectionWith ::
+  (Monad m) =>
+  AcpSelectionLegs m ->
+  AcpSelection ->
+  SessionId ->
+  [AcpConfigOption] ->
+  m (Either Text [AcpConfigOption])
+acpApplySelectionWith legs selection sid options =
+  case acpSelectionSteps selection of
+    Left why -> pure (Left why)
+    Right steps -> go options steps
+  where
+    go current [] = pure (Right current)
+    go current (step : rest) = case acpCheckSelectionOption step current of
+      Left why -> pure (Left why)
+      Right () -> do
+        response <- acpSelectionSetOption legs sid (acpSelectionConfigId step) (acpSelectionValue step)
+        case acpVerifySelectionResponse step response of
+          Left why -> pure (Left why)
+          Right nextOptions -> go nextOptions rest
+
 -- | Apply an explicit selection to advertised session options, rejecting
 -- incomplete selections and mismatches before any prompt is sent.
 acpApplySelection :: AcpClient -> Int -> SessionId -> [AcpConfigOption] -> IO (Either Text [AcpConfigOption])
-acpApplySelection client micros sid options = do
-  let selection = acpSelection (acpConfig client)
-  modelResult <- case (acpSelectedProvider selection, acpSelectedModel selection) of
-    (Nothing, Nothing) -> pure (Right options)
-    (Just provider, Just model) ->
-      applyOption
-        "model"
-        (acpRouteValue (AcpRoute provider model))
-        options
-    _ -> pure (Left "explicit route selection requires both provider and model")
-  case modelResult of
-    Left why -> pure (Left why)
-    Right selectedOptions ->
-      case acpSelectedReasoningEffort selection of
-        Nothing -> pure (Right selectedOptions)
-        Just effort -> applyOption "reasoning_effort" effort selectedOptions
-  where
-    applyOption configId wanted currentOptions =
-      case find ((== configId) . acpOptionId) currentOptions of
-        Nothing -> pure (Left ("ACP session did not advertise config option " <> configId))
-        Just option
-          | wanted `notElem` mapMaybe jsonTextValue (acpOptionValues option) ->
-              pure
-                ( Left
-                    ( "ACP selection mismatch: requested "
-                        <> configId
-                        <> " "
-                        <> wanted
-                        <> " is not advertised ("
-                        <> T.intercalate ", " (mapMaybe jsonTextValue (acpOptionValues option))
-                        <> ")"
-                    )
-                )
-          | otherwise -> do
-              (response, _) <- acpSetConfigOption client micros sid configId wanted
-              case response >>= resultOf of
-                Nothing ->
-                  pure
-                    ( Left
-                        ( "ACP selection mismatch: session/set_config_option "
-                            <> configId
-                            <> " was refused"
-                        )
-                    )
-                Just result -> case objLookup "configOptions" result of
-                  Nothing ->
-                    pure (Left ("ACP selection mismatch: " <> configId <> " response carried no configOptions"))
-                  Just optionsJson ->
-                    let nextOptions = parseAcpConfigOptions optionsJson
-                     in case find ((== configId) . acpOptionId) nextOptions >>= acpOptionCurrent of
-                          Just current
-                            | jsonTextValue current == Just wanted -> pure (Right nextOptions)
-                          _ ->
-                            pure
-                              ( Left
-                                  ( "ACP selection mismatch: session reported "
-                                      <> configId
-                                      <> " currentValue different from requested "
-                                      <> wanted
-                                  )
-                              )
+acpApplySelection client micros sid options =
+  acpApplySelectionWith
+    ( AcpSelectionLegs
+        { acpSelectionSetOption = \session configId wanted ->
+            fst <$> acpSetConfigOption client micros session configId wanted
+        }
+    )
+    (acpSelection (acpConfig client))
+    sid
+    options
 
 -- ---------------------------------------------------------------------------
 -- Client
@@ -466,6 +532,43 @@ resultOf = objLookup "result"
 jsonToInt :: Json -> Maybe Int
 jsonToInt (JNumber n) = toBoundedInteger n
 jsonToInt _ = Nothing
+
+-- | Encode one JSON-RPC request frame.
+acpRequestJson :: Int -> Text -> Json -> Json
+acpRequestJson rid method params =
+  JObject
+    [ ("jsonrpc", JString ("2.0" :: Text)),
+      ("id", JNumber (fromIntegral rid)),
+      ("method", JString method),
+      ("params", params)
+    ]
+
+-- | Encode one JSON-RPC success response frame.
+acpResultJson :: Int -> Json -> Json
+acpResultJson rid result =
+  JObject
+    [ ("jsonrpc", JString ("2.0" :: Text)),
+      ("id", JNumber (fromIntegral rid)),
+      ("result", result)
+    ]
+
+-- | Encode one JSON-RPC error response frame.
+acpErrorJson :: Int -> Int -> Text -> Json
+acpErrorJson rid code msg =
+  JObject
+    [ ("jsonrpc", JString ("2.0" :: Text)),
+      ("id", JNumber (fromIntegral rid)),
+      ("error", JObject [("code", JNumber (fromIntegral code)), ("message", JString msg)])
+    ]
+
+-- | Encode one session/cancel notification frame.
+acpCancelJson :: SessionId -> Json
+acpCancelJson sid =
+  JObject
+    [ ("jsonrpc", JString ("2.0" :: Text)),
+      ("method", JString "session/cancel"),
+      ("params", JObject [("sessionId", JString sid)])
+    ]
 
 -- | A classified incoming frame.
 data Frame
@@ -563,12 +666,6 @@ acpReadLineWithLog logLine c = do
       pure t
     Ports.Exited code -> ioError (userError ("acp: process exited " ++ show code))
 
--- | Read the next stdout line, blocking until a complete line frame
--- arrives, logging raw frames.  The child's death is an 'IOException' —
--- the stream ended before the next payload.
-acpReadLine :: AcpClient -> IO Text
-acpReadLine c = acpReadLineWithLog (logFrame c) c
-
 -- | Read the next decodable JSON message with an explicit transcript leg.
 acpReadFrameWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Int -> IO (Maybe Json)
 acpReadFrameWithLog logLine c micros = timeout micros go
@@ -600,82 +697,78 @@ uriPath params = case textAt "uri" params of
 
 sendResultWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Int -> Json -> IO ()
 sendResultWithLog logLine c rid r =
-  acpSendValueWithLog logLine c (JObject [("jsonrpc", JString t2), ("id", JNumber (fromIntegral rid)), ("result", r)])
-  where
-    t2 = "2.0" :: Text
-
-sendResult :: AcpClient -> Int -> Json -> IO ()
-sendResult c = sendResultWithLog (logFrame c) c
+  acpSendValueWithLog logLine c (acpResultJson rid r)
 
 sendErrorWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Int -> Int -> Text -> IO ()
 sendErrorWithLog logLine c rid code msg =
-  acpSendValueWithLog
-    logLine
-    c
-    ( JObject
-        [ ("jsonrpc", JString t2),
-          ("id", JNumber (fromIntegral rid)),
-          ("error", JObject [("code", JNumber (fromIntegral code)), ("message", JString msg)])
-        ]
-    )
-  where
-    t2 = "2.0" :: Text
+  acpSendValueWithLog logLine c (acpErrorJson rid code msg)
 
-sendError :: AcpClient -> Int -> Int -> Text -> IO ()
-sendError c = sendErrorWithLog (logFrame c) c
+-- | Pure reverse-RPC decision: what answer a classified agent request needs
+-- under the backend profile.
+data AcpReversePlan
+  = AcpReverseReadFile FilePath
+  | AcpReverseWriteFile FilePath Text
+  | AcpReverseResult Json
+  | AcpReverseError Int Text
+  deriving (Eq, Show)
 
--- | Answer a reverse-RPC from the agent through an explicit transcript leg.
---
--- @fs\/*@ are the auto-mode file channel (answered for real);
--- @session\/request_permission@ gets a best-effort schema-shaped approval
--- (kimi 0.33.0 mishandles every known response shape — switch to @auto@
--- mode instead); anything else gets @-32601@.
-acpAnswerWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Int -> Text -> Json -> IO ()
-acpAnswerWithLog logLine c rid method params =
-  case method of
-    "fs/read_text_file"
-      | acpProfileReverseFs profile -> case uriPath params of
-          Nothing -> sendErrorWithLog logLine c rid (-32602) "fs/read_text_file: missing uri/path"
-          Just p -> do
-            r <- try @SomeException (TIO.readFile p)
-            case r of
-              Right content -> sendResultWithLog logLine c rid (JObject [("content", JString content)])
-              Left e -> sendErrorWithLog logLine c rid (-32000) (T.pack (show e))
-      | otherwise -> unsupported
-    "fs/write_text_file"
-      | acpProfileReverseFs profile -> case uriPath params of
-          Nothing -> sendErrorWithLog logLine c rid (-32602) "fs/write_text_file: missing uri/path"
-          Just p -> do
-            let content = fromMaybe "" (textAt "content" params)
-            r <-
-              try @SomeException
-                (createDirectoryIfMissing True (takeDirectory p) >> TIO.writeFile p content)
-            case r of
-              Right () -> sendResultWithLog logLine c rid (JObject [])
-              Left e -> sendErrorWithLog logLine c rid (-32000) (T.pack (show e))
-      | otherwise -> unsupported
-    "session/request_permission"
-      | acpProfilePermissionFallback profile ->
-          sendResultWithLog
-            logLine
-            c
-            rid
-            ( JObject
-                [ ( "outcome",
-                    JObject
-                      [("outcome", JString ("selected" :: Text)), ("optionId", JString firstOption)]
-                  )
-                ]
-            )
-      | otherwise -> unsupported
-    _ -> unsupported
+acpReversePlan :: AcpProfile -> Text -> Json -> AcpReversePlan
+acpReversePlan profile method params = case method of
+  "fs/read_text_file"
+    | acpProfileReverseFs profile -> case uriPath params of
+        Nothing -> AcpReverseError (-32602) "fs/read_text_file: missing uri/path"
+        Just p -> AcpReverseReadFile p
+    | otherwise -> unsupported
+  "fs/write_text_file"
+    | acpProfileReverseFs profile -> case uriPath params of
+        Nothing -> AcpReverseError (-32602) "fs/write_text_file: missing uri/path"
+        Just p -> AcpReverseWriteFile p (fromMaybe "" (textAt "content" params))
+    | otherwise -> unsupported
+  "session/request_permission"
+    | acpProfilePermissionFallback profile ->
+        AcpReverseResult
+          ( JObject
+              [ ( "outcome",
+                  JObject
+                    [ ("outcome", JString ("selected" :: Text)),
+                      ("optionId", JString firstOption)
+                    ]
+                )
+              ]
+          )
+    | otherwise -> unsupported
+  _ -> unsupported
   where
-    profile = acpProfile (acpConfig c)
-    unsupported = sendErrorWithLog logLine c rid (-32601) ("method not found: " <> method)
+    unsupported = AcpReverseError (-32601) ("method not found: " <> method)
     firstOption = case objLookup "options" params of
       Just (JArray os) ->
         fromMaybe "approve_once" (listToMaybe (mapMaybe (textAt "optionId") (foldr (:) [] os)))
       _ -> "approve_once"
+
+-- | Answer a reverse-RPC from the agent through an explicit transcript leg.
+-- @fs/*@ are the auto-mode file channel (answered for real);
+-- @session/request_permission@ gets a best-effort schema-shaped approval
+-- (kimi 0.33.0 mishandles every known response shape — switch to @auto@
+-- mode instead); anything else gets @-32601@.
+acpAnswerWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Int -> Text -> Json -> IO ()
+acpAnswerWithLog logLine c rid method params =
+  case acpReversePlan profile method params of
+    AcpReverseReadFile p -> do
+      r <- try @SomeException (TIO.readFile p)
+      case r of
+        Right content -> sendResultWithLog logLine c rid (JObject [("content", JString content)])
+        Left e -> sendErrorWithLog logLine c rid (-32000) (T.pack (show e))
+    AcpReverseWriteFile p content -> do
+      r <-
+        try @SomeException
+          (createDirectoryIfMissing True (takeDirectory p) >> TIO.writeFile p content)
+      case r of
+        Right () -> sendResultWithLog logLine c rid (JObject [])
+        Left e -> sendErrorWithLog logLine c rid (-32000) (T.pack (show e))
+    AcpReverseResult result -> sendResultWithLog logLine c rid result
+    AcpReverseError code msg -> sendErrorWithLog logLine c rid code msg
+  where
+    profile = acpProfile (acpConfig c)
 
 -- | Answer a reverse-RPC from the agent.
 acpAnswer :: AcpClient -> Int -> Text -> Json -> IO ()
@@ -697,57 +790,138 @@ acpRequest = acpRequestOnSend (pure ())
 acpSendRequestWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Text -> Json -> IO Int
 acpSendRequestWithLog logLine c method params = do
   rid <- atomicModifyIORef' (acpNextId c) (\i -> (i + 1, i))
-  acpSendValueWithLog
-    logLine
-    c
-    ( JObject
-        [ ("jsonrpc", JString t2),
-          ("id", JNumber (fromIntegral rid)),
-          ("method", JString method),
-          ("params", params)
-        ]
-    )
+  acpSendValueWithLog logLine c (acpRequestJson rid method params)
   pure rid
-  where
-    t2 = "2.0" :: Text
 
 acpSendRequest :: AcpClient -> Text -> Json -> IO Int
 acpSendRequest c = acpSendRequestWithLog (logFrame c) c
 
--- | Read one frame and service reverse-RPC before returning it. The raw
--- message remains available even when it has no classified protocol shape.
-acpReadClassified :: AcpClient -> Int -> IO (Maybe (Json, Maybe Frame))
-acpReadClassified c micros = do
-  mv <- acpReadFrame c micros
-  case mv of
-    Nothing -> pure Nothing
-    Just value -> do
-      case classifyFrame value of
-        Just (AgentRequest i m p) -> acpAnswer c i m p
-        _ -> pure ()
-      pure (Just (value, classifyFrame value))
+-- | Named client-exchange effect legs: send allocates/writes a request,
+-- receive reads one frame within the supplied budget, clock supplies the
+-- current time, and answer services a reverse-RPC request.
+data AcpExchangeLegs m h = AcpExchangeLegs
+  { acpExchangeSend :: h -> Text -> Json -> m Int,
+    acpExchangeRead :: h -> Int -> m (Maybe Json),
+    acpExchangeClock :: m UTCTime,
+    acpExchangeAnswer :: h -> Int -> Text -> Json -> m ()
+  }
+
+-- | Pure state of one pending client request: request id, started time and
+-- window, and seen frames in reverse arrival order.
+data AcpRequestState = AcpRequestState
+  { acpRequestId :: Int,
+    acpRequestStarted :: UTCTime,
+    acpRequestMicros :: Int,
+    acpRequestSeen :: [Json]
+  }
+  deriving (Eq, Show)
+
+-- | Pure absolute deadline derived from the supplied start time and window.
+acpRequestDeadline :: AcpRequestState -> UTCTime
+acpRequestDeadline state =
+  addUTCTime (fromIntegral (acpRequestMicros state) / 1_000_000) (acpRequestStarted state)
+
+-- | Pure result of one read-frame decision: optional reverse-RPC to answer,
+-- optional settled outcome (response, messages), and next request state.
+data AcpFrameResult = AcpFrameResult
+  { acpFrameReverse :: Maybe (Int, Text, Json),
+    acpFrameSettled :: Maybe (Maybe Json, [Json]),
+    acpFrameNext :: AcpRequestState
+  }
+  deriving (Eq, Show)
+
+-- | Pure correlation/reverse-RPC decision for one read frame. A response
+-- settles only when its id matches the pending request; EOF/timeout settles
+-- with the frames seen so far; every frame is retained in arrival order.
+acpRequestFrame :: AcpRequestState -> Maybe Json -> AcpFrameResult
+acpRequestFrame state mraw = case mraw of
+  Nothing ->
+    AcpFrameResult
+      { acpFrameReverse = Nothing,
+        acpFrameSettled = Just (Nothing, reverse (acpRequestSeen state)),
+        acpFrameNext = state
+      }
+  Just raw ->
+    let frame = classifyFrame raw
+        reverseReq = dshReverseRequest frame
+        seen' = raw : acpRequestSeen state
+        state' = state {acpRequestSeen = seen'}
+     in if dshResponseMatches (acpRequestId state) frame
+          then
+            AcpFrameResult
+              { acpFrameReverse = reverseReq,
+                acpFrameSettled = Just (Just raw, reverse seen'),
+                acpFrameNext = state'
+              }
+          else
+            AcpFrameResult
+              { acpFrameReverse = reverseReq,
+                acpFrameSettled = Nothing,
+                acpFrameNext = state'
+              }
+
+-- | Canonical client request runner parameterised by the pure frame decision:
+-- send once, run the after-send hook, anchor the deadline at the supplied
+-- clock, then read/answer/check until settlement or timeout.
+acpRequestOnSendUsing ::
+  (Monad m) =>
+  (AcpRequestState -> Maybe Json -> AcpFrameResult) ->
+  AcpExchangeLegs m h ->
+  m () ->
+  h ->
+  Int ->
+  Text ->
+  Json ->
+  m (Maybe Json, [Json])
+acpRequestOnSendUsing stepFrame legs afterSend handle micros method params = do
+  rid <- acpExchangeSend legs handle method params
+  afterSend
+  sentAt <- acpExchangeClock legs
+  let state = AcpRequestState rid sentAt micros []
+  loop state
+  where
+    loop state = do
+      now <- acpExchangeClock legs
+      let left = budgetLeft (acpRequestMicros state) (acpRequestStarted state) now
+      if left <= 0
+        then pure (Nothing, reverse (acpRequestSeen state))
+        else do
+          mraw <- acpExchangeRead legs handle left
+          let result = stepFrame state mraw
+          forM_ (acpFrameReverse result) $ \(rrid, rmethod, rparams) ->
+            acpExchangeAnswer legs handle rrid rmethod rparams
+          case acpFrameSettled result of
+            Just settled -> pure settled
+            Nothing -> loop (acpFrameNext result)
+
+-- | Canonical client request runner over the pure frame transition.
+acpRequestOnSendWith ::
+  (Monad m) =>
+  AcpExchangeLegs m h ->
+  m () ->
+  h ->
+  Int ->
+  Text ->
+  Json ->
+  m (Maybe Json, [Json])
+acpRequestOnSendWith = acpRequestOnSendUsing acpRequestFrame
+
+-- | Production exchange legs over one ACP client.
+acpClientExchangeLegs :: AcpExchangeLegs IO AcpClient
+acpClientExchangeLegs =
+  AcpExchangeLegs
+    { acpExchangeSend = \c method params -> acpSendRequest c method params,
+      acpExchangeRead = \c micros -> acpReadFrame c micros,
+      acpExchangeClock = getCurrentTime,
+      acpExchangeAnswer = \c rid method params -> acpAnswer c rid method params
+    }
 
 -- | Send one request, run @onSend@ after its correlated id is on the wire,
 -- then read until that response arrives or the timeout expires. The hook is
 -- where a caller installs cancellation without a pre-prompt race.
 acpRequestOnSend :: IO () -> AcpClient -> Int -> Text -> Json -> IO (Maybe Json, [Json])
-acpRequestOnSend onSend c micros method params = do
-  rid <- acpSendRequest c method params
-  onSend
-  start <- getCurrentTime
-  loop rid [] start
-  where
-    loop rid acc start = do
-      left <- budgetLeft micros start
-      if left <= 0
-        then pure (Nothing, reverse acc)
-        else do
-          mv <- acpReadClassified c left
-          case mv of
-            Nothing -> pure (Nothing, reverse acc)
-            Just (v, frame) -> case frame of
-              Just (Response i _) | i == rid -> pure (Just v, reverse (v : acc))
-              _ -> loop rid (v : acc) start
+acpRequestOnSend onSend c micros method params =
+  acpRequestOnSendWith acpClientExchangeLegs onSend c micros method params
 
 -- | @initialize@ handshake: protocolVersion 1; client filesystem capabilities
 -- follow the backend profile, terminal off.
@@ -855,15 +1029,7 @@ acpSetConfigOption c micros sid configId value =
 -- transcript leg.
 acpCancelWithLog :: (Text -> Text -> IO ()) -> AcpClient -> SessionId -> IO ()
 acpCancelWithLog logLine client sid =
-  acpSendValueWithLog
-    logLine
-    client
-    ( JObject
-        [ ("jsonrpc", JString "2.0"),
-          ("method", JString "session/cancel"),
-          ("params", JObject [("sessionId", JString sid)])
-        ]
-    )
+  acpSendValueWithLog logLine client (acpCancelJson sid)
 
 -- | @session/cancel@ notification for the live session.
 acpCancel :: AcpClient -> SessionId -> IO ()
@@ -1138,34 +1304,52 @@ settleDshChannel channel response phase =
     AcpPromptDone response (reverse (dshMessages channel))
   )
 
+-- | Typed prompt-turn body: forced protocol errors are values returned from
+-- the legs rather than IO exceptions. The compatibility 'dshBody' wrapper
+-- still maps them to 'ioError' at the old IO edge.
+data DshBodyTyped m h = DshBodyTyped
+  { dshBodyInitial :: DshAct -> m (Either AcpProtocolError (DshChannel h)),
+    dshBodyCommit :: DshChannel h -> DshAct -> m (Either AcpProtocolError (DshChannel h)),
+    dshBodyEmit :: DshChannel h -> m (Either AcpProtocolError (DshChannel h, AcpEmission))
+  }
+
 -- | The decomposed dsh ACP machine. Its first component acquires a visible
 -- handle when the initial channel is closed, then commits the first act; the
 -- body commit and emit transitions take the same pure 'AcpTurnPolicy' and
 -- runner legs. The supplied post-prompt action is runner-local.
 type DshBody h = (K IO DshAct (DshChannel h), Body (,) (,) (DshChannel h) (DshChannel h) (K IO) DshAct AcpEmission)
 
+-- | Canonical typed dsh body shared by pure and production runners.
+dshBodyTyped :: (Monad m) => DshLegs m h -> AcpTurnPolicy -> DshChannel h -> DshBodyTyped m h
+dshBodyTyped legs policy initial =
+  DshBodyTyped
+    { dshBodyInitial = \act -> do
+        opened <- case dshHandle initial of
+          Just _ -> pure (Right initial)
+          Nothing -> openDshChannel legs (dshSession initial)
+        case opened of
+          Left err -> pure (Left err)
+          Right channel -> dshCommit legs policy act channel,
+      dshBodyCommit = \channel act -> dshCommit legs policy act channel,
+      dshBodyEmit = \channel -> dshEmit legs policy channel
+    }
+
 dshBody :: DshLegs IO h -> AcpTurnPolicy -> DshChannel h -> DshBody h
 dshBody legs policy initial =
-  ( K $ \act -> openInitial >>= \channel -> commitChannel (channel, act),
-    Channel (K commitChannel) (K emitChannel)
+  ( K (dshBodyInitial typed >=> raise),
+    Channel
+      (K $ \(channel, act) -> dshBodyCommit typed channel act >>= raise)
+      (K (dshBodyEmit typed >=> raise))
   )
   where
-    openInitial = case dshHandle initial of
-      Just _ -> pure initial
-      Nothing -> do
-        opened <- openDshChannel legs (dshSession initial)
-        either (ioError . userError . T.unpack . renderAcpProtocolError) pure opened
-    commitChannel (channel, act) = do
-      result <- dshCommit legs policy act channel
-      either (ioError . userError . T.unpack . renderAcpProtocolError) pure result
-    emitChannel channel = do
-      result <- dshEmit legs policy channel
-      either (ioError . userError . T.unpack . renderAcpProtocolError) pure result
+    typed = dshBodyTyped legs policy initial
+    raise = either (ioError . userError . T.unpack . renderAcpProtocolError) pure
 
-budgetLeft :: Int -> UTCTime -> IO Int
-budgetLeft micros started = do
-  now <- getCurrentTime
-  pure (micros - round (realToFrac (diffUTCTime now started) * 1e6 :: Double))
+-- | Pure remaining microsecond budget from a supplied clock reading; never
+-- reads the clock itself.
+budgetLeft :: Int -> UTCTime -> UTCTime -> Int
+budgetLeft micros started now =
+  micros - round (realToFrac (diffUTCTime now started) * 1e6 :: Double)
 
 -- | Collect raw prompt frames into the compatibility result.
 promptResult :: Maybe Json -> [Json] -> PromptResult
@@ -1195,27 +1379,37 @@ acpPromptWithResponse = acpPromptWithResponseOnSend (pure ())
 -- cancellation installation ordered after prompt submission.
 acpPromptWithResponseOnSend :: IO () -> AcpClient -> Int -> SessionId -> Text -> IO (Maybe Json, PromptResult)
 acpPromptWithResponseOnSend onSend client micros sid promptText = do
+  result <- acpPromptWithResponseOnSendTyped onSend client micros sid promptText
+  case result of
+    Left err -> ioError (userError (T.unpack (renderAcpProtocolError err)))
+    Right value -> pure value
+
+-- | Typed prompt runner: protocol errors are returned as 'AcpProtocolError'
+-- instead of raised through the compatibility 'ioError' edge.
+acpPromptWithResponseOnSendTyped :: IO () -> AcpClient -> Int -> SessionId -> Text -> IO (Either AcpProtocolError (Maybe Json, PromptResult))
+acpPromptWithResponseOnSendTyped onSend client micros sid promptText = do
   let legs = dshPromptLegs client onSend
       policy = AcpTurnPolicy micros (acpProfileSettlement (acpProfile (acpConfig client)))
   bracket
     (openDshChannel legs sid)
     ( \openedResult -> case openedResult of
-        Right opened -> do
-          _ <- closeDshChannel legs opened
-          pure ()
+        Right opened -> void (closeDshChannel legs opened)
         Left _ -> pure ()
     )
     ( \openedResult -> case openedResult of
-        Left err -> ioError (userError (T.unpack (renderAcpProtocolError err)))
+        Left err -> pure (Left err)
         Right opened -> do
-          let (initialise, Channel _ emitBody) = dshBody legs policy opened
-          channel <- runK initialise (Prompt promptText)
-          (_, response, messages) <- collect emitBody channel
-          pure (response, promptResult response messages)
+          let typed = dshBodyTyped legs policy opened
+          initial <- dshBodyInitial typed (Prompt promptText)
+          case initial of
+            Left err -> pure (Left err)
+            Right channel -> collect typed channel
     )
   where
-    collect emitBody channel = do
-      (next, emission) <- runK emitBody channel
-      case emission of
-        AcpProtocol _ -> collect emitBody next
-        AcpPromptDone response messages -> pure (next, response, messages)
+    collect typed channel = do
+      result <- dshBodyEmit typed channel
+      case result of
+        Left err -> pure (Left err)
+        Right (next, emission) -> case emission of
+          AcpProtocol _ -> collect typed next
+          AcpPromptDone response messages -> pure (Right (response, promptResult response messages))
