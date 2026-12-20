@@ -7,10 +7,13 @@ module FreeAgent.Protocol.Refresh
     RefreshRequest (..),
     RefreshState (..),
     RefreshObservation (..),
+    RefreshLegs (..),
+    ioRefreshLegs,
     initialRefreshState,
     refresh,
     rebootHandoff,
     preserveForRefresh,
+    preserveForRefreshWith,
     standardDshPolicy,
     standardCodePolicy,
     standardCodePolicyWith,
@@ -108,16 +111,30 @@ rebootHandoff name postPrompt note archive =
       (Just prompt, Just value) -> Just (prompt <> "\n\n" <> withNote value)
     withNote value = archive <> "\n# note from the previous session\n" <> value
 
--- | Archive the current session after the protocol has accepted a request.
--- The archive facts are returned for the supervising protocol's addressed
--- handoff post. The same bus state continues into the fresh session.
-preserveForRefresh :: BusState -> Text -> FilePath -> RefreshRequest -> IO Text
-preserveForRefresh bus name sessionFile request = do
-  sid <- T.strip <$> TIO.readFile sessionFile
+-- | Named archive effects for one accepted refresh. Reading the old sid and
+-- renaming it to the timestamped archive are separate legs so scripted
+-- interpretations can supply pure effects around the same transition.
+data RefreshLegs m = RefreshLegs
+  { refreshReadSessionFile :: FilePath -> m Text,
+    refreshRenameSessionFile :: FilePath -> FilePath -> m ()
+  }
+
+ioRefreshLegs :: RefreshLegs IO
+ioRefreshLegs =
+  RefreshLegs
+    { refreshReadSessionFile = TIO.readFile,
+      refreshRenameSessionFile = renameFile
+    }
+
+-- | Canonical accepted-refresh archive transition. Only the archive effect
+-- path is effectful; timestamp, cursor facts and archive content are pure.
+preserveForRefreshWith :: (Monad m) => RefreshLegs m -> BusState -> Text -> FilePath -> RefreshRequest -> m Text
+preserveForRefreshWith legs bus name sessionFile request = do
+  sid <- T.strip <$> refreshReadSessionFile legs sessionFile
   let cursor = readCursorAll bus name
   let stamp = formatTime defaultTimeLocale "%Y%m%d-%H%M%S%Q" (requestedAt request)
       archive = sessionFile <> ".pre-refresh-" <> stamp
-  renameFile sessionFile archive
+  refreshRenameSessionFile legs sessionFile archive
   pure $
     T.unlines
       [ "# seat reboot",
@@ -127,6 +144,12 @@ preserveForRefresh bus name sessionFile request = do
         "bus cursor preserved at: " <> T.pack (show cursor),
         "The initial prompt is unchanged. Resume from current bus posts and cards."
       ]
+
+-- | Archive the current session after the protocol has accepted a request.
+-- The archive facts are returned for the supervising protocol's addressed
+-- handoff post. The same bus state continues into the fresh session.
+preserveForRefresh :: BusState -> Text -> FilePath -> RefreshRequest -> IO Text
+preserveForRefresh = preserveForRefreshWith ioRefreshLegs
 
 -- | Working groove (soft) and allowed ceiling for refresh policies.
 defaultRefreshSoftTokens :: Int

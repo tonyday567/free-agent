@@ -42,7 +42,24 @@ module FreeAgent.Protocol.Runtime
     RuntimeAgents (..),
     RuntimeEvent (..),
     RuntimeError (..),
+    RuntimeState (..),
     renderRuntimeError,
+    SeatChannel (..),
+    seatChannelClosed,
+    openSeatChannel,
+    closeSeatChannel,
+    RuntimeLegs (..),
+    ioRuntimeLegs,
+    ioRuntimeLegsWithMeter,
+    acquireSeatResource,
+    releaseSeatResource,
+    RefreshHandoffPlan (..),
+    RefreshDecision (..),
+    refreshDecision,
+    applyRefreshHandoff,
+    initialRuntimeState,
+    checkpointResult,
+    retireRuntime,
     runSeat,
     runRefreshedSeat,
     runRefreshedSeatWithMeter,
@@ -134,6 +151,42 @@ newtype RebootConfig = RebootConfig
   }
   deriving (Eq, Show, Generic)
 
+-- | Visible seat/refresh resource handle lifecycle. The opened backend/session
+-- handle moves @Nothing -> Just handle -> Nothing@ through
+-- 'openSeatChannel'/'closeSeatChannel'; marker, pid, meter, archive, handoff
+-- and checkpoint effects are named legs in 'RuntimeLegs'.
+newtype SeatChannel h = SeatChannel
+  { seatChannelHandle :: Maybe h
+  }
+  deriving (Eq, Show)
+
+seatChannelClosed :: SeatChannel h
+seatChannelClosed = SeatChannel Nothing
+
+openSeatChannel :: h -> SeatChannel h -> SeatChannel h
+openSeatChannel handle channel = channel {seatChannelHandle = Just handle}
+
+closeSeatChannel :: SeatChannel h -> (Maybe h, SeatChannel h)
+closeSeatChannel channel = (seatChannelHandle channel, channel {seatChannelHandle = Nothing})
+
+-- | Named effect legs for seat and refresh resource lifecycle. Production
+-- supplies 'ioRuntimeLegs'/'ioRuntimeLegsWithMeter'; scripted witnesses
+-- substitute deterministic legs around the same pure transitions.
+data RuntimeLegs m h = RuntimeLegs
+  { runtimeLegMarker :: FilePath -> m Bool,
+    runtimeLegPid :: m CPid,
+    runtimeLegAcquireSeat :: FilePath -> BusState -> Text -> CPid -> m (Either Text (Either CPid BusState)),
+    runtimeLegReleaseSeat :: FilePath -> Text -> CPid -> m (Either Text ()),
+    runtimeLegSetBusRoot :: FilePath -> m (),
+    runtimeLegOpenSession :: Backend -> m h,
+    runtimeLegCloseSession :: h -> m (),
+    runtimeLegLoadLog :: FilePath -> m (Stamper UTCTime),
+    runtimeLegCheckpoint :: BusState -> m (Either Text ()),
+    runtimeLegMeter :: m (Either Text Int),
+    runtimeLegArchive :: BusState -> Text -> FilePath -> RefreshRequest -> m Text,
+    runtimeLegHandoff :: FilePath -> Stamper UTCTime -> [OBusPost] -> m (Stamper UTCTime)
+  }
+
 data RuntimeAgents = RuntimeAgents
   { runtimeCheckpoint :: Step (,) (,) () () (K IO) BusState (Either Text ()),
     runtimeReport :: Agent (K IO) () RuntimeEvent ()
@@ -193,9 +246,97 @@ data RuntimeContext = RuntimeContext
     contextRoot :: FilePath,
     contextSeat :: Seat,
     contextSeatAgent :: SeatAgent,
-    contextRefreshMachine :: Maybe RefreshMachine
+    contextRefreshMachine :: Maybe RefreshMachine,
+    contextLegs :: RuntimeLegs IO Session
   }
   deriving (Generic)
+
+-- | Open the seat/refresh resource channel through the open-session leg.
+acquireSeatResource :: (Monad m) => RuntimeLegs m h -> Backend -> m (SeatChannel h)
+acquireSeatResource legs backend = do
+  handle <- runtimeLegOpenSession legs backend
+  pure (openSeatChannel handle seatChannelClosed)
+
+-- | Release the visible seat/refresh handle and run the close leg. Releasing a
+-- closed channel is a no-op.
+releaseSeatResource :: (Monad m) => RuntimeLegs m h -> SeatChannel h -> m (SeatChannel h)
+releaseSeatResource legs channel = case closeSeatChannel channel of
+  (Nothing, closed) -> pure closed
+  (Just handle, closed) -> runtimeLegCloseSession legs handle >> pure closed
+
+-- | Pure accepted-refresh supervision result. Only an accepted request produces
+-- a handoff plan; the next refresh state clears the accepted pending request.
+data RefreshHandoffPlan = RefreshHandoffPlan
+  { refreshHandoffRequest :: RefreshRequest,
+    refreshHandoffNote :: Maybe Text,
+    refreshHandoffBus :: BusState,
+    refreshHandoffState :: RefreshState
+  }
+  deriving (Eq, Show)
+
+data RefreshDecision
+  = RefreshComplete
+  | RefreshHandoff RefreshHandoffPlan
+  deriving (Eq, Show)
+
+refreshDecision :: RefreshState -> Maybe RefreshRequest -> Maybe Text -> BusState -> Maybe RefreshState -> RefreshDecision
+refreshDecision _ Nothing _ _ _ = RefreshComplete
+refreshDecision fallback (Just request) note nextBus nextState =
+  RefreshHandoff
+    RefreshHandoffPlan
+      { refreshHandoffRequest = request,
+        refreshHandoffNote = note,
+        refreshHandoffBus = nextBus,
+        refreshHandoffState = (fromMaybe fallback nextState) {refreshPending = Nothing}
+      }
+
+-- | Canonical accepted-refresh handoff transition: archive the accepted old
+-- session, reload the committed log, and publish the addressed handoff post.
+applyRefreshHandoff ::
+  (Monad m) =>
+  RuntimeLegs m h ->
+  FilePath ->
+  Text ->
+  FilePath ->
+  RefreshHandoffPlan ->
+  m RefreshHandoffPlan
+applyRefreshHandoff legs root seatName sessionFile plan = do
+  archive <- runtimeLegArchive legs (refreshHandoffBus plan) seatName sessionFile (refreshHandoffRequest plan)
+  committed <- runtimeLegLoadLog legs root
+  _ <-
+    runtimeLegHandoff legs root committed $
+      rebootHandoff
+        seatName
+        (policyPostReboot (requestPolicy (refreshHandoffRequest plan)))
+        (refreshHandoffNote plan)
+        archive
+  pure plan
+
+-- | Production named effect legs. These supply only filesystem/process
+-- primitives; marker/pid/open/close/checkpoint/meter/archive/handoff policy
+-- remains in the pure transitions and runners.
+ioRuntimeLegsWithMeter :: RuntimeAgents -> IO (Either Text Int) -> RuntimeLegs IO Session
+ioRuntimeLegsWithMeter agents meter =
+  RuntimeLegs
+    { runtimeLegMarker = doesFileExist,
+      runtimeLegPid = getProcessID,
+      runtimeLegAcquireSeat = \root initial name self ->
+        acquireSeat root initial name self (fmap (== Just True) . probePid),
+      runtimeLegReleaseSeat = \root name self ->
+        modifyBusState root (releaseSeat name self),
+      runtimeLegSetBusRoot = \root -> setEnv "FREE_AGENT_BUS_ROOT" root,
+      runtimeLegOpenSession = openBackend,
+      runtimeLegCloseSession = closeSession,
+      runtimeLegLoadLog = loadLog,
+      runtimeLegCheckpoint = \bus -> snd <$> runK (step (runtimeCheckpoint agents)) ((), bus),
+      runtimeLegMeter = meter,
+      runtimeLegArchive = preserveForRefresh,
+      runtimeLegHandoff = \root committed posts ->
+        fst <$> runK (step (commitPosts root)) (committed, posts)
+    }
+
+ioRuntimeLegs :: RuntimeAgents -> RuntimeLegs IO Session
+ioRuntimeLegs agents = ioRuntimeLegsWithMeter agents (pure (Left "refresh meter not configured"))
 
 runSeat :: RuntimeAgents -> Either Text BusState -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
 runSeat agents loaded seat backend agent = do
@@ -205,47 +346,57 @@ runSeat agents loaded seat backend agent = do
     Right initial -> void <$> runSeatResult agents root seat backend agent initial Nothing
 
 runSeatResult :: RuntimeAgents -> FilePath -> Seat -> Backend -> SeatAgent -> BusState -> Maybe RefreshMachine -> IO (Either RuntimeError SeatResult)
-runSeatResult agents root seat backend agent initialBus refreshMachine = do
+runSeatResult agents =
+  runSeatResultWith (ioRuntimeLegs agents) agents
+
+runSeatResultWith :: RuntimeLegs IO Session -> RuntimeAgents -> FilePath -> Seat -> Backend -> SeatAgent -> BusState -> Maybe RefreshMachine -> IO (Either RuntimeError SeatResult)
+runSeatResultWith legs agents root seat backend agent initialBus refreshMachine = do
   let marker = root </> "stopped"
-  stopped <- doesFileExist marker
+  stopped <- runtimeLegMarker legs marker
   if stopped
     then pure (Left (RuntimeStopped marker))
     else do
-      self <- getProcessID
-      acquired <- acquireSeat root initialBus (seatName seat) self (fmap (== Just True) . probePid)
+      self <- runtimeLegPid legs
+      acquired <- runtimeLegAcquireSeat legs root initialBus (seatName seat) self
       case acquired of
         Left why -> pure (Left (RuntimeCheckpointError why))
         Right (Left pid) -> pure (Left (RuntimeSeatLive (seatName seat) pid))
         Right (Right current) -> do
-          stoppedAfterAcquire <- doesFileExist marker
+          stoppedAfterAcquire <- runtimeLegMarker legs marker
           if stoppedAfterAcquire
             then do
               -- A stop that landed after acquireSeat wrote our PID must not
               -- leave that stale PID behind; release only our own entry.
-              _ <- modifyBusState root (releaseSeat (seatName seat) self)
+              _ <- runtimeLegReleaseSeat legs root (seatName seat) self
               pure (Left (RuntimeStopped marker))
             else do
-              setEnv "FREE_AGENT_BUS_ROOT" root
-              bracket (openBackend backend) closeSession $ \session ->
-                case sessionStartupFailure session of
-                  Just outcome -> pure (Left (RuntimeBackendStartup outcome))
-                  Nothing -> runSession (RuntimeContext agents root seat agent refreshMachine) session current
+              runtimeLegSetBusRoot legs root
+              bracket
+                (acquireSeatResource legs backend)
+                (releaseSeatResource legs)
+                $ \channel -> case seatChannelHandle channel of
+                  Nothing -> pure (Left (RuntimeLoadError "seat resource unavailable"))
+                  Just session -> case sessionStartupFailure session of
+                    Just outcome -> pure (Left (RuntimeBackendStartup outcome))
+                    Nothing ->
+                      runSession (RuntimeContext agents root seat agent refreshMachine legs) session current
 
 runSession :: RuntimeContext -> Session -> BusState -> IO (Either RuntimeError SeatResult)
 runSession context session initialBus = do
   (cursor, initial) <- initialiseRuntime context session initialBus
-  (checked, ()) <- runK (step (checkpoint (contextAgents context))) (initial, ())
+  (checked, ()) <- runK (step (checkpoint (contextLegs context))) (initial, ())
   case runtimeError checked of
     Just err -> pure (Left err)
     Nothing -> do
       (final, _) <- tailLog (contextRoot context) (seatNames (contextSeat context)) cursor (batchAgent context) (checked, runtimeLog checked)
-      (retired, ()) <- runK (step (checkpoint (contextAgents context))) (retireRuntime (contextSeat context) final, ())
+      (retired, ()) <- runK (step (checkpoint (contextLegs context))) (retireRuntime (contextSeat context) final, ())
       pure (seatResult retired)
 
 initialiseRuntime :: RuntimeContext -> Session -> BusState -> IO (Natural, RuntimeState)
 initialiseRuntime context session initialBus = do
-  pid <- getProcessID
-  committed <- loadLog (contextRoot context)
+  let legs = contextLegs context
+  pid <- runtimeLegPid legs
+  committed <- runtimeLegLoadLog legs (contextRoot context)
   let tip = nextStamp (stamperGraph committed)
       input =
         StartupInput
@@ -331,10 +482,10 @@ seatResult retired = case runtimeError retired of
   Just err -> Left err
   Nothing -> Right (SeatResult (runtimeRequested retired) (runtimeNote retired) (runtimeBus retired) (runtimeRefresh retired))
 
-checkpoint :: RuntimeAgents -> Step (,) (,) RuntimeState RuntimeState (K IO) () ()
-checkpoint agents = Step $ K $ \(state, ()) -> do
-  saved <- runK (step (runtimeCheckpoint agents)) ((), runtimeBus state)
-  pure (checkpointResult state (snd saved), ())
+checkpoint :: RuntimeLegs IO Session -> Step (,) (,) RuntimeState RuntimeState (K IO) () ()
+checkpoint legs = Step $ K $ \(state, ()) -> do
+  saved <- runtimeLegCheckpoint legs (runtimeBus state)
+  pure (checkpointResult state saved, ())
 
 report :: RuntimeContext -> RuntimeEvent -> IO ()
 report context event = void (runAgent (runtimeReport (contextAgents context)) ((), event))
@@ -350,7 +501,7 @@ batchAgent context =
   Channel
     ( K $ \((state, committed), posts) -> do
         (next, ()) <- runK (step (runBatch context)) (setRuntimeLog committed state, posts)
-        (checked, ()) <- runK (step (checkpoint (contextAgents context))) (next, ())
+        (checked, ()) <- runK (step (checkpoint (contextLegs context))) (next, ())
         pure (checked, runtimeLog checked)
     )
     (K (\(state, committed) -> pure ((state, committed), runtimeFlow state)))
@@ -612,22 +763,22 @@ runRefreshedSeatWithMeter meter agents loaded rebootConfig seat backend agent = 
     Left why -> pure (Left (RuntimeLoadError why))
     Right initial -> supervise root initial initialRefreshState
   where
-    measure = actionAgent (const meter)
+    legs = ioRuntimeLegsWithMeter agents meter
+    measure = actionAgent (const (runtimeLegMeter legs))
     mainAgent :: Agent (K IO) () () CompletedTurn
     mainAgent = actionAgent (const (runK (emit agent) ()))
     refreshAgent = refresh measure mainAgent
 
     supervise root bus initial = do
-      result <- runSeatResult agents root seat backend agent bus (Just (refreshAgent, initial))
+      result <- runSeatResultWith legs agents root seat backend agent bus (Just (refreshAgent, initial))
       case result of
         Left err -> pure (Left err)
-        Right (SeatResult Nothing _ _ _) -> pure (Right ())
-        Right (SeatResult (Just request) note nextBus nextState) -> do
-          let next = fromMaybe initial nextState
-          archive <- preserveForRefresh nextBus (seatName seat) (rebootSessionFile rebootConfig) request
-          committed <- loadLog root
-          _ <- runK (step (commitPosts root)) (committed, rebootHandoff (seatName seat) (policyPostReboot (requestPolicy request)) note archive)
-          supervise root nextBus next {refreshPending = Nothing}
+        Right (SeatResult request note nextBus nextState) ->
+          case refreshDecision initial request note nextBus nextState of
+            RefreshComplete -> pure (Right ())
+            RefreshHandoff plan -> do
+              _ <- applyRefreshHandoff legs root (seatName seat) (rebootSessionFile rebootConfig) plan
+              supervise root (refreshHandoffBus plan) (refreshHandoffState plan)
 
 readBatchFootprint :: Stamper UTCTime -> Text -> [Natural] -> [Natural]
 readBatchFootprint committed agentName ids =

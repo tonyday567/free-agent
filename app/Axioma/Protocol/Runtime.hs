@@ -14,12 +14,16 @@ import Control.Concurrent (newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Exception (bracket)
 import Control.Monad (when)
+import Data.Functor.Identity (Identity, runIdentity)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Map qualified as Map
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time (UTCTime, getCurrentTime)
-import FreeAgent.Backend (BackendAgent, BackendEvent (..), BackendEvidence (..), BackendOutcome (..), BackendOutput (..), BackendSession (..), FailureKind (..), OutputChannel (..), SendError (..), commandBackend)
+import Data.Time (UTCTime (..), fromGregorian, getCurrentTime)
+import FreeAgent.Backend (BackendAgent, BackendEvent (..), BackendEvidence (..), BackendOutcome (..), BackendOutput (..), BackendSession (..), FailureKind (..), OutputChannel (..), SendError (..), closeSession, commandBackend, openBackend)
 import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, fromCommitted, stamperGraph, stamperPosts)
+import FreeAgent.Bus.File (Flow (..))
 import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
 import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
 import FreeAgent.Protocol.Conversion
@@ -48,15 +52,30 @@ import FreeAgent.Protocol.Pipeline
     selectBatch,
     turnChannel,
   )
-import FreeAgent.Protocol.Refresh (RefreshPolicy (..), RefreshRequest (..), rebootHandoff)
+import FreeAgent.Protocol.Refresh (RefreshPolicy (..), RefreshRequest (..), RefreshState (..), initialRefreshState, rebootHandoff)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
     RebootConfig (..),
+    RefreshDecision (..),
+    RefreshHandoffPlan (..),
     RuntimeAgents (..),
     RuntimeError (..),
+    RuntimeLegs (..),
+    RuntimeState (..),
     Seat (..),
+    SeatChannel (..),
+    acquireSeatResource,
+    applyRefreshHandoff,
+    checkpointResult,
+    closeSeatChannel,
+    initialRuntimeState,
+    openSeatChannel,
+    refreshDecision,
+    releaseSeatResource,
+    retireRuntime,
     runRefreshedSeat,
     runSeat,
+    seatChannelClosed,
   )
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.Directory (doesFileExist, removePathForcibly)
@@ -89,6 +108,43 @@ scriptedAgentIO =
   Channel
     (K (pure . commit scriptedAgent))
     (K (pure . emit scriptedAgent))
+
+emptyStamper :: Stamper UTCTime
+emptyStamper = either (error . show) id (fromCommitted ([] :: [(UTCTime, BusPost)]))
+
+scriptedRuntimeLegs :: RuntimeLegs Identity String
+scriptedRuntimeLegs =
+  RuntimeLegs
+    { runtimeLegMarker = const (pure False),
+      runtimeLegPid = pure (fromIntegral (4242 :: Int)),
+      runtimeLegAcquireSeat = \_ _ _ _ -> pure (Right (Right defaultBusState)),
+      runtimeLegReleaseSeat = \_ _ _ -> pure (Right ()),
+      runtimeLegSetBusRoot = const (pure ()),
+      runtimeLegOpenSession = const (pure "scripted-session"),
+      runtimeLegCloseSession = const (pure ()),
+      runtimeLegLoadLog = const (pure emptyStamper),
+      runtimeLegCheckpoint = const (pure (Right ())),
+      runtimeLegMeter = pure (Right 150000),
+      runtimeLegArchive = \_ _ _ _ -> pure "archive facts",
+      runtimeLegHandoff = \_ stamper _ -> pure stamper
+    }
+
+recordingRuntimeLegs :: IORef [String] -> RuntimeLegs IO String
+recordingRuntimeLegs orderRef =
+  RuntimeLegs
+    { runtimeLegMarker = const (pure False),
+      runtimeLegPid = pure (fromIntegral (4242 :: Int)),
+      runtimeLegAcquireSeat = \_ _ _ _ -> pure (Right (Right defaultBusState)),
+      runtimeLegReleaseSeat = \_ _ _ -> pure (Right ()),
+      runtimeLegSetBusRoot = const (pure ()),
+      runtimeLegOpenSession = const (pure "recorded-session"),
+      runtimeLegCloseSession = const (pure ()),
+      runtimeLegLoadLog = \_ -> modifyIORef' orderRef (<> ["load"]) >> pure emptyStamper,
+      runtimeLegCheckpoint = const (pure (Right ())),
+      runtimeLegMeter = pure (Right 150000),
+      runtimeLegArchive = \_ _ _ _ -> modifyIORef' orderRef (<> ["archive"]) >> pure "archive facts",
+      runtimeLegHandoff = \_ stamper _ -> modifyIORef' orderRef (<> ["handoff"]) >> pure stamper
+    }
 
 greenAgent :: BackendAgent (->) Bool
 greenAgent =
@@ -529,7 +585,96 @@ runtimeTopic verbosity = do
           Left _ -> False
   removePathForcibly restartRoot
 
-  pure [promptCheck, metadataCheck, outputCheck, settledCheck, boundedTerminalCheck, startCheck, routingCheck, nativeTextCheck, assemblyCheck, fanoutCheck, statusCheck, statusProjectionCheck, retryStatusCheck, selectionCheck, skipCheck, pipelineCheck, channelCheck, agentEdgesCheck, pureSmokeCheck, refusalCheck, settlementCheck, equivalenceCheck, verdict, deliveryVerdict, restartVerdict]
+  when (verbosity == Axioms) $ putStrLn "runtime resource seam"
+  let closedSeat = seatChannelClosed :: SeatChannel String
+      openedSeat = openSeatChannel "session-handle" closedSeat
+      (closedHandle, closedSeatAgain) = closeSeatChannel openedSeat
+      (noneHandle, stillClosed) = closeSeatChannel closedSeat
+      scriptedOpened = runIdentity (acquireSeatResource scriptedRuntimeLegs (commandBackend "/bin/echo" []))
+      scriptedReleased = runIdentity (releaseSeatResource scriptedRuntimeLegs scriptedOpened)
+      alternateLegs = scriptedRuntimeLegs {runtimeLegOpenSession = const (pure "other-handle")}
+      alternateOpened = runIdentity (acquireSeatResource alternateLegs (commandBackend "/bin/echo" []))
+      requestPolicyVal = RefreshPolicy 150000 400000 (Just "pre") (Just "post")
+      now = UTCTime (fromGregorian 2026 1 1) 0
+      refreshRequest = RefreshRequest now 150000 requestPolicyVal
+      refreshState = RefreshState (Just (Right 150000)) (Just refreshRequest)
+      nextBusState = defaultBusState {busCursors = Map.singleton "seat" 7}
+      acceptedDecision = refreshDecision initialRefreshState (Just refreshRequest) (Just "note") nextBusState (Just refreshState)
+      plannedState = refreshState {refreshPending = Nothing}
+      acceptedPlan = RefreshHandoffPlan refreshRequest (Just "note") nextBusState plannedState
+      rejectedDecision = refreshDecision initialRefreshState Nothing (Just "note") nextBusState (Just refreshState)
+      handoffWitness decision = case decision of
+        RefreshHandoff plan ->
+          refreshHandoffRequest plan == refreshRequest
+            && refreshHandoffNote plan == Just "note"
+            && refreshHandoffBus plan == nextBusState
+            && refreshPending (refreshHandoffState plan) == Nothing
+        RefreshComplete -> False
+      mutantSkipHandoff = RefreshComplete :: RefreshDecision
+      mutantKeepPending = RefreshHandoff (acceptedPlan {refreshHandoffState = refreshState})
+      pendingCleared decision = case decision of
+        RefreshHandoff plan -> refreshPending (refreshHandoffState plan) == Nothing
+        RefreshComplete -> False
+      mutantArchiveBeforeAccepted = RefreshHandoff acceptedPlan
+      rejectedOnly decision = decision == RefreshComplete
+      scriptedHandoff = runIdentity (applyRefreshHandoff scriptedRuntimeLegs "/tmp/root" "seat" "/tmp/seat.sid" acceptedPlan)
+  resourceSession <- bracket (openBackend (commandBackend "/bin/echo" [])) closeSession pure
+  handoffOrder <- newIORef []
+  _ <- applyRefreshHandoff (recordingRuntimeLegs handoffOrder) "/tmp/root" "seat" "/tmp/seat.sid" acceptedPlan
+  observedHandoffOrder <- readIORef handoffOrder
+  mutantOrder <- newIORef []
+  let mutantLegs =
+        (recordingRuntimeLegs mutantOrder)
+          { runtimeLegHandoff = \_ stamper _ -> pure stamper
+          }
+  _ <- applyRefreshHandoff mutantLegs "/tmp/root" "seat" "/tmp/seat.sid" acceptedPlan
+  mutantHandoffOrder <- readIORef mutantOrder
+  let handoffOrderWitness order = order == ["archive", "load", "handoff"]
+      baseState = initialRuntimeState Nothing defaultBusState emptyStamper resourceSession
+      checkpointWitness f =
+        runtimeError (f baseState (Left "checkpoint failed")) == Just (RuntimeCheckpointError "checkpoint failed")
+          && runtimeFlow (f baseState (Left "checkpoint failed")) == Halt
+      mutantSkipCheckpoint state _ = state
+      resourceSeat = Seat "seat" ["seat"] "/tmp/seat"
+      retireWitness f = "seat" `Set.member` busRetirements (pipelineBus (runtimePipeline (f resourceSeat baseState)))
+      mutantSkipRetire _ state = state
+  resourceChecks <-
+    sequence
+      [ checkV verbosity "seat resource channel exposes Nothing -> Just handle -> Nothing" $
+          seatChannelHandle closedSeat == Nothing
+            && seatChannelHandle openedSeat == Just "session-handle"
+            && closedHandle == Just "session-handle"
+            && seatChannelHandle closedSeatAgain == Nothing
+            && noneHandle == Nothing
+            && seatChannelHandle stillClosed == Nothing,
+        checkV verbosity "scripted resource legs open and release the same seat channel transition" $
+          scriptedOpened == SeatChannel (Just "scripted-session")
+            && seatChannelHandle scriptedReleased == Nothing
+            && scriptedReleased == seatChannelClosed,
+        checkV verbosity "effect legs are substitutable without rewriting the resource transition" $
+          alternateOpened == SeatChannel (Just "other-handle"),
+        checkV verbosity "accepted refresh decision carries request, note, bus, and clears refreshPending" $
+          acceptedDecision == RefreshHandoff acceptedPlan
+            && handoffWitness acceptedDecision
+            && pendingCleared acceptedDecision
+            && rejectedDecision == RefreshComplete
+            && scriptedHandoff == acceptedPlan
+            && handoffOrderWitness observedHandoffOrder,
+        checkV verbosity "named mutation: skipping handoff fails the accepted refresh witness" $
+          handoffWitness acceptedDecision && not (handoffWitness mutantSkipHandoff),
+        checkV verbosity "named mutation: bypassing the handoff leg fails the ordered handoff witness" $
+          handoffOrderWitness observedHandoffOrder && not (handoffOrderWitness mutantHandoffOrder),
+        checkV verbosity "named mutation: dropping refreshPending clearing fails the accepted refresh witness" $
+          pendingCleared acceptedDecision && not (pendingCleared mutantKeepPending),
+        checkV verbosity "named mutation: archiving before an accepted request fails the no-request witness" $
+          rejectedOnly rejectedDecision && not (rejectedOnly mutantArchiveBeforeAccepted),
+        checkV verbosity "named mutation: skipping checkpoint fails the checkpoint failure witness" $
+          checkpointWitness checkpointResult && not (checkpointWitness mutantSkipCheckpoint),
+        checkV verbosity "named mutation: skipping retire fails the retirement bus witness" $
+          retireWitness retireRuntime && not (retireWitness mutantSkipRetire)
+      ]
+
+  pure ([promptCheck, metadataCheck, outputCheck, settledCheck, boundedTerminalCheck, startCheck, routingCheck, nativeTextCheck, assemblyCheck, fanoutCheck, statusCheck, statusProjectionCheck, retryStatusCheck, selectionCheck, skipCheck, pipelineCheck, channelCheck, agentEdgesCheck, pureSmokeCheck, refusalCheck, settlementCheck, equivalenceCheck, verdict, deliveryVerdict, restartVerdict] <> resourceChecks)
 
 captureStderr :: FilePath -> IO a -> IO (a, T.Text)
 captureStderr root action = do
