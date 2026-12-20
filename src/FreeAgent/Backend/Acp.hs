@@ -107,7 +107,7 @@ import Circuit.Channel (Body, Channel (Channel), commit, emit)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Circuit.Syntax (eval)
 import Circuit.Tensor (Const (..))
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException, bracket, try)
 import Control.Monad (forM_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.List (find)
@@ -997,7 +997,9 @@ acquireDshHandle handle channel = case dshHandle channel of
   Nothing -> Right channel {dshHandle = Just handle}
   Just _ -> Left AcpHandleAlreadyOpen
 
--- | Release the live handle from the visible lifecycle channel.
+-- | Release the live handle from the visible lifecycle channel. The handle is
+-- cleared before any runner release effect runs, so a throwing release cannot
+-- be retried through this closed channel.
 releaseDshHandle :: DshChannel h -> (Maybe h, DshChannel h)
 releaseDshHandle channel = (dshHandle channel, channel {dshHandle = Nothing})
 
@@ -1037,17 +1039,17 @@ dshPromptParams sid promptText =
       )
     ]
 
--- | Pure commit transition for one act. The supplied time fixes the prompt
--- deadline; no clock or handle policy is read inside this function.
+-- | Pure commit transition for one act. The prompt deadline is anchored at
+-- the event time sampled through 'dshClock' after the send and after-send
+-- effects, so send/after-send latency cannot shorten the prompt budget.
 dshCommit ::
   (Monad m) =>
   DshLegs m h ->
   Int ->
-  UTCTime ->
   DshAct ->
   DshChannel h ->
   m (Either AcpProtocolError (DshChannel h))
-dshCommit legs micros now act channel = case dshHandle channel of
+dshCommit legs micros act channel = case dshHandle channel of
   Nothing -> pure (Left AcpNoHandle)
   Just handle -> case act of
     Cancel -> do
@@ -1057,31 +1059,35 @@ dshCommit legs micros now act channel = case dshHandle channel of
       AcpDone -> do
         rid <- dshSendRequest legs handle "session/prompt" (dshPromptParams (dshSession channel) promptText)
         dshAfterSend legs
-        let deadline = addUTCTime (fromIntegral micros / 1_000_000) now
+        sentAt <- dshClock legs
+        let deadline = addUTCTime (fromIntegral micros / 1_000_000) sentAt
         pure (Right channel {dshPhase = AcpAwaiting rid deadline, dshMessages = []})
       AcpPoisoned -> pure (Left AcpPromptPoisoned)
       _ -> pure (Left AcpPromptAlreadyActive)
 
--- | Pure emit transition for one read event. The runner supplies the current
--- time and the read leg returns the next raw JSON frame or timeout; frame
--- classification, request correlation, reverse-RPC dispatch, ordered versus
--- drained settlement, drain window, timeout poison, and terminal emission are
--- all decided here.
+-- | Pure emit transition for one read event. The transition samples
+-- 'dshClock' for the expiry guard and read budget before reading, and samples
+-- it again after a correlated response arrives under 'AcpDrain' so the drain
+-- window is anchored at response time rather than before the blocking read.
+-- Frame classification, request correlation, reverse-RPC dispatch, ordered
+-- versus drained settlement, drain window, timeout poison, and terminal
+-- emission are all decided here.
 dshEmit ::
   (Monad m) =>
   DshLegs m h ->
   AcpSettlement ->
-  UTCTime ->
   DshChannel h ->
   m (Either AcpProtocolError (DshChannel h, AcpEmission))
-dshEmit legs settlement now channel = case dshHandle channel of
+dshEmit legs settlement channel = case dshHandle channel of
   Nothing -> pure (Left AcpNoHandle)
   Just handle -> case dshPhase channel of
     AcpDone -> pure (Left AcpEmitAfterSettlement)
     AcpPoisoned -> pure (Left AcpEmitPoisoned)
-    AcpAwaiting rid deadline
-      | now >= deadline -> pure (Right (settleDshChannel channel Nothing AcpPoisoned))
-      | otherwise -> do
+    AcpAwaiting rid deadline -> do
+      now <- dshClock legs
+      if now >= deadline
+        then pure (Right (settleDshChannel channel Nothing AcpPoisoned))
+        else do
           mraw <- dshReadFrame legs handle (dshRemaining deadline now)
           case mraw of
             Nothing -> pure (Right (settleDshChannel channel Nothing AcpPoisoned))
@@ -1093,12 +1099,15 @@ dshEmit legs settlement now channel = case dshHandle channel of
                 then case settlement of
                   AcpOrdered -> pure (Right (settleDshChannel updated (Just raw) AcpDone))
                   AcpDrain drainMicros -> do
-                    let deadline' = addUTCTime (fromIntegral drainMicros / 1_000_000) now
+                    respondedAt <- dshClock legs
+                    let deadline' = addUTCTime (fromIntegral drainMicros / 1_000_000) respondedAt
                     pure (Right (updated {dshPhase = AcpDraining raw deadline'}, AcpProtocol raw))
                 else pure (Right (updated, AcpProtocol raw))
-    AcpDraining response deadline
-      | now >= deadline -> pure (Right (settleDshChannel channel (Just response) AcpDone))
-      | otherwise -> do
+    AcpDraining response deadline -> do
+      now <- dshClock legs
+      if now >= deadline
+        then pure (Right (settleDshChannel channel (Just response) AcpDone))
+        else do
           mraw <- dshReadFrame legs handle (dshRemaining deadline now)
           case mraw of
             Nothing -> pure (Right (settleDshChannel channel (Just response) AcpDone))
@@ -1140,12 +1149,10 @@ dshBody legs micros initial =
         opened <- openDshChannel legs (dshSession initial)
         either (ioError . userError . T.unpack . renderAcpProtocolError) pure opened
     commitChannel (channel, act) = do
-      now <- dshClock legs
-      result <- dshCommit legs micros now act channel
+      result <- dshCommit legs micros act channel
       either (ioError . userError . T.unpack . renderAcpProtocolError) pure result
     emitChannel channel = do
-      now <- dshClock legs
-      result <- dshEmit legs (dshSettlement legs) now channel
+      result <- dshEmit legs (dshSettlement legs) channel
       either (ioError . userError . T.unpack . renderAcpProtocolError) pure result
 
 budgetLeft :: Int -> UTCTime -> IO Int
@@ -1182,11 +1189,22 @@ acpPromptWithResponse = acpPromptWithResponseOnSend (pure ())
 acpPromptWithResponseOnSend :: IO () -> AcpClient -> Int -> SessionId -> Text -> IO (Maybe Json, PromptResult)
 acpPromptWithResponseOnSend onSend client micros sid promptText = do
   let legs = dshPromptLegs client sid onSend
-      (initialise, Channel _ emitBody) = dshBody legs micros (DshChannel Nothing sid AcpDone [])
-  channel <- runK initialise (Prompt promptText)
-  (finalChannel, response, messages) <- collect emitBody channel
-  _ <- closeDshChannel legs finalChannel
-  pure (response, promptResult response messages)
+  bracket
+    (openDshChannel legs sid)
+    ( \openedResult -> case openedResult of
+        Right opened -> do
+          _ <- closeDshChannel legs opened
+          pure ()
+        Left _ -> pure ()
+    )
+    ( \openedResult -> case openedResult of
+        Left err -> ioError (userError (T.unpack (renderAcpProtocolError err)))
+        Right opened -> do
+          let (initialise, Channel _ emitBody) = dshBody legs micros opened
+          channel <- runK initialise (Prompt promptText)
+          (_, response, messages) <- collect emitBody channel
+          pure (response, promptResult response messages)
+    )
   where
     collect emitBody channel = do
       (next, emission) <- runK emitBody channel

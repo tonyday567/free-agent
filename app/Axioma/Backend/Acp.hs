@@ -17,7 +17,8 @@ import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Text.IO qualified as TIO
-import Data.Time (UTCTime, addUTCTime)
+import Data.Time (UTCTime, addUTCTime, diffUTCTime)
+import Data.Time.Clock (NominalDiffTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import FreeAgent.Backend
   ( BackendCapabilities (..),
@@ -327,7 +328,10 @@ data DshScript = DshScript
     scriptReverse :: [(Int, T.Text, Json)],
     scriptTranscript :: [(T.Text, T.Text)],
     scriptAfterSends :: Int,
-    scriptReads :: [Int]
+    scriptReads :: [Int],
+    scriptSendLatency :: NominalDiffTime,
+    scriptAfterSendLatency :: NominalDiffTime,
+    scriptReadLatency :: NominalDiffTime
   }
 
 newtype PureDsh a = PureDsh {runPureDsh :: DshScript -> (a, DshScript)}
@@ -356,13 +360,13 @@ scriptDshLegs settlement =
       dshRelease = \handle -> PureDsh $ \s -> ((), s {scriptReleases = scriptReleases s ++ [handle]}),
       dshSendRequest = \_ method params -> PureDsh $ \s ->
         let rid = scriptNextId s
-         in ( rid,
+            s1 =
               s
                 { scriptNextId = rid + 1,
                   scriptSends = (method, params) : scriptSends s,
                   scriptTranscript = ("send", method) : scriptTranscript s
                 }
-            ),
+         in (rid, advanceScript (scriptSendLatency s) s1),
       dshSendCancel = \_ sid -> PureDsh $ \s ->
         ( (),
           s
@@ -374,13 +378,13 @@ scriptDshLegs settlement =
         let (next, remaining) = case scriptFrames s of
               [] -> (Nothing, [])
               (frame : rest) -> (frame, rest)
-         in ( next,
+            s1 =
               s
                 { scriptFrames = remaining,
                   scriptReads = micros : scriptReads s,
                   scriptTranscript = ("recv", "scripted") : scriptTranscript s
                 }
-            ),
+         in (next, advanceScript (scriptReadLatency s) s1),
       dshClock = PureDsh $ \s -> (scriptNow s, s),
       dshAnswerReverse = \_ rid method params -> PureDsh $ \s ->
         ( (),
@@ -391,15 +395,35 @@ scriptDshLegs settlement =
         ),
       dshLogTranscript = \dir raw -> PureDsh $ \s ->
         ((), s {scriptTranscript = (dir, raw) : scriptTranscript s}),
-      dshAfterSend = PureDsh $ \s -> ((), s {scriptAfterSends = scriptAfterSends s + 1}),
+      dshAfterSend = PureDsh $ \s ->
+        ((), advanceScript (scriptAfterSendLatency s) s {scriptAfterSends = scriptAfterSends s + 1}),
       dshSettlement = settlement
     }
+
+advanceScript :: NominalDiffTime -> DshScript -> DshScript
+advanceScript seconds s = s {scriptNow = addUTCTime seconds (scriptNow s)}
 
 scriptT0 :: UTCTime
 scriptT0 = posixSecondsToUTCTime 1_800_000_000
 
 newScript :: [Maybe Json] -> DshScript
-newScript frames = DshScript frames 1 scriptT0 0 [] [] [] [] [] 0 []
+newScript frames =
+  DshScript
+    { scriptFrames = frames,
+      scriptNextId = 1,
+      scriptNow = scriptT0,
+      scriptAcquires = 0,
+      scriptReleases = [],
+      scriptSends = [],
+      scriptCancels = [],
+      scriptReverse = [],
+      scriptTranscript = [],
+      scriptAfterSends = 0,
+      scriptReads = [],
+      scriptSendLatency = 0,
+      scriptAfterSendLatency = 0,
+      scriptReadLatency = 0
+    }
 
 rawFrame :: T.Text -> Json
 rawFrame text = case decodeJson (encodeUtf8 text) of
@@ -422,11 +446,11 @@ reverseFrame rid method =
         <> ",\"params\":{\"path\":\"/tmp/pure-acp\"}}"
     )
 
-openAndPrompt :: DshLegs PureDsh String -> Int -> UTCTime -> DshScript -> (Either AcpProtocolError (DshChannel String), DshScript)
-openAndPrompt legs micros now script =
+openAndPrompt :: DshLegs PureDsh String -> Int -> DshScript -> (Either AcpProtocolError (DshChannel String), DshScript)
+openAndPrompt legs micros script =
   case runPureDsh (openDshChannel legs "pure-session") script of
     (Left err, state) -> (Left err, state)
-    (Right opened, state) -> runPureDsh (dshCommit legs micros now (Prompt "hello") opened) state
+    (Right opened, state) -> runPureDsh (dshCommit legs micros (Prompt "hello") opened) state
 
 pureLifecycleWitness :: Bool
 pureLifecycleWitness =
@@ -436,7 +460,7 @@ pureLifecycleWitness =
         (Left _, _) -> False
         (Right opened, s1) ->
           let (closed, s2) = runPureDsh (closeDshChannel legs opened) s1
-              (blocked, _) = runPureDsh (dshCommit legs 2_000_000 scriptT0 (Prompt "blocked") closed) s2
+              (blocked, _) = runPureDsh (dshCommit legs 2_000_000 (Prompt "blocked") closed) s2
            in dshHandle opened == Just "scripted-handle"
                 && dshSession opened == "pure-session"
                 && dshPhase opened == AcpDone
@@ -454,13 +478,13 @@ pureOrderedWitness =
       responseRaw = responseFrame 1 "end_turn"
       script0 = newScript [Just updateRaw, Just responseRaw]
       deadline = addUTCTime 2 scriptT0
-   in case openAndPrompt legs 2_000_000 scriptT0 script0 of
+   in case openAndPrompt legs 2_000_000 script0 of
         (Left _, _) -> False
         (Right prompted, s2) ->
-          case runPureDsh (dshEmit legs AcpOrdered (addUTCTime 0.1 scriptT0) prompted) s2 of
+          case runPureDsh (dshEmit legs AcpOrdered prompted) s2 of
             (Left _, _) -> False
             (Right (ch1, e1), s3) ->
-              case runPureDsh (dshEmit legs AcpOrdered (addUTCTime 0.2 scriptT0) ch1) s3 of
+              case runPureDsh (dshEmit legs AcpOrdered ch1) s3 of
                 (Left _, _) -> False
                 (Right (ch2, e2), s4) ->
                   let result = case e2 of
@@ -482,22 +506,12 @@ firstResponsePhase settlement =
   let legs = scriptDshLegs settlement
       responseRaw = responseFrame 1 "end_turn"
       script0 = newScript [Just responseRaw]
-   in case openAndPrompt legs 2_000_000 scriptT0 script0 of
+   in case openAndPrompt legs 2_000_000 script0 of
         (Right prompted, s2) ->
-          case runPureDsh (dshEmit legs settlement (addUTCTime 0.1 scriptT0) prompted) s2 of
+          case runPureDsh (dshEmit legs settlement prompted) s2 of
             (Right (channel, _), _) -> Just (dshPhase channel)
             _ -> Nothing
         _ -> Nothing
-
-wrongIdResponseWitness :: (Int -> Maybe Frame -> Bool) -> Bool
-wrongIdResponseWitness matches =
-  not (matches 1 (classifyFrame (responseFrame 99 "end_turn")))
-
-reverseRpcWitness :: (Maybe Frame -> Maybe (Int, T.Text, Json)) -> Bool
-reverseRpcWitness dispatch =
-  case dispatch (classifyFrame (reverseFrame 41 "fs/read_text_file")) of
-    Just (41, "fs/read_text_file", _) -> True
-    _ -> False
 
 drainPhaseWitness :: AcpSettlement -> Bool
 drainPhaseWitness settlement =
@@ -511,19 +525,19 @@ pureDrainWitness =
       legs = scriptDshLegs settlement
       responseRaw = responseFrame 1 "end_turn"
       tailRaw = updateFrame "agent_message_chunk" "tail"
-      script0 = newScript [Just responseRaw, Just tailRaw]
-      t1 = addUTCTime 0.1 scriptT0
-      deadline = addUTCTime 0.5 t1
-   in case openAndPrompt legs 2_000_000 scriptT0 script0 of
+      script0 = (newScript [Just responseRaw, Just tailRaw]) {scriptReadLatency = 0.5}
+      responseAt = addUTCTime 0.5 scriptT0
+      deadline = addUTCTime 0.5 responseAt
+   in case openAndPrompt legs 2_000_000 script0 of
         (Left _, _) -> False
         (Right prompted, s2) ->
-          case runPureDsh (dshEmit legs settlement t1 prompted) s2 of
+          case runPureDsh (dshEmit legs settlement prompted) s2 of
             (Left _, _) -> False
             (Right (ch1, e1), s3) ->
-              case runPureDsh (dshEmit legs settlement (addUTCTime 0.2 scriptT0) ch1) s3 of
+              case runPureDsh (dshEmit legs settlement ch1) s3 of
                 (Left _, _) -> False
                 (Right (ch2, e2), s4) ->
-                  case runPureDsh (dshEmit legs settlement (addUTCTime 0.7 scriptT0) ch2) s4 of
+                  case runPureDsh (dshEmit legs settlement ch2) s4 of
                     (Left _, _) -> False
                     (Right (ch3, e3), s5) ->
                       e1 == AcpProtocol responseRaw
@@ -540,73 +554,102 @@ purePoisonWitness :: Bool
 purePoisonWitness =
   let legs = scriptDshLegs AcpOrdered
       script0 = newScript []
-   in case openAndPrompt legs 2_000_000 scriptT0 script0 of
+   in case openAndPrompt legs 2_000_000 script0 of
         (Left _, _) -> False
         (Right prompted, s2) ->
-          case runPureDsh (dshEmit legs AcpOrdered (addUTCTime 0.1 scriptT0) prompted) s2 of
+          case runPureDsh (dshEmit legs AcpOrdered prompted) s2 of
             (Left _, _) -> False
             (Right (poisoned, emission), s3) ->
-              let (recommit, _) = runPureDsh (dshCommit legs 2_000_000 (addUTCTime 0.2 scriptT0) (Prompt "later") poisoned) s3
-                  (reemit, _) = runPureDsh (dshEmit legs AcpOrdered (addUTCTime 0.2 scriptT0) poisoned) s3
+              let (recommit, _) = runPureDsh (dshCommit legs 2_000_000 (Prompt "later") poisoned) s3
+                  (reemit, _) = runPureDsh (dshEmit legs AcpOrdered poisoned) s3
                in emission == AcpPromptDone Nothing []
                     && dshPhase poisoned == AcpPoisoned
                     && recommit == Left AcpPromptPoisoned
                     && reemit == Left AcpEmitPoisoned
                     && length (scriptReads s3) == 1
 
-pureClockDeadlineWitness :: Bool
-pureClockDeadlineWitness =
+type PureCommit = DshLegs PureDsh String -> Int -> DshAct -> DshChannel String -> PureDsh (Either AcpProtocolError (DshChannel String))
+
+type PureEmit = DshLegs PureDsh String -> AcpSettlement -> DshChannel String -> PureDsh (Either AcpProtocolError (DshChannel String, AcpEmission))
+
+clockInjectionWitness :: PureEmit -> Bool
+clockInjectionWitness emitFn =
   let legs = scriptDshLegs AcpOrdered
       responseRaw = responseFrame 1 "end_turn"
       script0 = newScript [Just responseRaw]
-   in case openAndPrompt legs 2_000_000 scriptT0 script0 of
+   in case openAndPrompt legs 2_000_000 script0 of
         (Left _, _) -> False
         (Right prompted, s2) ->
-          case runPureDsh (dshEmit legs AcpOrdered (addUTCTime 3 scriptT0) prompted) s2 of
-            (Left _, _) -> False
-            (Right (poisoned, emission), s3) ->
-              emission == AcpPromptDone Nothing []
-                && dshPhase poisoned == AcpPoisoned
-                && null (scriptReads s3)
-                -- The same injected state with an early clock would read and
-                -- settle the pending response.
-                && case runPureDsh (dshEmit legs AcpOrdered (addUTCTime 0.1 scriptT0) prompted) s2 of
-                  (Right (_, AcpPromptDone (Just raw) _), s4) -> raw == responseRaw && length (scriptReads s4) == 1
-                  _ -> False
+          let late = s2 {scriptNow = addUTCTime 3 scriptT0}
+           in case runPureDsh (emitFn legs AcpOrdered prompted) late of
+                (Right (poisoned, emission), s3) ->
+                  emission == AcpPromptDone Nothing []
+                    && dshPhase poisoned == AcpPoisoned
+                    && null (scriptReads s3)
+                    && scriptFrames s3 == [Just responseRaw]
+                    && case runPureDsh (dshEmit legs AcpOrdered prompted) s2 of
+                      (Right (_, AcpPromptDone (Just raw) _), s4) ->
+                        raw == responseRaw && length (scriptReads s4) == 1
+                      _ -> False
+                _ -> False
+        _ -> False
 
-pureReverseWitness :: Bool
-pureReverseWitness =
-  let legs = scriptDshLegs AcpOrdered
-      reverseRaw = reverseFrame 41 "fs/read_text_file"
+mutantClockIgnoreEmit :: PureEmit
+mutantClockIgnoreEmit legs _settlement channel = case dshHandle channel of
+  Nothing -> pure (Left AcpNoHandle)
+  Just handle -> do
+    mraw <- dshReadFrame legs handle 1000
+    case mraw of
+      Nothing -> pure (Right (channel {dshPhase = AcpPoisoned}, AcpPromptDone Nothing (reverse (dshMessages channel))))
+      Just raw -> do
+        let updated = channel {dshMessages = raw : dshMessages channel}
+        pure (Right (updated, AcpProtocol raw))
+
+reverseEmitWitness :: DshLegs PureDsh String -> Bool
+reverseEmitWitness legs =
+  let reverseRaw = reverseFrame 41 "fs/read_text_file"
       responseRaw = responseFrame 1 "end_turn"
       script0 = newScript [Just reverseRaw, Just responseRaw]
-   in case openAndPrompt legs 2_000_000 scriptT0 script0 of
+   in case openAndPrompt legs 2_000_000 script0 of
         (Left _, _) -> False
         (Right prompted, s2) ->
-          case runPureDsh (dshEmit legs AcpOrdered (addUTCTime 0.1 scriptT0) prompted) s2 of
+          case runPureDsh (dshEmit legs AcpOrdered prompted) s2 of
             (Left _, _) -> False
             (Right (ch1, e1), s3) ->
               case scriptReverse s3 of
                 [(41, "fs/read_text_file", _)] ->
                   e1 == AcpProtocol reverseRaw
                     && dshPhase ch1 == AcpAwaiting 1 (addUTCTime 2 scriptT0)
-                    && reverseRpcWitness dshReverseRequest
-                    && not (reverseRpcWitness (const Nothing))
                     && not (null (scriptTranscript s3))
                 _ -> False
 
-mutantEmitWrongId :: DshLegs PureDsh String -> DshChannel String -> PureDsh (DshChannel String, AcpEmission)
-mutantEmitWrongId legs channel = case dshHandle channel of
-  Nothing -> pure (channel, AcpPromptDone Nothing [])
+pureReverseWitness :: Bool
+pureReverseWitness = reverseEmitWitness (scriptDshLegs AcpOrdered)
+
+mutantEmitWrongId :: PureEmit
+mutantEmitWrongId legs _settlement channel = case dshHandle channel of
+  Nothing -> pure (Left AcpNoHandle)
   Just handle -> do
     mraw <- dshReadFrame legs handle 1000
     case mraw of
-      Nothing -> pure (channel, AcpPromptDone Nothing [])
+      Nothing -> pure (Right (channel, AcpPromptDone Nothing []))
       Just raw -> case classifyFrame raw of
         Just (Response _ _) -> do
           let updated = channel {dshMessages = raw : dshMessages channel}
-          pure (updated {dshPhase = AcpDone}, AcpPromptDone (Just raw) (reverse (dshMessages updated)))
-        _ -> pure (channel {dshMessages = raw : dshMessages channel}, AcpProtocol raw)
+          pure (Right (updated {dshPhase = AcpDone}, AcpPromptDone (Just raw) (reverse (dshMessages updated))))
+        _ -> pure (Right (channel {dshMessages = raw : dshMessages channel}, AcpProtocol raw))
+
+wrongIdSettlesWith :: PureEmit -> Bool
+wrongIdSettlesWith emitFn =
+  let legs = scriptDshLegs AcpOrdered
+      wrongRaw = responseFrame 99 "end_turn"
+      script0 = newScript [Just wrongRaw]
+   in case openAndPrompt legs 2_000_000 script0 of
+        (Left _, _) -> False
+        (Right prompted, s2) ->
+          case runPureDsh (emitFn legs AcpOrdered prompted) s2 of
+            (Right (_, AcpPromptDone (Just raw) _), _) -> raw == wrongRaw
+            _ -> False
 
 pureWrongIdWitness :: Bool
 pureWrongIdWitness =
@@ -614,27 +657,145 @@ pureWrongIdWitness =
       wrongRaw = responseFrame 99 "end_turn"
       rightRaw = responseFrame 1 "end_turn"
       script0 = newScript [Just wrongRaw, Just rightRaw]
-   in case openAndPrompt legs 2_000_000 scriptT0 script0 of
+   in case openAndPrompt legs 2_000_000 script0 of
         (Left _, _) -> False
         (Right prompted, s2) ->
-          case runPureDsh (dshEmit legs AcpOrdered (addUTCTime 0.1 scriptT0) prompted) s2 of
+          case runPureDsh (dshEmit legs AcpOrdered prompted) s2 of
             (Left _, _) -> False
             (Right (ch1, e1), s3) ->
-              case runPureDsh (dshEmit legs AcpOrdered (addUTCTime 0.2 scriptT0) ch1) s3 of
+              case runPureDsh (dshEmit legs AcpOrdered ch1) s3 of
                 (Right (ch2, e2), s4) ->
-                  let (mutant, _) = runPureDsh (mutantEmitWrongId legs prompted) s2
-                      mutantAccepted = case mutant of
-                        (_, AcpPromptDone (Just raw) _) -> raw == wrongRaw
-                        _ -> False
-                   in e1 == AcpProtocol wrongRaw
-                        && dshPhase ch1 == AcpAwaiting 1 (addUTCTime 2 scriptT0)
-                        && e2 == AcpPromptDone (Just rightRaw) [wrongRaw, rightRaw]
-                        && dshPhase ch2 == AcpDone
-                        && wrongIdResponseWitness dshResponseMatches
-                        && not (wrongIdResponseWitness (\_ _ -> True))
-                        && mutantAccepted
-                        && length (scriptReads s4) == 2
+                  e1 == AcpProtocol wrongRaw
+                    && dshPhase ch1 == AcpAwaiting 1 (addUTCTime 2 scriptT0)
+                    && e2 == AcpPromptDone (Just rightRaw) [wrongRaw, rightRaw]
+                    && dshPhase ch2 == AcpDone
+                    && not (wrongIdSettlesWith dshEmit)
+                    && wrongIdSettlesWith mutantEmitWrongId
+                    && length (scriptReads s4) == 2
                 _ -> False
+
+promptDeadlineWitness :: PureCommit -> Bool
+promptDeadlineWitness commitFn =
+  let legs = scriptDshLegs AcpOrdered
+      script0 = (newScript [Just (responseFrame 1 "end_turn")]) {scriptSendLatency = 0.4, scriptAfterSendLatency = 0.3}
+      sentAt = addUTCTime 0.3 (addUTCTime 0.4 scriptT0)
+      expected = addUTCTime 2 sentAt
+   in case runPureDsh (openDshChannel legs "pure-session") script0 of
+        (Left _, _) -> False
+        (Right opened, s1) ->
+          case runPureDsh (commitFn legs 2_000_000 (Prompt "hello") opened) s1 of
+            (Right prompted, s2) ->
+              dshPhase prompted == AcpAwaiting 1 expected
+                && scriptNow s2 == sentAt
+                && scriptAfterSends s2 == 1
+                && any ((== "session/prompt") . fst) (scriptSends s2)
+            _ -> False
+
+mutantStalePromptCommit :: PureCommit
+mutantStalePromptCommit legs micros act channel = case (dshHandle channel, dshPhase channel) of
+  (Just handle, AcpDone) -> do
+    stale <- dshClock legs
+    rid <- dshSendRequest legs handle "session/prompt" (JObject [("sessionId", JString (dshSession channel))])
+    dshAfterSend legs
+    let deadline = addUTCTime (fromIntegral micros / 1_000_000) stale
+    pure (Right channel {dshPhase = AcpAwaiting rid deadline, dshMessages = []})
+  _ -> dshCommit legs micros act channel
+
+scriptRemaining :: UTCTime -> UTCTime -> Int
+scriptRemaining deadline now =
+  max 0 (round (realToFrac (deadline `diffUTCTime` now) * 1e6 :: Double))
+
+drainLatencyWitness :: PureEmit -> Bool
+drainLatencyWitness emitFn =
+  let settlement = AcpDrain 500_000
+      legs = scriptDshLegs settlement
+      responseRaw = responseFrame 1 "end_turn"
+      tailRaw = updateFrame "agent_message_chunk" "tail"
+      script0 = (newScript [Just responseRaw, Just tailRaw]) {scriptReadLatency = 0.75}
+      responseAt = addUTCTime 0.75 scriptT0
+      deadline = addUTCTime 0.5 responseAt
+   in case openAndPrompt legs 2_000_000 script0 of
+        (Left _, _) -> False
+        (Right prompted, s2) ->
+          case runPureDsh (emitFn legs settlement prompted) s2 of
+            (Left _, _) -> False
+            (Right (ch1, e1), s3) ->
+              case runPureDsh (emitFn legs settlement ch1) s3 of
+                (Left _, _) -> False
+                (Right (ch2, e2), s4) ->
+                  case runPureDsh (emitFn legs settlement ch2) s4 of
+                    (Left _, _) -> False
+                    (Right (ch3, e3), s5) ->
+                      e1 == AcpProtocol responseRaw
+                        && dshPhase ch1 == AcpDraining responseRaw deadline
+                        && e2 == AcpProtocol tailRaw
+                        && dshPhase ch2 == AcpDraining responseRaw deadline
+                        && e3 == AcpPromptDone (Just responseRaw) [responseRaw, tailRaw]
+                        && dshPhase ch3 == AcpDone
+                        && length (scriptReads s5) == 2
+                    _ -> False
+                _ -> False
+            _ -> False
+        _ -> False
+
+mutantStaleDrainEmit :: PureEmit
+mutantStaleDrainEmit legs settlement channel = case dshHandle channel of
+  Nothing -> pure (Left AcpNoHandle)
+  Just handle -> case dshPhase channel of
+    AcpDone -> pure (Left AcpEmitAfterSettlement)
+    AcpPoisoned -> pure (Left AcpEmitPoisoned)
+    AcpAwaiting rid deadline -> do
+      now <- dshClock legs
+      if now >= deadline
+        then pure (Right (settle channel Nothing AcpPoisoned))
+        else do
+          mraw <- dshReadFrame legs handle (scriptRemaining deadline now)
+          case mraw of
+            Nothing -> pure (Right (settle channel Nothing AcpPoisoned))
+            Just raw -> do
+              let frame = classifyFrame raw
+                  updated = channel {dshMessages = raw : dshMessages channel}
+              case dshReverseRequest frame of
+                Nothing -> pure ()
+                Just (revId, method, params) -> dshAnswerReverse legs handle revId method params
+              if dshResponseMatches rid frame
+                then case settlement of
+                  AcpOrdered -> pure (Right (settle updated (Just raw) AcpDone))
+                  AcpDrain drainMicros -> do
+                    let staleDeadline = addUTCTime (fromIntegral drainMicros / 1_000_000) now
+                    pure (Right (updated {dshPhase = AcpDraining raw staleDeadline}, AcpProtocol raw))
+                else pure (Right (updated, AcpProtocol raw))
+    AcpDraining response deadline -> do
+      now <- dshClock legs
+      if now >= deadline
+        then pure (Right (settle channel (Just response) AcpDone))
+        else do
+          mraw <- dshReadFrame legs handle (scriptRemaining deadline now)
+          case mraw of
+            Nothing -> pure (Right (settle channel (Just response) AcpDone))
+            Just raw -> do
+              let frame = classifyFrame raw
+                  updated = channel {dshMessages = raw : dshMessages channel}
+              case dshReverseRequest frame of
+                Nothing -> pure ()
+                Just (revId, method, params) -> dshAnswerReverse legs handle revId method params
+              pure (Right (updated {dshPhase = AcpDraining response deadline}, AcpProtocol raw))
+  where
+    settle channel response phase =
+      (channel {dshPhase = phase}, AcpPromptDone response (reverse (dshMessages channel)))
+
+poisonReuseWitness :: PureCommit -> Bool
+poisonReuseWitness commitFn =
+  let legs = scriptDshLegs AcpOrdered
+      poisonedChannel = DshChannel (Just "scripted-handle") "pure-session" AcpPoisoned []
+   in case runPureDsh (commitFn legs 2_000_000 (Prompt "reuse") poisonedChannel) (newScript []) of
+        (Left AcpPromptPoisoned, _) -> True
+        _ -> False
+
+mutantReusePoisonedCommit :: PureCommit
+mutantReusePoisonedCommit legs micros act channel = case (dshHandle channel, dshPhase channel) of
+  (Just _, AcpPoisoned) -> pure (Right channel)
+  _ -> dshCommit legs micros act channel
 
 dshPureWitness :: Verbosity -> IO [Bool]
 dshPureWitness verbosity = do
@@ -644,12 +805,18 @@ dshPureWitness verbosity = do
       checkV verbosity "pure ordered settlement: update ordering, response correlation, and terminal projection" pureOrderedWitness,
       checkV verbosity "pure drained settlement: response enters drain window and trailing frame settles at deadline" pureDrainWitness,
       checkV verbosity "pure poison: timeout poisons channel and blocks later prompt and emit" purePoisonWitness,
-      checkV verbosity "pure clock injection: expired deadline poisons without consuming a pending frame" pureClockDeadlineWitness,
+      checkV verbosity "pure clock injection: expired deadline poisons without consuming a pending frame" (clockInjectionWitness dshEmit),
       checkV verbosity "pure reverse-RPC: classified agent request is dispatched before frame return" pureReverseWitness,
-      checkV verbosity "pure wrong-id correlation: wrong response id does not settle; named mutant accepting it fails the witness" pureWrongIdWitness,
-      checkV verbosity "named mutation: wrong-id response acceptance fails the pure correlation witness" (wrongIdResponseWitness dshResponseMatches && not (wrongIdResponseWitness (\_ _ -> True))),
-      checkV verbosity "named mutation: reverse-RPC dispatch bypass fails the pure reverse witness" (reverseRpcWitness dshReverseRequest && not (reverseRpcWitness (const Nothing))),
-      checkV verbosity "named mutation: ordered/drain confusion fails the pure drain witness" (drainPhaseWitness (AcpDrain 500_000) && not (drainPhaseWitness AcpOrdered))
+      checkV verbosity "pure wrong-id correlation: wrong response id does not settle; right id settles" pureWrongIdWitness,
+      checkV verbosity "deadline anchoring prompt: send/afterSend latency does not shorten prompt budget" (promptDeadlineWitness dshCommit),
+      checkV verbosity "deadline anchoring drain: read latency beyond drain window still drains trailing frame" (drainLatencyWitness dshEmit),
+      checkV verbosity "named mutation: stale pre-send prompt anchoring fails prompt deadline witness" (promptDeadlineWitness dshCommit && not (promptDeadlineWitness mutantStalePromptCommit)),
+      checkV verbosity "named mutation: stale pre-read drain anchoring fails drain latency witness" (drainLatencyWitness dshEmit && not (drainLatencyWitness mutantStaleDrainEmit)),
+      checkV verbosity "named mutation: ignoring deadline/clock fails clock-injection witness" (clockInjectionWitness dshEmit && not (clockInjectionWitness mutantClockIgnoreEmit)),
+      checkV verbosity "named mutation: bypassing poison guard fails poison-reuse witness" (poisonReuseWitness dshCommit && not (poisonReuseWitness mutantReusePoisonedCommit)),
+      checkV verbosity "named mutation: wrong-id acceptance via bypassed dshEmit fails correlation witness" (not (wrongIdSettlesWith dshEmit) && wrongIdSettlesWith mutantEmitWrongId),
+      checkV verbosity "named mutation: no-op reverse-RPC answer leg fails dshEmit reverse witness" (reverseEmitWitness (scriptDshLegs AcpOrdered) && not (reverseEmitWitness ((scriptDshLegs AcpOrdered) {dshAnswerReverse = \_ _ _ _ -> pure ()}))),
+      checkV verbosity "named mutation: ordered/drain confusion fails pure drain witness" (drainPhaseWitness (AcpDrain 500_000) && not (drainPhaseWitness AcpOrdered))
     ]
 
 dshProtocolWitnesses :: Verbosity -> IO [Bool]

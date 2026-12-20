@@ -58,7 +58,7 @@ import Circuit.Channel (Channel (..), Moore)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Applicative ((<|>))
 import Control.Concurrent (Chan, MVar, forkIO, modifyMVar, newChan, newEmptyMVar, newMVar, putMVar, readChan, readMVar, writeChan)
-import Control.Exception (AsyncException, IOException, SomeException, catch, displayException, fromException, onException, throwIO, try)
+import Control.Exception (AsyncException, IOException, SomeException, bracket, catch, displayException, fromException, onException, throwIO, try)
 import Control.Monad (foldM, forM_, unless, void, when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC8
@@ -70,7 +70,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
-import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpSelection (..), AcpSessionInfo (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpApplySelection, acpCancel, acpCloseSession, acpConfigOptionsFromResponse, acpInitialize, acpNewSessionInfo, acpResumeSession, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBody, dshPromptLegs, emptyAcpSelection, frameUpdate, jsonToInt, openAcp, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult)
+import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpSelection (..), AcpSessionInfo (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpApplySelection, acpCancel, acpCloseSession, acpConfigOptionsFromResponse, acpInitialize, acpNewSessionInfo, acpResumeSession, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBody, dshPromptLegs, emptyAcpSelection, frameUpdate, jsonToInt, openAcp, openDshChannel, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult, renderAcpProtocolError)
 import FreeAgent.Backend.Cli (Cli (..), StderrPolicy (..), cliCeiling, cliDetached, cliExhausted, cliInterrupted, cliScrub, cliStale, dshCli, hermesCli, kimiCli)
 import FreeAgent.Backend.Gateway (GatewayClient (..), GatewayConfig (..), openGateway, parseSseFrame)
 import FreeAgent.Backend.StdPorts (frameAgent, sseMarks)
@@ -953,27 +953,40 @@ runAcp micros systemPrompt client sid cancellable cardState state turn request =
               cancelledNow <- readIORef (activeCancelled turn)
               when cancelledNow cancelPrompt
           legs = dshPromptLegs client sid installCancel
-          (initialise, Channel _ emitFrame) = dshBody legs micros (DshChannel Nothing sid AcpDone [])
-          drive channel = do
-            (next, emission) <- runK emitFrame channel
-            case emission of
-              AcpProtocol raw -> do
-                when cancellable (forM_ (frameUpdate raw) (emitAcpUpdate state))
-                drive next
-              AcpPromptDone response messages -> do
-                _ <- closeDshChannel legs next
-                let collected = promptResult response messages
-                unless cancellable $ do
-                  emitText state ReplyOutput (prReply collected)
-                  emitText state ThoughtOutput (prThoughts collected)
-                  forM_ (prUpdates collected) $ \case
-                    ToolCall json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
-                    ToolCallUpdate json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
-                    _ -> pure ()
-                  forM_ [json | UsageUpdate json <- prUpdates collected] $ \json ->
-                    emitText state UsageOutput (TE.decodeUtf8 (encodeJson json))
-                pure (response, collected)
-      result <- try @IOException (runK initialise (Prompt prompt) >>= drive)
+      result <-
+        try @IOException $
+          bracket
+            (openDshChannel legs sid)
+            ( \openedResult -> case openedResult of
+                Right opened -> do
+                  _ <- closeDshChannel legs opened
+                  pure ()
+                Left _ -> pure ()
+            )
+            ( \openedResult -> case openedResult of
+                Left err -> ioError (userError (T.unpack (renderAcpProtocolError err)))
+                Right opened -> do
+                  let (initialise, Channel _ emitFrame) = dshBody legs micros opened
+                      drive channel = do
+                        (next, emission) <- runK emitFrame channel
+                        case emission of
+                          AcpProtocol raw -> do
+                            when cancellable (forM_ (frameUpdate raw) (emitAcpUpdate state))
+                            drive next
+                          AcpPromptDone response messages -> do
+                            let collected = promptResult response messages
+                            unless cancellable $ do
+                              emitText state ReplyOutput (prReply collected)
+                              emitText state ThoughtOutput (prThoughts collected)
+                              forM_ (prUpdates collected) $ \case
+                                ToolCall json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
+                                ToolCallUpdate json -> emitText state ToolOutput (TE.decodeUtf8 (encodeJson json))
+                                _ -> pure ()
+                              forM_ [json | UsageUpdate json <- prUpdates collected] $ \json ->
+                                emitText state UsageOutput (TE.decodeUtf8 (encodeJson json))
+                            pure (response, collected)
+                  runK initialise (Prompt prompt) >>= drive
+            )
       writeIORef (activeCancel turn) (pure ())
       forM_ cardState $ \fresh -> writeIORef fresh False
       case result of
