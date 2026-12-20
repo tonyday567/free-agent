@@ -21,6 +21,21 @@ module FreeAgent.Backend
     backendAgent,
     defaultRequest,
     SendError (..),
+    SessionPhase (..),
+    SessionEnvelope (..),
+    SessionRequest (..),
+    SessionLegs (..),
+    SessionStepError (..),
+    SessionClosePlan (..),
+    sessionIdleEnvelope,
+    sessionStartTransition,
+    sessionOutput,
+    sessionSettle,
+    sessionCancelTransition,
+    sessionClosePlan,
+    sessionCloseEffects,
+    sessionCloseFinalize,
+    sessionCloseTransition,
     Session,
     sessionCapabilities,
     sessionStartupFailure,
@@ -57,7 +72,7 @@ import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Moore)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Applicative ((<|>))
-import Control.Concurrent (Chan, MVar, forkIO, modifyMVar, newChan, newEmptyMVar, newMVar, putMVar, readChan, readMVar, writeChan)
+import Control.Concurrent (Chan, MVar, forkIO, modifyMVar, modifyMVar_, newChan, newEmptyMVar, newMVar, putMVar, readChan, readMVar, threadDelay, writeChan)
 import Control.Exception (AsyncException, IOException, SomeException, bracket, catch, displayException, fromException, onException, throwIO, try)
 import Control.Monad (foldM, forM_, unless, void, when)
 import Data.ByteString qualified as BS
@@ -322,6 +337,201 @@ data Session = Session
     sessionClose :: IO ()
   }
 
+-- | Visible session lifecycle. 'SessionClosed' may still carry an active
+-- handle until that worker settles (non-cancellable close or an ACP error
+-- path that closes the session while the turn is finishing); send never
+-- reopens it, and the handle moves to 'Nothing' at settlement.
+data SessionPhase
+  = SessionIdle
+  | SessionActive
+  | SessionClosed
+  deriving (Eq, Show)
+
+-- | Pure session envelope: phase plus the active turn handle. Resource-like
+-- handle lifecycle is @Nothing -> Just handle -> Nothing@.
+data SessionEnvelope h = SessionEnvelope
+  { sessionPhase :: SessionPhase,
+    sessionHandle :: Maybe h
+  }
+  deriving (Eq, Show)
+
+-- | One request entering the session envelope: a user send or a no-prompt
+-- recovery attempt.
+data SessionRequest
+  = SessionSend BackendRequest
+  | SessionRecover
+  deriving (Eq, Show)
+
+-- | Named effect legs of a session envelope. Spawn starts a worker for one
+-- accepted request, emit publishes an event, stop/cancel signals the active
+-- turn, wait done waits and returns its outcome, close resource releases the
+-- outer resource, and onError maps a worker exception to a backend outcome.
+data SessionLegs m h = SessionLegs
+  { sessionSpawn :: SessionRequest -> h -> m (),
+    sessionEmit :: BackendEvent -> m (),
+    sessionStop :: h -> m (),
+    sessionWaitDone :: h -> m BackendOutcome,
+    sessionCloseResource :: m (),
+    sessionOnError :: SessionRequest -> Text -> BackendOutcome
+  }
+
+-- | Rejected envelope move (output or settlement without an active handle).
+data SessionStepError
+  = SessionNotActive
+  deriving (Eq, Show)
+
+-- | Pure close plan: prepared visible state, optional cancel handle, and
+-- whether this close owns the close-resource effect.
+data SessionClosePlan h = SessionClosePlan
+  { sessionClosePrepared :: SessionEnvelope h,
+    sessionCloseCancel :: Maybe h,
+    sessionCloseResourceNow :: Bool
+  }
+  deriving (Eq, Show)
+
+-- | An open, idle session envelope.
+sessionIdleEnvelope :: SessionEnvelope h
+sessionIdleEnvelope = SessionEnvelope SessionIdle Nothing
+
+-- | Canonical send/recover start transition. Session-choice/recovery support
+-- is checked before phase, matching the public backend contract; accepted
+-- starts spawn a worker and move the envelope to an active handle.
+sessionStartTransition ::
+  (Monad m) =>
+  SessionLegs m h ->
+  BackendCapabilities ->
+  Bool ->
+  h ->
+  SessionEnvelope h ->
+  SessionRequest ->
+  m (Either SendError (SessionEnvelope h))
+sessionStartTransition legs caps recoveryAvailable handle envelope request =
+  case decision of
+    Left err -> pure (Left err)
+    Right () -> do
+      sessionSpawn legs request handle
+      pure (Right envelope {sessionPhase = SessionActive, sessionHandle = Just handle})
+  where
+    allowed = case sessionHandle envelope of
+      Just _ -> Left SendActive
+      Nothing -> case sessionPhase envelope of
+        SessionClosed -> Left SendClosed
+        SessionIdle -> Right ()
+        SessionActive -> Left SendActive
+    decision = case request of
+      SessionSend backendRequest
+        | not (sessionChoiceSupported (backendSessions caps) (requestSession backendRequest)) ->
+            Left SendUnsupportedSession
+        | otherwise -> allowed
+      SessionRecover
+        | not recoveryAvailable -> Left SendUnsupportedRecovery
+        | otherwise -> allowed
+
+-- | Canonical output transition: outputs are only emitted while a turn handle
+-- is active, before settlement.
+sessionOutput ::
+  (Monad m) =>
+  SessionLegs m h ->
+  SessionEnvelope h ->
+  BackendOutput ->
+  m (Either SessionStepError (SessionEnvelope h))
+sessionOutput legs envelope output = case sessionHandle envelope of
+  Nothing -> pure (Left SessionNotActive)
+  Just _ -> do
+    sessionEmit legs (Output output)
+    pure (Right envelope)
+
+-- | Canonical settlement transition: emits one terminal event after prior
+-- outputs, clears the active handle, and leaves a closed envelope closed.
+-- A second settlement or an output after settlement finds no active handle.
+sessionSettle ::
+  (Monad m) =>
+  SessionLegs m h ->
+  SessionEnvelope h ->
+  BackendOutcome ->
+  m (Either SessionStepError (SessionEnvelope h))
+sessionSettle legs envelope outcome = case sessionHandle envelope of
+  Nothing -> pure (Left SessionNotActive)
+  Just _ -> do
+    sessionEmit legs (Settled outcome)
+    let nextPhase = case sessionPhase envelope of
+          SessionClosed -> SessionClosed
+          _ -> SessionIdle
+    pure (Right envelope {sessionPhase = nextPhase, sessionHandle = Nothing})
+
+-- | Canonical cancel transition: cancel is permitted by capabilities, acts
+-- only on a visible active handle, and returns True only for a Cancelled
+-- outcome observed after waiting for done.
+sessionCancelTransition ::
+  (Monad m) =>
+  SessionLegs m h ->
+  BackendCapabilities ->
+  SessionEnvelope h ->
+  m Bool
+sessionCancelTransition legs caps envelope
+  | not (backendCancellation caps) = pure False
+  | otherwise = case sessionHandle envelope of
+      Nothing -> pure False
+      Just handle -> do
+        sessionStop legs handle
+        outcome <- sessionWaitDone legs handle
+        pure $ case outcome of
+          Cancelled _ -> True
+          _ -> False
+
+-- | Pure close plan: closed idle sessions are terminal; active sessions mark
+-- the envelope closed while retaining the handle until settlement, and a
+-- cancellable active session plans cancel before resource close.
+sessionClosePlan :: BackendCapabilities -> SessionEnvelope h -> SessionClosePlan h
+sessionClosePlan caps envelope = case sessionHandle envelope of
+  Nothing ->
+    if sessionPhase envelope == SessionClosed
+      then SessionClosePlan envelope Nothing False
+      else SessionClosePlan envelope {sessionPhase = SessionClosed} Nothing True
+  Just handle ->
+    SessionClosePlan
+      envelope {sessionPhase = SessionClosed}
+      (if backendCancellation caps then Just handle else Nothing)
+      (sessionPhase envelope /= SessionClosed)
+
+-- | Execute a close plan's effect legs in order: cancel (if planned), then
+-- close resource (if planned).
+sessionCloseEffects ::
+  (Monad m) =>
+  SessionLegs m h ->
+  BackendCapabilities ->
+  SessionClosePlan h ->
+  m ()
+sessionCloseEffects legs caps plan = do
+  forM_ (sessionCloseCancel plan) $ \_ ->
+    void (sessionCancelTransition legs caps (sessionClosePrepared plan))
+  when (sessionCloseResourceNow plan) (sessionCloseResource legs)
+
+-- | Finish a close plan against the current envelope without regressing a
+-- concurrent worker settlement (a cancelled close forces the terminal state;
+-- a non-cancellable close preserves the handle until its worker settles).
+sessionCloseFinalize :: SessionClosePlan h -> SessionEnvelope h -> SessionEnvelope h
+sessionCloseFinalize plan current = case sessionCloseCancel plan of
+  Just _ -> current {sessionPhase = SessionClosed, sessionHandle = Nothing}
+  Nothing -> current {sessionPhase = SessionClosed}
+
+-- | Shared close transition for a pure/scripted interpretation.
+sessionCloseTransition ::
+  (Monad m) =>
+  SessionLegs m h ->
+  BackendCapabilities ->
+  SessionEnvelope h ->
+  m (SessionEnvelope h)
+sessionCloseTransition legs caps envelope = do
+  let plan = sessionClosePlan caps envelope
+  sessionCloseEffects legs caps plan
+  pure (sessionCloseFinalize plan (sessionClosePrepared plan))
+
+-- | Mark a session closed while preserving any active handle for settlement
+-- (the ACP runner closes its outer client on protocol error/timeout).
+sessionMarkClosed :: SessionEnvelope h -> SessionEnvelope h
+sessionMarkClosed envelope = envelope {sessionPhase = SessionClosed}
+
 data Active = Active
   { activeCancelled :: IORef Bool,
     activeProcess :: IORef (Maybe ProcessHandle),
@@ -332,11 +542,10 @@ data Active = Active
 
 data SessionState = SessionState
   { stateCapabilities :: BackendCapabilities,
-    stateEvents :: Chan BackendEvent,
-    stateActive :: MVar (Maybe Active),
-    stateClosed :: IORef Bool,
-    stateCloseResource :: IO (),
-    stateRun :: SessionState -> Active -> BackendRequest -> IO BackendOutcome
+    stateEnvelope :: MVar (SessionEnvelope Active),
+    stateRun :: SessionState -> Active -> BackendRequest -> IO BackendOutcome,
+    stateRecoveryRun :: Maybe (SessionState -> Active -> IO BackendOutcome),
+    stateLegs :: SessionLegs IO Active
   }
 
 sendSession :: Session -> BackendRequest -> IO (Either SendError ())
@@ -519,58 +728,84 @@ newSession ::
   IO Session
 newSession caps closeResource run recoveryRun = do
   events <- newChan
-  active <- newMVar Nothing
-  closed <- newIORef False
-  let state = SessionState caps events active closed closeResource run
-      start onError action = modifyMVar active $ \current -> case current of
-        Just _ -> pure (current, Left SendActive)
-        Nothing -> do
-          closedNow <- readIORef (stateClosed state)
-          if closedNow
-            then pure (current, Left SendClosed)
-            else do
-              turn <- newActive
-              _ <- forkIO (worker state turn onError (action turn))
-              pure (Just turn, Right ())
-      send request =
-        if not (sessionChoiceSupported (backendSessions caps) (requestSession request))
-          then pure (Left SendUnsupportedSession)
-          else start (\err -> Failed ProcessFailure err emptyEvidence) (\turn -> stateRun state state turn request)
-      recover = case recoveryRun of
-        Nothing -> pure (Left SendUnsupportedRecovery)
-        Just recoverRun -> start (\err -> Detached ("reattachment exception: " <> err) emptyEvidence) (recoverRun state)
-      cancel =
-        if not (backendCancellation caps)
-          then pure False
-          else do
-            current <- readMVar active
-            case current of
-              Nothing -> pure False
-              Just turn -> do
-                writeIORef (activeCancelled turn) True
-                process <- readIORef (activeProcess turn)
-                forM_ process $ \handle ->
-                  catch (terminateProcess handle) (\(_ :: IOException) -> pure ())
-                cancelAction <- readIORef (activeCancel turn)
-                catch cancelAction (\(_ :: IOException) -> pure ())
-                readMVar (activeDone turn)
-                outcome <- readMVar (activeOutcome turn)
-                pure (case outcome of Cancelled _ -> True; _ -> False)
+  envelope <- newMVar sessionIdleEnvelope
+  let legs =
+        SessionLegs
+          { sessionSpawn = spawn,
+            sessionEmit = writeChan events,
+            sessionStop = stopActive,
+            sessionWaitDone = waitActive,
+            sessionCloseResource = closeResource,
+            sessionOnError = onError
+          }
+      state =
+        SessionState
+          { stateCapabilities = caps,
+            stateEnvelope = envelope,
+            stateRun = run,
+            stateRecoveryRun = recoveryRun,
+            stateLegs = legs
+          }
+      spawn request turn = void (forkIO (worker state turn request))
+      stopActive turn = do
+        writeIORef (activeCancelled turn) True
+        process <- readIORef (activeProcess turn)
+        forM_ process $ \handle ->
+          catch (terminateProcess handle) (\(_ :: IOException) -> pure ())
+        cancelAction <- readIORef (activeCancel turn)
+        catch cancelAction (\(_ :: IOException) -> pure ())
+      waitActive turn = do
+        readMVar (activeDone turn)
+        readMVar (activeOutcome turn)
+      onError request err = case request of
+        SessionSend _ -> Failed ProcessFailure err emptyEvidence
+        SessionRecover -> Detached ("reattachment exception: " <> err) emptyEvidence
+      start request =
+        modifyMVar envelope $ \current -> do
+          turn <- newActive
+          result <-
+            sessionStartTransition
+              legs
+              caps
+              (isJust recoveryRun)
+              turn
+              current
+              request
+          pure $ case result of
+            Left err -> (current, Left err)
+            Right next -> (next, Right ())
+      send request = start (SessionSend request)
+      recover = start SessionRecover
+      cancel = do
+        current <- readMVar envelope
+        sessionCancelTransition legs caps current
       close = do
-        writeIORef closed True
-        when (backendCancellation caps) (void cancel)
-        stateCloseResource state
+        plan <-
+          modifyMVar envelope $ \current ->
+            let prepared = sessionClosePlan caps current
+             in pure (sessionClosePrepared prepared, prepared)
+        sessionCloseEffects legs caps plan
+        modifyMVar_ envelope $ \current ->
+          pure (sessionCloseFinalize plan current)
   pure (Session caps Nothing send (readChan events) recover cancel close)
 
-worker :: SessionState -> Active -> (Text -> BackendOutcome) -> IO BackendOutcome -> IO ()
-worker state turn onError action = do
+worker :: SessionState -> Active -> SessionRequest -> IO ()
+worker state turn request = do
+  let legs = stateLegs state
+      action = case request of
+        SessionSend backendRequest -> stateRun state state turn backendRequest
+        SessionRecover -> case stateRecoveryRun state of
+          Just recoveryRun -> recoveryRun state turn
+          Nothing -> pure (Detached "no recovery recipe" emptyEvidence)
   result <- trySync action
   let outcome = case result of
-        Left err -> onError err
+        Left err -> sessionOnError legs request err
         Right value -> value
-  modifyMVar (stateActive state) $ \_ -> do
-    writeChan (stateEvents state) (Settled outcome)
-    pure (Nothing, ())
+  modifyMVar_ (stateEnvelope state) $ \current -> do
+    settled <- sessionSettle legs current outcome
+    pure $ case settled of
+      Right next -> next
+      Left _ -> current
   putMVar (activeOutcome turn) outcome
   putMVar (activeDone turn) ()
 
@@ -750,7 +985,18 @@ readRunReport path = do
 
 emitText :: SessionState -> OutputChannel -> Text -> IO ()
 emitText state channel text =
-  unless (T.null text) $ writeChan (stateEvents state) (Output (BackendOutput channel text))
+  unless (T.null text) $ do
+    let output = BackendOutput channel text
+    modifyMVar_ (stateEnvelope state) $ \current -> do
+      result <- sessionOutput (stateLegs state) current output
+      pure $ case result of
+        Right next -> next
+        Left _ -> current
+
+markSessionClosed :: SessionState -> IO ()
+markSessionClosed state =
+  modifyMVar_ (stateEnvelope state) $ \current ->
+    pure (sessionMarkClosed current)
 
 -- Direct HTTP ---------------------------------------------------------------
 
@@ -999,7 +1245,7 @@ runAcp micros systemPrompt client sid cancellable cardState state turn request =
       forM_ cardState $ \fresh -> writeIORef fresh False
       case result of
         Left err -> do
-          writeIORef (stateClosed state) True
+          markSessionClosed state
           catch (closeAcp client) (\(_ :: IOException) -> pure ())
           pure (Failed ProcessFailure (T.pack (displayException err)) emptyEvidence {evidenceSessionId = Just sid})
         Right (response, collected) -> do
@@ -1027,7 +1273,7 @@ runAcp micros systemPrompt client sid cancellable cardState state turn request =
             Failed TimeoutFailure _ _ -> do
               -- A timed-out request may still be running remotely. Do not let a
               -- later turn consume its response or reuse its in-flight session.
-              writeIORef (stateClosed state) True
+              markSessionClosed state
               when cancellable (catch cancelPrompt (\(_ :: IOException) -> pure ()))
               catch (closeAcp client) (\(_ :: IOException) -> pure ())
             _ -> pure ()
