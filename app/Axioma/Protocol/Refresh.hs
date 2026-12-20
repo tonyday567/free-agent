@@ -11,6 +11,7 @@ import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel), Step (..))
 import Circuit.Post (OPost (..))
 import Control.Monad (when)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -18,13 +19,15 @@ import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
 import FreeAgent.Agent (Agent, actionAgent)
 import FreeAgent.Bus.State (RefreshPolicy (..), defaultBusState, readCursorAll, writeCursor)
 import FreeAgent.Protocol.Refresh
-  ( RefreshObservation (..),
+  ( RefreshLegs (..),
+    RefreshObservation (..),
     RefreshRequest (..),
     RefreshState (..),
     defaultRefreshAllowedTokens,
     defaultRefreshSoftTokens,
     initialRefreshState,
     preserveForRefresh,
+    preserveForRefreshWith,
     rebootHandoff,
     refresh,
     standardCodePolicy,
@@ -142,4 +145,33 @@ refreshTopic verbosity = do
         checkV verbosity "archive facts name no objectives" $ not ("JEV" `T.isInfixOf` archiveFacts)
       ]
   removePathForcibly root
-  pure (concat [agentChecks, promptChecks, preservationChecks])
+  scriptedRoot <- tempRoot "free-agent-refresh-scripted"
+  orderRef <- newIORef []
+  let scriptedSessionFile = scriptedRoot </> "seat.sid"
+      scriptedLegs =
+        RefreshLegs
+          { refreshReadSessionFile = \path -> do
+              modifyIORef' orderRef (<> ["read:" <> T.pack path])
+              pure " old-session\n",
+            refreshRenameSessionFile = \fromPath toPath ->
+              modifyIORef' orderRef (<> ["rename:" <> T.pack fromPath <> "->" <> T.pack toPath])
+          }
+  scriptedFacts <- preserveForRefreshWith scriptedLegs bus "seat" scriptedSessionFile request
+  scriptedOrder <- readIORef orderRef
+  let renamePrefix = "rename:" <> T.pack scriptedSessionFile <> "->" <> T.pack scriptedSessionFile <> ".pre-refresh-"
+      scriptedOrderWitness = case scriptedOrder of
+        [readStep, renameStep] ->
+          readStep == "read:" <> T.pack scriptedSessionFile
+            && renamePrefix `T.isPrefixOf` renameStep
+        _ -> False
+      scriptedFactsWitness =
+        "150000" `T.isInfixOf` scriptedFacts
+          && "old-session" `T.isInfixOf` scriptedFacts
+          && "bus cursor preserved at: 41" `T.isInfixOf` scriptedFacts
+  scriptedChecks <-
+    sequence
+      [ checkV verbosity "scripted refresh legs run the same archive transition and preserve archive facts" $
+          scriptedOrderWitness && scriptedFactsWitness
+      ]
+  removePathForcibly scriptedRoot
+  pure (concat [agentChecks, promptChecks, preservationChecks, scriptedChecks])

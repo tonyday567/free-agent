@@ -15,6 +15,7 @@ module FreeAgent.Backend.Cli
     hermesCli,
     parseSessionId,
     cleanCliOut,
+    routeStderr,
 
     -- * Classification
     cliInterrupted,
@@ -82,6 +83,15 @@ data StderrPolicy
   | -- | Append stderr after a @-- stderr --@ section marker.
     StderrMark
   deriving (Eq, Show)
+
+-- | Route stderr into a reply body under a policy. The raw evidence always
+-- retains both streams; only the reply projection is routed here.
+routeStderr :: StderrPolicy -> Text -> Text
+routeStderr StderrDrop _ = ""
+routeStderr StderrMerge err = err
+routeStderr StderrMark err
+  | T.null (T.strip err) = ""
+  | otherwise = "\n-- stderr --\n" <> err
 
 -- | Recipe for the kimi CLI: @kimi -p \<prompt\> [-m \<model\>] [--provider \<provider\>] [-r \<sid\>]@,
 -- text output.  kimi prints a plain-text resume hint line, so scraping and
