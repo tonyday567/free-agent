@@ -367,7 +367,9 @@ cancelSession :: Session -> IO Bool
 cancelSession = sessionCancel
 
 -- | Close local/session resources. This does not claim per-turn cancellation
--- for backends whose capabilities say they have none.
+-- for backends whose capabilities say they have none. For ACP/DSH it is the
+-- outer client/native-session close owner paired with 'openAcpBackend'; the
+-- prompt-turn 'dshRelease' leg only drops the lease on that outer client.
 closeSession :: Session -> IO ()
 closeSession = sessionClose
 
@@ -427,6 +429,11 @@ openBackend backend = case backend of
   DshAcp cfg micros systemPrompt sessionFile ->
     openAcpBackend backend cfg micros systemPrompt (Just sessionFile) (acpProfileIncremental (acpProfile cfg))
 
+-- | Open the outer ACP client process and native session (fresh or stored
+-- resume), apply selection, persist the session id, and return a Session whose
+-- 'closeSession' owns native-session/process close across turns. The
+-- prompt-turn acquire/release legs in "FreeAgent.Backend.Acp" are only a lease
+-- on this outer client; open/close there move visible channel handle state.
 openAcpBackend :: Backend -> AcpConfig -> Int -> Text -> Maybe FilePath -> Bool -> IO Session
 openAcpBackend backend cfg micros systemPrompt sessionFile cancellable = do
   workspace <- makeAbsolute (acpWorkDir cfg)

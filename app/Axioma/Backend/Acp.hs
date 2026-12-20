@@ -11,9 +11,10 @@ import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
+import Control.Exception (IOException, bracket, try)
 import Control.Monad (when)
-import Data.IORef (newIORef)
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.Maybe (fromMaybe, isNothing, mapMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Text.IO qualified as TIO
@@ -712,7 +713,7 @@ mutantStalePromptCommit legs policy act channel = case (dshHandle channel, dshPh
     stale <- dshClock legs
     rid <- dshSendRequest legs handle "session/prompt" (JObject [("sessionId", JString (dshSession channel))])
     dshAfterSend legs
-    let deadline = addUTCTime (fromIntegral (turnPromptMicros policy) / 1_000_000) stale
+    let deadline = addUTCTime (fromIntegral (acpTurnMicros policy) / 1_000_000) stale
     pure (Right channel {dshPhase = AcpAwaiting rid deadline, dshMessages = []})
   _ -> dshCommit legs policy act channel
 
@@ -775,7 +776,7 @@ mutantStaleDrainEmit legs policy channel = case dshHandle channel of
                 Nothing -> pure ()
                 Just (revId, method, params) -> dshAnswerReverse legs handle revId method params
               if dshResponseMatches rid frame
-                then case turnSettlement policy of
+                then case acpTurnSettlement policy of
                   AcpOrdered -> pure (Right (settle updated (Just raw) AcpDone))
                   AcpDrain drainMicros -> do
                     let staleDeadline = addUTCTime (fromIntegral drainMicros / 1_000_000) now
@@ -837,6 +838,80 @@ policyOwnerWitness =
     && drainPhaseWitness (AcpDrain 500_000)
     && not (drainPhaseWitness AcpOrdered)
 
+policyBehaviorWitness :: Bool
+policyBehaviorWitness =
+  let legs = scriptDshLegs
+      responseRaw = responseFrame 1 "end_turn"
+      script0 = newScript [Just responseRaw]
+      shortPolicy = AcpTurnPolicy 1_000_000 AcpOrdered
+      longPolicy = AcpTurnPolicy 2_000_000 AcpOrdered
+      drainPolicy = AcpTurnPolicy 2_000_000 (AcpDrain 500_000)
+      promptWith policy = case openAndPrompt legs policy script0 of
+        (Right prompted, state) -> Just (prompted, state)
+        _ -> Nothing
+      expired = case promptWith shortPolicy of
+        Just (prompted, state) ->
+          let late = state {scriptNow = addUTCTime 1.5 scriptT0}
+           in case runPureDsh (dshEmit legs shortPolicy prompted) late of
+                (Right (channel, emission), finalState) ->
+                  emission == AcpPromptDone Nothing []
+                    && dshPhase channel == AcpPoisoned
+                    && null (scriptReads finalState)
+                _ -> False
+        Nothing -> False
+      alive = case promptWith longPolicy of
+        Just (prompted, state) ->
+          let late = state {scriptNow = addUTCTime 1.5 scriptT0}
+           in case runPureDsh (dshEmit legs longPolicy prompted) late of
+                (Right (channel, AcpPromptDone (Just raw) _), finalState) ->
+                  raw == responseRaw
+                    && dshPhase channel == AcpDone
+                    && length (scriptReads finalState) == 1
+                _ -> False
+        Nothing -> False
+      settlementDiff = case promptWith longPolicy of
+        Just (prompted, state) ->
+          case (runPureDsh (dshEmit legs longPolicy prompted) state, runPureDsh (dshEmit legs drainPolicy prompted) state) of
+            ((Right (orderedChannel, AcpPromptDone (Just raw) _), _), (Right (drainedChannel, AcpProtocol raw'), _)) ->
+              raw == responseRaw
+                && raw' == responseRaw
+                && dshPhase orderedChannel == AcpDone
+                && case dshPhase drainedChannel of
+                  AcpDraining response _ -> response == responseRaw
+                  _ -> False
+            _ -> False
+        Nothing -> False
+   in expired && alive && settlementDiff
+
+sessionIdentityWitness :: Bool
+sessionIdentityWitness =
+  let legs = scriptDshLegs
+      policy = scriptPolicy AcpOrdered
+   in case runPureDsh (openDshChannel legs "channel-session") (newScript []) of
+        (Left _, _) -> False
+        (Right opened, s0) ->
+          let (prompted, s1) = runPureDsh (dshCommit legs policy (Prompt "hello") opened) s0
+           in case prompted of
+                Left _ -> False
+                Right promptedChannel ->
+                  let promptUsesSession = case scriptSends s1 of
+                        (method, JObject fields) : _ ->
+                          method == "session/prompt"
+                            && lookup "sessionId" fields == Just (JString "channel-session")
+                        _ -> False
+                      (cancelled, s2) = runPureDsh (dshCommit legs policy Cancel promptedChannel) s1
+                   in promptUsesSession
+                        && dshSession opened == "channel-session"
+                        && dshSession promptedChannel == "channel-session"
+                        && dshHandle opened == Just "scripted-handle"
+                        && dshHandle promptedChannel == Just "scripted-handle"
+                        && case cancelled of
+                          Right cancelledChannel ->
+                            scriptCancels s2 == ["channel-session"]
+                              && dshSession cancelledChannel == "channel-session"
+                              && dshHandle cancelledChannel == Just "scripted-handle"
+                          Left _ -> False
+
 dshPureWitness :: Verbosity -> IO [Bool]
 dshPureWitness verbosity = do
   when (verbosity == Axioms) $ putStrLn "ACP DSH pure prompt-turn protocol witnesses"
@@ -849,6 +924,8 @@ dshPureWitness verbosity = do
       checkV verbosity "pure reverse-RPC: classified agent request is dispatched before frame return" pureReverseWitness,
       checkV verbosity "pure wrong-id correlation: wrong response id does not settle; right id settles" pureWrongIdWitness,
       checkV verbosity "policy ownership: AcpTurnPolicy owns prompt micros and settlement; DshLegs carries actions only" policyOwnerWitness,
+      checkV verbosity "acceptance: identical legs with different AcpTurnPolicy values observe their own timeout and settlement; dshEmit has one settlement owner" policyBehaviorWitness,
+      checkV verbosity "acceptance: session id exists only in DshChannel and prompt/cancel requests use it" sessionIdentityWitness,
       checkV verbosity "deadline anchoring prompt: send/afterSend latency does not shorten prompt budget" (promptDeadlineWitness dshCommit),
       checkV verbosity "deadline anchoring drain: read latency beyond drain window still drains trailing frame" (drainLatencyWitness dshEmit),
       checkV verbosity "named mutation: stale pre-send prompt anchoring fails prompt deadline witness" (promptDeadlineWitness dshCommit && not (promptDeadlineWitness mutantStalePromptCommit)),
@@ -868,8 +945,9 @@ dshProtocolWitnesses verbosity = do
   lifecycleChecks <- dshLifecycleWitness verbosity
   settlementChecks <- dshSettlementWitness verbosity
   cancelChecks <- dshCancelWitness verbosity
+  acceptanceChecks <- dshAcceptanceWitness verbosity
   backendChecks <- dshBackendWitness verbosity
-  pure (pureChecks <> configChecks <> lifecycleChecks <> settlementChecks <> cancelChecks <> backendChecks)
+  pure (pureChecks <> configChecks <> lifecycleChecks <> settlementChecks <> cancelChecks <> acceptanceChecks <> backendChecks)
 
 dshConfigWitness :: Verbosity -> IO [Bool]
 dshConfigWitness verbosity = do
@@ -1133,6 +1211,103 @@ dshCancelWitness verbosity = do
       ]
   removePathForcibly root
   pure checks
+
+dshAcceptanceWitness :: Verbosity -> IO [Bool]
+dshAcceptanceWitness verbosity = do
+  when (verbosity == Axioms) $ putStrLn "ACP DSH cleanup acceptance witnesses"
+  root <- tempRoot "free-agent-acp-dsh-acceptance"
+  let responseLine line = acpResponse (acpRidOf line) "{\"stopReason\":\"end_turn\"}"
+
+  -- Production raw-frame logging without dshLogTranscript on DshLegs.
+  let transcript1 = root </> "transcript.jsonl"
+  pp1 <- scriptedDouble [Reply responseLine]
+  nref1 <- newIORef 1
+  let client1 = AcpClient pp1 (defaultAcpConfig {acpTranscript = Just transcript1, acpProfile = dshAcpProfile}) nref1
+      channel1 = dshLiveChannel client1 "transcript-session"
+      (_, Channel commitBody1 emitBody1) = dshBody (dshPromptLegs client1 (pure ())) (clientPolicy client1 2_000_000) channel1
+  seeded1 <- runK commitBody1 (channel1, Prompt "transcript")
+  (_, emission1) <- runK emitBody1 seeded1
+  frames1 <- readRawFrames transcript1
+  let transcriptOk =
+        any ("session/prompt" `T.isInfixOf`) frames1
+          && any ("stopReason" `T.isInfixOf`) frames1
+          && case emission1 of
+            AcpPromptDone (Just _) _ -> True
+            _ -> False
+  transcriptVerdict <-
+    checkV verbosity "acceptance: production raw-frame transcript logging still works after dshLogTranscript leaves DshLegs" transcriptOk
+
+  -- Dropping a lease clears DshChannel state while the outer client remains
+  -- usable for a second prompt through a newly acquired lease.
+  let transcript2 = root </> "lease.jsonl"
+  pp2 <- scriptedDouble [Reply responseLine, Reply responseLine]
+  nref2 <- newIORef 1
+  let client2 = AcpClient pp2 (defaultAcpConfig {acpTranscript = Just transcript2, acpProfile = dshAcpProfile}) nref2
+      legs2 = dshPromptLegs client2 (pure ())
+      policy2 = clientPolicy client2 2_000_000
+      runTurn promptText = do
+        let channel0 = DshChannel Nothing "lease-session" AcpDone []
+            (initialise, Channel _ emitBody) = dshBody legs2 policy2 channel0
+        seeded <- runK initialise (Prompt promptText)
+        let collect channel = do
+              (next, emission) <- runK emitBody channel
+              case emission of
+                AcpProtocol _ -> collect next
+                AcpPromptDone response messages -> pure (next, response, messages)
+        (finalChannel, response, messages) <- collect seeded
+        dropped <- closeDshChannel legs2 finalChannel
+        pure (dshHandle dropped, dshPhase dropped, response, promptResult response messages)
+  firstTurn <- runTurn "lease one"
+  secondTurn <- runTurn "lease two"
+  frames2 <- readRawFrames transcript2
+  let promptFrames = length [frame | frame <- frames2, "session/prompt" `T.isInfixOf` frame]
+      leaseTurnOk (handleAfterDrop, phaseAfterDrop, response, result) =
+        isNothing handleAfterDrop
+          && phaseAfterDrop == AcpDone
+          && case response of
+            Just _ -> prStopReason result == Just "end_turn"
+            Nothing -> False
+      leaseDropOk =
+        leaseTurnOk firstTurn
+          && leaseTurnOk secondTurn
+          && promptFrames == 2
+  leaseDropVerdict <-
+    checkV verbosity "acceptance: dropping a lease leaves the outer client usable for a second prompt" leaseDropOk
+
+  -- Bracketed release runs on normal and throwing/cancel paths (the same
+  -- bracket shape used by acpPromptWithResponseOnSend and Backend.runAcp).
+  releaseCount <- newIORef (0 :: Int)
+  let countedLegs =
+        (dshPromptLegs client1 (pure ()))
+          { dshRelease = \_ -> modifyIORef' releaseCount (+ 1)
+          }
+      releaseOpened openedResult = case openedResult of
+        Right opened -> do
+          _ <- closeDshChannel countedLegs opened
+          pure ()
+        Left _ -> pure ()
+      useNormal openedResult = case openedResult of
+        Right _ -> pure ()
+        Left _ -> pure ()
+      useThrow openedResult = case openedResult of
+        Right _ -> ioError (userError "cancel/exception path")
+        Left _ -> pure ()
+  _ <- bracket (openDshChannel countedLegs "bracket-normal") releaseOpened useNormal
+  normalReleases <- readIORef releaseCount
+  exceptionResult <-
+    try @IOException $
+      bracket (openDshChannel countedLegs "bracket-cancel") releaseOpened useThrow
+  afterException <- readIORef releaseCount
+  let bracketReleaseOk =
+        normalReleases == 1
+          && afterException == 2
+          && case exceptionResult of
+            Left _ -> True
+            Right _ -> False
+  bracketVerdict <-
+    checkV verbosity "acceptance: bracketed release runs on normal, exception and cancel paths" bracketReleaseOk
+  removePathForcibly root
+  pure [transcriptVerdict, leaseDropVerdict, bracketVerdict]
 
 fakeAcpServer :: T.Text
 fakeAcpServer =

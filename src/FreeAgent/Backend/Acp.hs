@@ -148,9 +148,9 @@ data AcpSettlement
 -- settlement. One owner for policy; 'DshLegs' carries only effect actions.
 data AcpTurnPolicy = AcpTurnPolicy
   { -- | Prompt response deadline in microseconds.
-    turnPromptMicros :: Int,
+    acpTurnMicros :: Int,
     -- | Post-response update settlement.
-    turnSettlement :: AcpSettlement
+    acpTurnSettlement :: AcpSettlement
   }
   deriving (Eq, Show)
 
@@ -966,9 +966,12 @@ data DshLegs m h = DshLegs
   }
 
 -- | Production prompt-turn legs over one ACP client. The caller owns the
--- process/session close across turns; 'dshRelease' is the explicit default
--- lease drop, and an owning runner can fill 'dshRelease' in its own
--- 'DshLegs' record when it owns the resource close.
+-- process/session close across turns ('openAcpBackend'/'closeSession' in
+-- "FreeAgent.Backend" are the outer client/native-session owners);
+-- 'dshRelease' is the explicit default lease drop, and an owning runner can
+-- fill 'dshRelease' in its own 'DshLegs' record when it owns the resource
+-- close. Open/close in this module move the visible channel handle state;
+-- acquire/release move the lease on the outer client.
 dshPromptLegs :: AcpClient -> IO () -> DshLegs IO AcpClientLease
 dshPromptLegs client afterPrompt =
   DshLegs
@@ -1043,7 +1046,7 @@ dshPromptParams sid promptText =
 
 -- | Pure commit transition for one act. The prompt deadline is anchored at
 -- the event time sampled through 'dshClock' after the send and after-send
--- effects; its window comes from 'turnPromptMicros' in the supplied
+-- effects; its window comes from 'acpTurnMicros' in the supplied
 -- 'AcpTurnPolicy'.
 dshCommit ::
   (Monad m) =>
@@ -1063,7 +1066,7 @@ dshCommit legs policy act channel = case dshHandle channel of
         rid <- dshSendRequest legs handle "session/prompt" (dshPromptParams (dshSession channel) promptText)
         dshAfterSend legs
         sentAt <- dshClock legs
-        let deadline = addUTCTime (fromIntegral (turnPromptMicros policy) / 1_000_000) sentAt
+        let deadline = addUTCTime (fromIntegral (acpTurnMicros policy) / 1_000_000) sentAt
         pure (Right channel {dshPhase = AcpAwaiting rid deadline, dshMessages = []})
       AcpPoisoned -> pure (Left AcpPromptPoisoned)
       _ -> pure (Left AcpPromptAlreadyActive)
@@ -1100,7 +1103,7 @@ dshEmit legs policy channel = case dshHandle channel of
                   updated = channel {dshMessages = raw : dshMessages channel}
               serviceReverse legs handle frame
               if dshResponseMatches rid frame
-                then case turnSettlement policy of
+                then case acpTurnSettlement policy of
                   AcpOrdered -> pure (Right (settleDshChannel updated (Just raw) AcpDone))
                   AcpDrain drainMicros -> do
                     respondedAt <- dshClock legs
