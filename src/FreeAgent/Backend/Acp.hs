@@ -83,6 +83,21 @@ module FreeAgent.Backend.Acp
     DshChannel (..),
     AcpPhase (..),
     AcpEmission (..),
+    AcpProtocolError (..),
+    renderAcpProtocolError,
+    AcpSessionHandle (..),
+    DshLegs (..),
+    dshPromptLegs,
+    dshPromptLegsWith,
+    dshLiveChannel,
+    acquireDshHandle,
+    releaseDshHandle,
+    openDshChannel,
+    closeDshChannel,
+    dshResponseMatches,
+    dshReverseRequest,
+    dshCommit,
+    dshEmit,
     dshBody,
   )
 where
@@ -102,7 +117,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Text.IO qualified as TIO
-import Data.Time (UTCTime, diffUTCTime, getCurrentTime)
+import Data.Time (UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import Data.Vector qualified as V
 import FreeAgent.Backend.StdPorts
   ( ProcConfig (..),
@@ -514,38 +529,53 @@ frameUpdate raw = case classifyFrame raw of
 -- Send / receive
 -- ---------------------------------------------------------------------------
 
+-- | Encode and commit one JSON-RPC message line, logging through an explicit
+-- transcript leg.
+acpSendValueWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Json -> IO ()
+acpSendValueWithLog logLine c v = do
+  let line = decodeUtf8 (encodeJson v)
+  logLine "send" line
+  runK (commit (stdIn (acpPorts c))) (Const line)
+
 -- | Encode and commit one JSON-RPC message line, logging the raw frame.
 acpSendValue :: AcpClient -> Json -> IO ()
-acpSendValue c v = do
-  let line = decodeUtf8 (encodeJson v)
-  logFrame c "send" line
-  runK (commit (stdIn (acpPorts c))) (Const line)
+acpSendValue c = acpSendValueWithLog (logFrame c) c
+
+-- | Read the next stdout line, logging raw frames through an explicit
+-- transcript leg. The child's death is an 'IOException' — the stream ended
+-- before the next payload.
+acpReadLineWithLog :: (Text -> Text -> IO ()) -> AcpClient -> IO Text
+acpReadLineWithLog logLine c = do
+  f <- payload <$> runK (emit (stdOut (acpPorts c))) ()
+  case f of
+    Ports.Payload t -> do
+      logLine "recv" t
+      pure t
+    Ports.Exited code -> ioError (userError ("acp: process exited " ++ show code))
 
 -- | Read the next stdout line, blocking until a complete line frame
 -- arrives, logging raw frames.  The child's death is an 'IOException' —
 -- the stream ended before the next payload.
 acpReadLine :: AcpClient -> IO Text
-acpReadLine c = do
-  f <- payload <$> runK (emit (stdOut (acpPorts c))) ()
-  case f of
-    Ports.Payload t -> do
-      logFrame c "recv" t
-      pure t
-    Ports.Exited code -> ioError (userError ("acp: process exited " ++ show code))
+acpReadLine c = acpReadLineWithLog (logFrame c) c
 
--- | Read the next decodable JSON message, blocking on the stdout queue
--- until one arrives or the timeout (microseconds) expires.  Lines that fail
--- to parse are skipped (they stay in the transcript).
-acpReadFrame :: AcpClient -> Int -> IO (Maybe Json)
-acpReadFrame c micros = timeout micros go
+-- | Read the next decodable JSON message with an explicit transcript leg.
+acpReadFrameWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Int -> IO (Maybe Json)
+acpReadFrameWithLog logLine c micros = timeout micros go
   where
     go = do
-      t <- acpReadLine c
+      t <- acpReadLineWithLog logLine c
       if T.null t
         then go
         else case decodeJson (encodeUtf8 t) of
           Right v -> pure v
           Left _ -> go
+
+-- | Read the next decodable JSON message, blocking on the stdout queue
+-- until one arrives or the timeout (microseconds) expires.  Lines that fail
+-- to parse are skipped (they stay in the transcript).
+acpReadFrame :: AcpClient -> Int -> IO (Maybe Json)
+acpReadFrame c micros = acpReadFrameWithLog (logFrame c) c micros
 
 -- ---------------------------------------------------------------------------
 -- Reverse-RPC
@@ -558,15 +588,19 @@ uriPath params = case textAt "uri" params of
   Just u -> Just (T.unpack (fromMaybe u (T.stripPrefix "file://" u)))
   Nothing -> T.unpack <$> textAt "path" params
 
-sendResult :: AcpClient -> Int -> Json -> IO ()
-sendResult c rid r =
-  acpSendValue c (JObject [("jsonrpc", JString t2), ("id", JNumber (fromIntegral rid)), ("result", r)])
+sendResultWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Int -> Json -> IO ()
+sendResultWithLog logLine c rid r =
+  acpSendValueWithLog logLine c (JObject [("jsonrpc", JString t2), ("id", JNumber (fromIntegral rid)), ("result", r)])
   where
     t2 = "2.0" :: Text
 
-sendError :: AcpClient -> Int -> Int -> Text -> IO ()
-sendError c rid code msg =
-  acpSendValue
+sendResult :: AcpClient -> Int -> Json -> IO ()
+sendResult c = sendResultWithLog (logFrame c) c
+
+sendErrorWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Int -> Int -> Text -> IO ()
+sendErrorWithLog logLine c rid code msg =
+  acpSendValueWithLog
+    logLine
     c
     ( JObject
         [ ("jsonrpc", JString t2),
@@ -577,39 +611,43 @@ sendError c rid code msg =
   where
     t2 = "2.0" :: Text
 
--- | Answer a reverse-RPC from the agent.
+sendError :: AcpClient -> Int -> Int -> Text -> IO ()
+sendError c = sendErrorWithLog (logFrame c) c
+
+-- | Answer a reverse-RPC from the agent through an explicit transcript leg.
 --
 -- @fs\/*@ are the auto-mode file channel (answered for real);
 -- @session\/request_permission@ gets a best-effort schema-shaped approval
 -- (kimi 0.33.0 mishandles every known response shape — switch to @auto@
 -- mode instead); anything else gets @-32601@.
-acpAnswer :: AcpClient -> Int -> Text -> Json -> IO ()
-acpAnswer c rid method params =
+acpAnswerWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Int -> Text -> Json -> IO ()
+acpAnswerWithLog logLine c rid method params =
   case method of
     "fs/read_text_file"
       | acpProfileReverseFs profile -> case uriPath params of
-          Nothing -> sendError c rid (-32602) "fs/read_text_file: missing uri/path"
+          Nothing -> sendErrorWithLog logLine c rid (-32602) "fs/read_text_file: missing uri/path"
           Just p -> do
             r <- try @SomeException (TIO.readFile p)
             case r of
-              Right content -> sendResult c rid (JObject [("content", JString content)])
-              Left e -> sendError c rid (-32000) (T.pack (show e))
+              Right content -> sendResultWithLog logLine c rid (JObject [("content", JString content)])
+              Left e -> sendErrorWithLog logLine c rid (-32000) (T.pack (show e))
       | otherwise -> unsupported
     "fs/write_text_file"
       | acpProfileReverseFs profile -> case uriPath params of
-          Nothing -> sendError c rid (-32602) "fs/write_text_file: missing uri/path"
+          Nothing -> sendErrorWithLog logLine c rid (-32602) "fs/write_text_file: missing uri/path"
           Just p -> do
             let content = fromMaybe "" (textAt "content" params)
             r <-
               try @SomeException
                 (createDirectoryIfMissing True (takeDirectory p) >> TIO.writeFile p content)
             case r of
-              Right () -> sendResult c rid (JObject [])
-              Left e -> sendError c rid (-32000) (T.pack (show e))
+              Right () -> sendResultWithLog logLine c rid (JObject [])
+              Left e -> sendErrorWithLog logLine c rid (-32000) (T.pack (show e))
       | otherwise -> unsupported
     "session/request_permission"
       | acpProfilePermissionFallback profile ->
-          sendResult
+          sendResultWithLog
+            logLine
             c
             rid
             ( JObject
@@ -623,11 +661,15 @@ acpAnswer c rid method params =
     _ -> unsupported
   where
     profile = acpProfile (acpConfig c)
-    unsupported = sendError c rid (-32601) ("method not found: " <> method)
+    unsupported = sendErrorWithLog logLine c rid (-32601) ("method not found: " <> method)
     firstOption = case objLookup "options" params of
       Just (JArray os) ->
         fromMaybe "approve_once" (listToMaybe (mapMaybe (textAt "optionId") (foldr (:) [] os)))
       _ -> "approve_once"
+
+-- | Answer a reverse-RPC from the agent.
+acpAnswer :: AcpClient -> Int -> Text -> Json -> IO ()
+acpAnswer c = acpAnswerWithLog (logFrame c) c
 
 -- ---------------------------------------------------------------------------
 -- Requests
@@ -642,10 +684,11 @@ acpRequest = acpRequestOnSend (pure ())
 
 -- | Allocate and send one correlated request. Reading its response is a
 -- separate leg so prompt runners can choose collection or incrementality.
-acpSendRequest :: AcpClient -> Text -> Json -> IO Int
-acpSendRequest c method params = do
+acpSendRequestWithLog :: (Text -> Text -> IO ()) -> AcpClient -> Text -> Json -> IO Int
+acpSendRequestWithLog logLine c method params = do
   rid <- atomicModifyIORef' (acpNextId c) (\i -> (i + 1, i))
-  acpSendValue
+  acpSendValueWithLog
+    logLine
     c
     ( JObject
         [ ("jsonrpc", JString t2),
@@ -657,6 +700,9 @@ acpSendRequest c method params = do
   pure rid
   where
     t2 = "2.0" :: Text
+
+acpSendRequest :: AcpClient -> Text -> Json -> IO Int
+acpSendRequest c = acpSendRequestWithLog (logFrame c) c
 
 -- | Read one frame and service reverse-RPC before returning it. The raw
 -- message remains available even when it has no classified protocol shape.
@@ -795,10 +841,12 @@ acpSetConfigOption c micros sid configId value =
         ]
     )
 
--- | @session/cancel@ notification for the live session.
-acpCancel :: AcpClient -> SessionId -> IO ()
-acpCancel client sid =
-  acpSendValue
+-- | @session/cancel@ notification for the live session through an explicit
+-- transcript leg.
+acpCancelWithLog :: (Text -> Text -> IO ()) -> AcpClient -> SessionId -> IO ()
+acpCancelWithLog logLine client sid =
+  acpSendValueWithLog
+    logLine
     client
     ( JObject
         [ ("jsonrpc", JString "2.0"),
@@ -806,6 +854,10 @@ acpCancel client sid =
           ("params", JObject [("sessionId", JString sid)])
         ]
     )
+
+-- | @session/cancel@ notification for the live session.
+acpCancel :: AcpClient -> SessionId -> IO ()
+acpCancel client = acpCancelWithLog (logFrame client) client
 
 -- | The result of one prompt turn.
 data PromptResult = PromptResult
@@ -832,109 +884,269 @@ data DshAct
   | Cancel
   deriving (Eq, Show)
 
--- | Prompt correlation and the fixed post-response drain phase. A timed-out
--- channel is poisoned so no later turn can consume its late response.
+-- | Prompt-turn phase. The 'UTCTime' in 'AcpAwaiting' and 'AcpDraining' is a
+-- deadline supplied by the runner, not a clock read inside the machine. A
+-- timed-out channel is poisoned so no later turn can consume its late response.
 data AcpPhase
   = AcpAwaiting Int UTCTime
   | AcpDraining Json UTCTime
   | AcpDone
   | AcpPoisoned
-  deriving (Show)
+  deriving (Eq, Show)
 
--- | Live dsh protocol state. Raw frames are reversed internally and restored
--- to arrival order at the terminal emission; no folded 'DshAct' is retained.
-data DshChannel = DshChannel
-  { dshClient :: AcpClient,
+-- | Typed prompt-turn failures. Pure transitions return these instead of
+-- raising IO errors; the compatibility body boundary renders them.
+data AcpProtocolError
+  = AcpNoHandle
+  | AcpHandleAlreadyOpen
+  | AcpPromptAlreadyActive
+  | AcpPromptPoisoned
+  | AcpEmitAfterSettlement
+  | AcpEmitPoisoned
+  deriving (Eq, Show)
+
+renderAcpProtocolError :: AcpProtocolError -> Text
+renderAcpProtocolError = \case
+  AcpNoHandle -> "acp: no live session handle"
+  AcpHandleAlreadyOpen -> "acp: session handle already open"
+  AcpPromptAlreadyActive -> "acp: prompt active on this channel"
+  AcpPromptPoisoned -> "acp: prompt on a timed-out channel"
+  AcpEmitAfterSettlement -> "acp: emit after prompt settlement"
+  AcpEmitPoisoned -> "acp: emit after prompt timeout"
+
+-- | The live ACP client/session resource payload carried by a 'DshChannel'
+-- while its 'dshHandle' is 'Just'. The production runner supplies it through
+-- the acquire/release effect legs; pure interpretations use an opaque token.
+data AcpSessionHandle = AcpSessionHandle
+  { acpHandleClient :: AcpClient,
+    acpHandleSession :: SessionId
+  }
+
+-- | Pure dsh prompt-turn protocol state with the resource lifecycle visible:
+-- @dshHandle@ moves @Nothing -> Just handle -> Nothing@ under acquire/release.
+-- Raw frames are reversed internally and restored to arrival order at the
+-- terminal emission; no folded 'DshAct' is retained.
+data DshChannel h = DshChannel
+  { dshHandle :: Maybe h,
     dshSession :: SessionId,
     dshPhase :: AcpPhase,
     dshMessages :: [Json]
   }
+  deriving (Eq, Show)
 
 -- | One raw protocol frame or the terminal raw-frame boundary. Correlation,
--- reverse-RPC servicing, and the bounded drain belong to the machine; text,
--- activity, and collected results are runner projections of these frames.
+-- reverse-RPC servicing, and the bounded drain belong to the pure machine;
+-- text, activity, and collected results are runner projections of these frames.
 data AcpEmission
   = AcpProtocol Json
   | AcpPromptDone (Maybe Json) [Json]
-  deriving (Show)
+  deriving (Eq, Show)
 
--- | The decomposed dsh ACP machine. Its acquisition action constructs a live
--- client and session quietly. The first 'DshAct' and every later act use the
--- same commit function. The supplied post-prompt action is runner-local.
-type DshBody = (K IO DshAct DshChannel, Body (,) (,) DshChannel DshChannel (K IO) DshAct AcpEmission)
+-- | Named effect legs of one prompt turn. Production supplies IO legs; pure
+-- witnesses supply scripted legs in a deterministic state monad. Clocks and
+-- deadlines are passed to the pure transitions as inputs; 'dshClock' is the
+-- runner seam that supplies the current time.
+data DshLegs m h = DshLegs
+  { dshAcquire :: m h,
+    dshRelease :: h -> m (),
+    dshSendRequest :: h -> Text -> Json -> m Int,
+    dshSendCancel :: h -> SessionId -> m (),
+    dshReadFrame :: h -> Int -> m (Maybe Json),
+    dshClock :: m UTCTime,
+    dshAnswerReverse :: h -> Int -> Text -> Json -> m (),
+    dshLogTranscript :: Text -> Text -> m (),
+    dshAfterSend :: m (),
+    dshSettlement :: AcpSettlement
+  }
 
-dshBody :: IO DshChannel -> Int -> IO () -> DshBody
-dshBody acquire micros afterPrompt =
-  ( K $ \act -> acquire >>= (`commitAct` act),
-    Channel (K (uncurry commitAct)) (K emitPrompt)
+-- | Production prompt-turn legs over one ACP client. The caller owns the
+-- process lifecycle; acquire wraps the client as a live handle and release
+-- drops that lease in the visible lifecycle channel. 'dshPromptLegsWith'
+-- lets an owning runner supply a real release effect.
+dshPromptLegs :: AcpClient -> SessionId -> IO () -> DshLegs IO AcpSessionHandle
+dshPromptLegs = dshPromptLegsWith (\_ -> pure ())
+
+dshPromptLegsWith :: (AcpSessionHandle -> IO ()) -> AcpClient -> SessionId -> IO () -> DshLegs IO AcpSessionHandle
+dshPromptLegsWith release client sid afterPrompt = legs
+  where
+    legs =
+      DshLegs
+        { dshAcquire = pure (AcpSessionHandle client sid),
+          dshRelease = release,
+          dshSendRequest = \handle method params ->
+            acpSendRequestWithLog (dshLogTranscript legs) (acpHandleClient handle) method params,
+          dshSendCancel = \handle session ->
+            acpCancelWithLog (dshLogTranscript legs) (acpHandleClient handle) session,
+          dshReadFrame = \handle micros ->
+            acpReadFrameWithLog (dshLogTranscript legs) (acpHandleClient handle) micros,
+          dshClock = getCurrentTime,
+          dshAnswerReverse = \handle rid method params ->
+            acpAnswerWithLog (dshLogTranscript legs) (acpHandleClient handle) rid method params,
+          dshLogTranscript = logFrame client,
+          dshAfterSend = afterPrompt,
+          dshSettlement = acpProfileSettlement (acpProfile (acpConfig client))
+        }
+
+-- | A live prompt-channel state holding the given client/session handle.
+dshLiveChannel :: AcpClient -> SessionId -> DshChannel AcpSessionHandle
+dshLiveChannel client sid = DshChannel (Just (AcpSessionHandle client sid)) sid AcpDone []
+
+-- | Acquire the live handle into a closed channel state.
+acquireDshHandle :: h -> DshChannel h -> Either AcpProtocolError (DshChannel h)
+acquireDshHandle handle channel = case dshHandle channel of
+  Nothing -> Right channel {dshHandle = Just handle}
+  Just _ -> Left AcpHandleAlreadyOpen
+
+-- | Release the live handle from the visible lifecycle channel.
+releaseDshHandle :: DshChannel h -> (Maybe h, DshChannel h)
+releaseDshHandle channel = (dshHandle channel, channel {dshHandle = Nothing})
+
+-- | Acquire a live handle through the runner's acquire leg and expose it in
+-- the channel lifecycle.
+openDshChannel :: (Monad m) => DshLegs m h -> SessionId -> m (Either AcpProtocolError (DshChannel h))
+openDshChannel legs sid = do
+  handle <- dshAcquire legs
+  pure (acquireDshHandle handle (DshChannel Nothing sid AcpDone []))
+
+-- | Release a live handle through the runner's release leg, leaving the
+-- visible lifecycle at 'Nothing'. Releasing an already-closed channel is a
+-- no-op.
+closeDshChannel :: (Monad m) => DshLegs m h -> DshChannel h -> m (DshChannel h)
+closeDshChannel legs channel = case releaseDshHandle channel of
+  (Nothing, closed) -> pure closed
+  (Just handle, closed) -> dshRelease legs handle >> pure closed
+
+-- | Pure correlation decision: a response matches only when its id equals the
+-- request id of the active prompt.
+dshResponseMatches :: Int -> Maybe Frame -> Bool
+dshResponseMatches rid (Just (Response i _)) = i == rid
+dshResponseMatches _ _ = False
+
+-- | Pure reverse-RPC dispatch decision: an agent request needs an answer; all
+-- other classified frames do not.
+dshReverseRequest :: Maybe Frame -> Maybe (Int, Text, Json)
+dshReverseRequest (Just (AgentRequest rid method params)) = Just (rid, method, params)
+dshReverseRequest _ = Nothing
+
+dshPromptParams :: SessionId -> Text -> Json
+dshPromptParams sid promptText =
+  JObject
+    [ ("sessionId", JString sid),
+      ( "prompt",
+        JArray (V.fromList [JObject [("type", JString ("text" :: Text)), ("text", JString promptText)]])
+      )
+    ]
+
+-- | Pure commit transition for one act. The supplied time fixes the prompt
+-- deadline; no clock or handle policy is read inside this function.
+dshCommit ::
+  (Monad m) =>
+  DshLegs m h ->
+  Int ->
+  UTCTime ->
+  DshAct ->
+  DshChannel h ->
+  m (Either AcpProtocolError (DshChannel h))
+dshCommit legs micros now act channel = case dshHandle channel of
+  Nothing -> pure (Left AcpNoHandle)
+  Just handle -> case act of
+    Cancel -> do
+      dshSendCancel legs handle (dshSession channel)
+      pure (Right channel)
+    Prompt promptText -> case dshPhase channel of
+      AcpDone -> do
+        rid <- dshSendRequest legs handle "session/prompt" (dshPromptParams (dshSession channel) promptText)
+        dshAfterSend legs
+        let deadline = addUTCTime (fromIntegral micros / 1_000_000) now
+        pure (Right channel {dshPhase = AcpAwaiting rid deadline, dshMessages = []})
+      AcpPoisoned -> pure (Left AcpPromptPoisoned)
+      _ -> pure (Left AcpPromptAlreadyActive)
+
+-- | Pure emit transition for one read event. The runner supplies the current
+-- time and the read leg returns the next raw JSON frame or timeout; frame
+-- classification, request correlation, reverse-RPC dispatch, ordered versus
+-- drained settlement, drain window, timeout poison, and terminal emission are
+-- all decided here.
+dshEmit ::
+  (Monad m) =>
+  DshLegs m h ->
+  AcpSettlement ->
+  UTCTime ->
+  DshChannel h ->
+  m (Either AcpProtocolError (DshChannel h, AcpEmission))
+dshEmit legs settlement now channel = case dshHandle channel of
+  Nothing -> pure (Left AcpNoHandle)
+  Just handle -> case dshPhase channel of
+    AcpDone -> pure (Left AcpEmitAfterSettlement)
+    AcpPoisoned -> pure (Left AcpEmitPoisoned)
+    AcpAwaiting rid deadline
+      | now >= deadline -> pure (Right (settleDshChannel channel Nothing AcpPoisoned))
+      | otherwise -> do
+          mraw <- dshReadFrame legs handle (dshRemaining deadline now)
+          case mraw of
+            Nothing -> pure (Right (settleDshChannel channel Nothing AcpPoisoned))
+            Just raw -> do
+              let frame = classifyFrame raw
+                  updated = channel {dshMessages = raw : dshMessages channel}
+              serviceReverse legs handle frame
+              if dshResponseMatches rid frame
+                then case settlement of
+                  AcpOrdered -> pure (Right (settleDshChannel updated (Just raw) AcpDone))
+                  AcpDrain drainMicros -> do
+                    let deadline' = addUTCTime (fromIntegral drainMicros / 1_000_000) now
+                    pure (Right (updated {dshPhase = AcpDraining raw deadline'}, AcpProtocol raw))
+                else pure (Right (updated, AcpProtocol raw))
+    AcpDraining response deadline
+      | now >= deadline -> pure (Right (settleDshChannel channel (Just response) AcpDone))
+      | otherwise -> do
+          mraw <- dshReadFrame legs handle (dshRemaining deadline now)
+          case mraw of
+            Nothing -> pure (Right (settleDshChannel channel (Just response) AcpDone))
+            Just raw -> do
+              let frame = classifyFrame raw
+                  updated = channel {dshMessages = raw : dshMessages channel}
+              serviceReverse legs handle frame
+              pure (Right (updated {dshPhase = AcpDraining response deadline}, AcpProtocol raw))
+  where
+    serviceReverse effects handle frame = case dshReverseRequest frame of
+      Nothing -> pure ()
+      Just (rid, method, params) -> dshAnswerReverse effects handle rid method params
+
+dshRemaining :: UTCTime -> UTCTime -> Int
+dshRemaining deadline now =
+  max 0 (round (realToFrac (deadline `diffUTCTime` now) * 1e6 :: Double))
+
+settleDshChannel :: DshChannel h -> Maybe Json -> AcpPhase -> (DshChannel h, AcpEmission)
+settleDshChannel channel response phase =
+  ( channel {dshPhase = phase},
+    AcpPromptDone response (reverse (dshMessages channel))
+  )
+
+-- | The decomposed dsh ACP machine. Its first component acquires a visible
+-- handle when the initial channel is closed, then commits the first act; the
+-- body commit and emit legs use the same pure transitions with runner legs.
+-- The supplied post-prompt action is runner-local.
+type DshBody h = (K IO DshAct (DshChannel h), Body (,) (,) (DshChannel h) (DshChannel h) (K IO) DshAct AcpEmission)
+
+dshBody :: DshLegs IO h -> Int -> DshChannel h -> DshBody h
+dshBody legs micros initial =
+  ( K $ \act -> openInitial >>= \channel -> commitChannel (channel, act),
+    Channel (K commitChannel) (K emitChannel)
   )
   where
-    commitAct channel act = case act of
-      Cancel ->
-        acpCancel (dshClient channel) (dshSession channel) >> pure channel
-      Prompt promptText -> do
-        case dshPhase channel of
-          AcpDone -> pure ()
-          AcpPoisoned -> ioError (userError "acp: commit on a timed-out channel")
-          _ -> ioError (userError "acp: prompt committed while another prompt is active")
-        rid <-
-          acpSendRequest
-            (dshClient channel)
-            "session/prompt"
-            ( JObject
-                [ ("sessionId", JString (dshSession channel)),
-                  ( "prompt",
-                    JArray (V.fromList [JObject [("type", JString ("text" :: Text)), ("text", JString promptText)]])
-                  )
-                ]
-            )
-        afterPrompt
-        started <- getCurrentTime
-        pure channel {dshPhase = AcpAwaiting rid started, dshMessages = []}
-
-    emitPrompt channel = case dshPhase channel of
-      AcpDone -> ioError (userError "acp: emit after prompt settlement")
-      AcpPoisoned -> ioError (userError "acp: emit after prompt timeout")
-      AcpAwaiting rid started -> do
-        received <- readWithin micros started channel
-        case received of
-          Nothing -> settle channel Nothing AcpPoisoned
-          Just (raw, frame, updated) -> case frame of
-            Just (Response i _) | i == rid ->
-              case acpProfileSettlement (acpProfile (acpConfig (dshClient channel))) of
-                AcpOrdered -> settle updated (Just raw) AcpDone
-                AcpDrain _ -> do
-                  now <- getCurrentTime
-                  protocol raw updated {dshPhase = AcpDraining raw now}
-            _ -> protocol raw updated
-      AcpDraining response started -> do
-        received <- readWithin drainMicros started channel
-        case received of
-          Nothing -> settle channel (Just response) AcpDone
-          Just (raw, _, updated) -> protocol raw updated
-      where
-        drainMicros = case acpProfileSettlement (acpProfile (acpConfig (dshClient channel))) of
-          AcpOrdered -> 0
-          AcpDrain micros' -> micros'
-
-    readWithin budget started channel = do
-      left <- budgetLeft budget started
-      if left <= 0
-        then pure Nothing
-        else do
-          received <- acpReadClassified (dshClient channel) left
-          pure (fmap (record channel) received)
-
-    record channel (raw, frame) =
-      (raw, frame, channel {dshMessages = raw : dshMessages channel})
-
-    protocol raw channel = pure (channel, AcpProtocol raw)
-
-    settle channel response phase =
-      pure
-        ( channel {dshPhase = phase},
-          AcpPromptDone response (reverse (dshMessages channel))
-        )
+    openInitial = case dshHandle initial of
+      Just _ -> pure initial
+      Nothing -> do
+        opened <- openDshChannel legs (dshSession initial)
+        either (ioError . userError . T.unpack . renderAcpProtocolError) pure opened
+    commitChannel (channel, act) = do
+      now <- dshClock legs
+      result <- dshCommit legs micros now act channel
+      either (ioError . userError . T.unpack . renderAcpProtocolError) pure result
+    emitChannel channel = do
+      now <- dshClock legs
+      result <- dshEmit legs (dshSettlement legs) now channel
+      either (ioError . userError . T.unpack . renderAcpProtocolError) pure result
 
 budgetLeft :: Int -> UTCTime -> IO Int
 budgetLeft micros started = do
@@ -969,12 +1181,15 @@ acpPromptWithResponse = acpPromptWithResponseOnSend (pure ())
 -- cancellation installation ordered after prompt submission.
 acpPromptWithResponseOnSend :: IO () -> AcpClient -> Int -> SessionId -> Text -> IO (Maybe Json, PromptResult)
 acpPromptWithResponseOnSend onSend client micros sid promptText = do
-  let (initialise, Channel _ emitBody) = dshBody (pure (DshChannel client sid AcpDone [])) micros onSend
+  let legs = dshPromptLegs client sid onSend
+      (initialise, Channel _ emitBody) = dshBody legs micros (DshChannel Nothing sid AcpDone [])
   channel <- runK initialise (Prompt promptText)
-  collect emitBody channel
+  (finalChannel, response, messages) <- collect emitBody channel
+  _ <- closeDshChannel legs finalChannel
+  pure (response, promptResult response messages)
   where
     collect emitBody channel = do
       (next, emission) <- runK emitBody channel
       case emission of
         AcpProtocol _ -> collect emitBody next
-        AcpPromptDone response messages -> pure (response, promptResult response messages)
+        AcpPromptDone response messages -> pure (next, response, messages)

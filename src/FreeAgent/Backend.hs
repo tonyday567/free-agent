@@ -70,7 +70,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
-import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpSelection (..), AcpSessionInfo (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpApplySelection, acpCancel, acpCloseSession, acpConfigOptionsFromResponse, acpInitialize, acpNewSessionInfo, acpResumeSession, classifyFrame, closeAcp, defaultAcpConfig, dshAcpProfile, dshBody, emptyAcpSelection, frameUpdate, jsonToInt, openAcp, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult)
+import FreeAgent.Backend.Acp (AcpClient, AcpConfig (..), AcpConfigOption (..), AcpEmission (..), AcpPhase (..), AcpProfile (..), AcpSelection (..), AcpSessionInfo (..), DshAct (..), DshChannel (..), Frame (..), SessionId, Update (..), acpApplySelection, acpCancel, acpCloseSession, acpConfigOptionsFromResponse, acpInitialize, acpNewSessionInfo, acpResumeSession, classifyFrame, closeAcp, closeDshChannel, defaultAcpConfig, dshAcpProfile, dshBody, dshPromptLegs, emptyAcpSelection, frameUpdate, jsonToInt, openAcp, prMessages, prReply, prStopReason, prThoughts, prUpdates, promptResult)
 import FreeAgent.Backend.Cli (Cli (..), StderrPolicy (..), cliCeiling, cliDetached, cliExhausted, cliInterrupted, cliScrub, cliStale, dshCli, hermesCli, kimiCli)
 import FreeAgent.Backend.Gateway (GatewayClient (..), GatewayConfig (..), openGateway, parseSseFrame)
 import FreeAgent.Backend.StdPorts (frameAgent, sseMarks)
@@ -952,7 +952,8 @@ runAcp micros systemPrompt client sid cancellable cardState state turn request =
               writeIORef (activeCancel turn) cancelPrompt
               cancelledNow <- readIORef (activeCancelled turn)
               when cancelledNow cancelPrompt
-          (initialise, Channel _ emitFrame) = dshBody (pure (DshChannel client sid AcpDone [])) micros installCancel
+          legs = dshPromptLegs client sid installCancel
+          (initialise, Channel _ emitFrame) = dshBody legs micros (DshChannel Nothing sid AcpDone [])
           drive channel = do
             (next, emission) <- runK emitFrame channel
             case emission of
@@ -960,6 +961,7 @@ runAcp micros systemPrompt client sid cancellable cardState state turn request =
                 when cancellable (forM_ (frameUpdate raw) (emitAcpUpdate state))
                 drive next
               AcpPromptDone response messages -> do
+                _ <- closeDshChannel legs next
                 let collected = promptResult response messages
                 unless cancellable $ do
                   emitText state ReplyOutput (prReply collected)
