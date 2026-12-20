@@ -1,28 +1,61 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
 
 -- | The red stop button: stop every live seat under a bus root, cancel its
 -- in-flight batch, and leave a marker that blocks relaunch until cleared.
+--
+-- Pure 'StopPlan'/'StopTransition' transitions own candidates, in-flight ids,
+-- cancelled evidence, cursor/transaction advances and retirement. The stop
+-- lifecycle is explicit in 'StopState'/'StopPhase'; named 'StopLegs' supply
+-- only marker, clock, probe, signal, log/commit, state-update and timeout
+-- effects. Production uses 'ioStopLegs' and scripted witnesses substitute legs
+-- without rewriting callers.
 module FreeAgent.Cli.Stop
   ( StopReport (..),
     stopMarkerPath,
     stopBus,
+    stopMarkedBus,
     resumeBus,
+    StopPlan (..),
+    StopTransition (..),
+    StopPhase (..),
+    StopState (..),
+    StopSignal (..),
+    StopLegs (..),
+    ioStopLegs,
+    stopMarkerText,
+    stopMarkStopWith,
+    stopMarkedWith,
+    planStop,
+    stopInFlightIds,
+    stopEffectiveSeats,
+    planStopTransition,
+    applyStopTransition,
+    stopSignalTargets,
+    negatePid,
+    stopBegin,
+    stopRecordProbes,
+    stopMarkTerminated,
+    stopRecordTransition,
+    stopRecordEvidence,
+    stopMarkSaved,
   )
 where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
-import Circuit.Post (OPost (..), Post (..), node)
+import Circuit.Post (OPost (..), Post (..), from, node, to)
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, try)
-import Control.Monad (foldM, forM_)
+import Control.Monad (mapM_)
+import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time.Clock (getCurrentTime)
-import FreeAgent.Bus (stamperPosts)
+import Data.Time.Clock (UTCTime, getCurrentTime)
+import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, stamperPosts)
 import FreeAgent.Bus.Log (commitPost, loadLog)
 import FreeAgent.Bus.State
   ( BusState (..),
@@ -38,7 +71,7 @@ import Numeric.Natural (Natural)
 import System.Directory (doesFileExist, makeAbsolute, removeFile)
 import System.FilePath ((</>))
 import System.IO.Error (isDoesNotExistError, isPermissionError)
-import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
+import System.Posix.Signals (Signal, nullSignal, sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CPid)
 import System.Timeout (timeout)
 
@@ -52,6 +85,236 @@ data StopReport = StopReport
 stopMarkerPath :: FilePath -> FilePath
 stopMarkerPath root = root </> "stopped"
 
+-- | Pure candidate and probe selection from the unlocked state snapshot.
+data StopPlan = StopPlan
+  { stopCandidates :: [Text],
+    stopProbeSeats :: [Text]
+  }
+  deriving (Eq, Show)
+
+-- | Pure evidence/cursor/retirement plan. 'stopCancelEvidence' pairs each
+-- cancelled seat with the evidence row to append; 'stopNextCursors' only
+-- contains seats with a non-empty in-flight batch.
+data StopTransition = StopTransition
+  { stopStoppedSeats :: [Text],
+    stopInFlights :: Map Text [Natural],
+    stopCancelEvidence :: [(Text, OBusPost)],
+    stopNextCursors :: Map Text Natural,
+    stopRetireSeats :: [Text]
+  }
+  deriving (Eq, Show)
+
+data StopPhase
+  = StopSelected
+  | StopProbed
+  | StopTerminated
+  | StopEvidenceCommitted
+  | StopStateSaved
+  deriving (Eq, Show)
+
+-- | Explicit stop lifecycle state threaded by the runner and pure witnesses.
+data StopState = StopState
+  { stopPhase :: StopPhase,
+    stopTarget :: Maybe Text,
+    stopBusState :: BusState,
+    stopPlan :: StopPlan,
+    stopProbes :: Map Text (Maybe Heartbeat),
+    stopTransitionPlan :: Maybe StopTransition,
+    stopEvidenceIds :: [Natural]
+  }
+  deriving (Eq, Show)
+
+data StopSignal = StopTERM | StopKILL
+  deriving (Eq, Show)
+
+-- | Named effect legs for stop/heartbeat operations.
+data StopLegs m = StopLegs
+  { stopClock :: m UTCTime,
+    stopWriteMarker :: FilePath -> Text -> m (Either Text ()),
+    stopReadStateNoLock :: FilePath -> m (Either Text BusState),
+    stopProbe :: BusState -> Text -> m (Maybe Heartbeat),
+    stopDelay :: Int -> m (),
+    stopSendSignal :: StopSignal -> CPid -> m (),
+    stopPidAlive :: CPid -> m Bool,
+    stopLoadLog :: FilePath -> m (Stamper UTCTime),
+    stopCommit :: FilePath -> Stamper UTCTime -> OBusPost -> m (Stamper UTCTime, BPost'),
+    stopUpdateState :: FilePath -> (BusState -> BusState) -> m (Either Text ()),
+    stopTimeout :: forall a. Int -> m a -> m (Maybe a)
+  }
+
+ioStopLegs :: StopLegs IO
+ioStopLegs =
+  StopLegs
+    { stopClock = getCurrentTime,
+      stopWriteMarker = \path content -> do
+        result <- try @IOException (TIO.writeFile path content)
+        pure $ case result of
+          Left err -> Left ("could not write " <> T.pack path <> ": " <> T.pack (show err))
+          Right () -> Right (),
+      stopReadStateNoLock = readStateNoLock,
+      stopProbe = readHeartbeat,
+      stopDelay = threadDelay,
+      stopSendSignal = \sig pid -> do
+        _ <- try @IOException (signalProcess (signalCode sig) pid)
+        pure (),
+      stopPidAlive = pidAlive,
+      stopLoadLog = loadLog,
+      stopCommit = \root state open -> runK (step (commitPost root)) (state, open),
+      stopUpdateState = modifyBusState,
+      stopTimeout = timeout
+    }
+
+-- ---------------------------------------------------------------------------
+-- Pure stop planning and transitions
+-- ---------------------------------------------------------------------------
+
+planStop :: Maybe Text -> BusState -> StopPlan
+planStop target bus =
+  let candidates = case target of
+        Just name -> [name]
+        Nothing -> Map.keys (busPids bus)
+      probes =
+        [ name
+        | name <- candidates,
+          not (readRetirement bus name),
+          Map.member name (busPids bus)
+        ]
+   in StopPlan candidates probes
+
+stopInFlightIds :: BusState -> [BusPost] -> Text -> [Natural]
+stopInFlightIds bus posts name =
+  [ node p
+  | p <- posts,
+    node p >= cursor,
+    name `notElem` from p,
+    any (`elem` Set.toList subscriptions) (to p)
+  ]
+  where
+    cursor = readCursorAll bus name
+    subscriptions = Map.findWithDefault (Set.singleton name) name (busAgents bus)
+
+stopEffectiveSeats :: BusState -> StopPlan -> Map Text (Maybe Heartbeat) -> [Text]
+stopEffectiveSeats bus plan probes =
+  [ name
+  | name <- stopCandidates plan,
+    not (readRetirement bus name),
+    case Map.lookup name probes of
+      Just (Just hb) | heartbeatAlive hb == Just True -> True
+      _ -> False
+  ]
+
+planStopTransition :: BusState -> [Text] -> [BusPost] -> StopTransition
+planStopTransition bus stopped posts =
+  StopTransition
+    { stopStoppedSeats = stopped,
+      stopInFlights = inFlights,
+      stopCancelEvidence = evidence,
+      stopNextCursors = nextCursors,
+      stopRetireSeats = stopped
+    }
+  where
+    inFlights = Map.fromList [(name, stopInFlightIds bus posts name) | name <- stopped]
+    evidence =
+      [ (name, OPost [name] ["cancelled"] (dedupe ids) "")
+      | name <- stopped,
+        let ids = Map.findWithDefault [] name inFlights,
+        not (null ids)
+      ]
+    nextCursors =
+      Map.fromList
+        [ (name, maximum ids + 1)
+        | (name, ids) <- Map.toList inFlights,
+          not (null ids)
+        ]
+
+applyStopTransition :: BusState -> StopTransition -> BusState
+applyStopTransition bus transition = foldr step bus (stopRetireSeats transition)
+  where
+    step name state =
+      writeRetirement name $
+        case Map.lookup name (stopNextCursors transition) of
+          Nothing -> state
+          Just cursor -> writeTransaction name cursor (writeCursor name cursor state)
+
+stopSignalTargets :: CPid -> [CPid]
+stopSignalTargets pid = [negatePid pid, pid]
+
+negatePid :: CPid -> CPid
+negatePid pid = fromIntegral (negate (fromIntegral pid :: Integer))
+
+-- ---------------------------------------------------------------------------
+-- Explicit stop lifecycle transitions
+-- ---------------------------------------------------------------------------
+
+stopBegin :: Maybe Text -> BusState -> StopState
+stopBegin target bus =
+  StopState
+    { stopPhase = StopSelected,
+      stopTarget = target,
+      stopBusState = bus,
+      stopPlan = planStop target bus,
+      stopProbes = Map.empty,
+      stopTransitionPlan = Nothing,
+      stopEvidenceIds = []
+    }
+
+stopRecordProbes :: Map Text (Maybe Heartbeat) -> StopState -> StopState
+stopRecordProbes probes state =
+  state {stopPhase = StopProbed, stopProbes = probes}
+
+stopMarkTerminated :: StopState -> StopState
+stopMarkTerminated state = state {stopPhase = StopTerminated}
+
+stopRecordTransition :: StopTransition -> StopState -> StopState
+stopRecordTransition transition state = state {stopTransitionPlan = Just transition}
+
+stopRecordEvidence :: [Natural] -> StopState -> StopState
+stopRecordEvidence ids state =
+  state {stopPhase = StopEvidenceCommitted, stopEvidenceIds = ids}
+
+stopMarkSaved :: StopState -> StopState
+stopMarkSaved state = state {stopPhase = StopStateSaved}
+
+-- ---------------------------------------------------------------------------
+-- Generic runners over the stop legs
+-- ---------------------------------------------------------------------------
+
+stopMarkerText :: UTCTime -> Text
+stopMarkerText now = "stopped at " <> T.pack (show now) <> "\n"
+
+stopMarkStopWith :: (Monad m) => StopLegs m -> FilePath -> m (Either Text ())
+stopMarkStopWith legs root = do
+  now <- stopClock legs
+  stopWriteMarker legs (stopMarkerPath root) (stopMarkerText now)
+
+probeStopSeats :: (Monad m) => StopLegs m -> BusState -> [Text] -> m (Map Text (Maybe Heartbeat))
+probeStopSeats legs bus names =
+  Map.fromList <$> traverse (\name -> (,) name <$> stopProbe legs bus name) names
+
+terminateSeatWith :: (Monad m) => StopLegs m -> BusState -> Text -> m ()
+terminateSeatWith legs bus name = case Map.lookup name (busPids bus) of
+  Nothing -> pure ()
+  Just pid -> do
+    signal StopTERM pid
+    stopDelay legs 200_000
+    alive <- stopPidAlive legs pid
+    if alive then signal StopKILL pid else pure ()
+  where
+    signal kind pid = mapM_ (stopSendSignal legs kind) (stopSignalTargets pid)
+
+commitStopEvidence ::
+  (Monad m) =>
+  StopLegs m ->
+  FilePath ->
+  Stamper UTCTime ->
+  [(Text, OBusPost)] ->
+  m (Stamper UTCTime, [Natural])
+commitStopEvidence _ _ logState [] = pure (logState, [])
+commitStopEvidence legs root logState ((_, open) : rest) = do
+  (next, stored) <- stopCommit legs root logState open
+  (final, ids) <- commitStopEvidence legs root next rest
+  pure (final, node (snd stored) : ids)
+
 -- | Write the marker, terminate the selected seats and their process groups
 -- (TERM then KILL), publish a cancelled event for each in-flight batch, advance
 -- the stopped seats past it, and retire them. The initial state read takes no
@@ -59,71 +322,44 @@ stopMarkerPath root = root </> "stopped"
 stopBus :: FilePath -> Maybe Text -> IO (Either Text StopReport)
 stopBus root mname = do
   rootAbs <- makeAbsolute root
-  now <- getCurrentTime
-  marked <- try @IOException $ TIO.writeFile (stopMarkerPath rootAbs) ("stopped at " <> T.pack (show now) <> "\n")
+  marked <- stopMarkStopWith ioStopLegs rootAbs
   case marked of
-    Left err -> pure (Left ("could not write " <> T.pack (stopMarkerPath rootAbs) <> ": " <> T.pack (show err)))
+    Left why -> pure (Left why)
     Right () -> stopMarkedBus rootAbs mname
 
 stopMarkedBus :: FilePath -> Maybe Text -> IO (Either Text StopReport)
-stopMarkedBus rootAbs mname = do
-  busResult <- readStateNoLock rootAbs
+stopMarkedBus rootAbs mname = stopMarkedWith ioStopLegs rootAbs mname
+
+stopMarkedWith :: (Monad m) => StopLegs m -> FilePath -> Maybe Text -> m (Either Text StopReport)
+stopMarkedWith legs root mname = do
+  busResult <- stopReadStateNoLock legs root
   case busResult of
     Left why -> pure (Left why)
     Right bus -> do
-      let candidates = case mname of
-            Just n -> [n]
-            Nothing -> Map.keys (busPids bus)
-      stopped <- liveSeats bus candidates
-      forM_ stopped (terminateSeat bus)
-      committed <- loadLog rootAbs
+      let state0 = stopBegin mname bus
+      probes <- probeStopSeats legs bus (stopProbeSeats (stopPlan state0))
+      let state1 = stopRecordProbes probes state0
+          stopped = stopEffectiveSeats bus (stopPlan state1) probes
+      mapM_ (terminateSeatWith legs bus) stopped
+      let state2 = stopMarkTerminated state1
+      committed <- stopLoadLog legs root
       let posts = map snd (stamperPosts committed)
-          inFlights name =
-            let cursor = readCursorAll bus name
-                subscriptions = Map.findWithDefault (Set.singleton name) name (busAgents bus)
-             in [ node p
-                | p <- posts,
-                  node p >= cursor,
-                  name `notElem` from p,
-                  any (`elem` Set.toList subscriptions) (to p)
-                ]
-          nextCursor name = case inFlights name of
-            [] -> readCursorAll bus name
-            ids -> maximum ids + 1
-      (_, evidenceIds) <-
-        foldM
-          ( \(logState, ids) name ->
-              case inFlights name of
-                [] -> pure (logState, ids)
-                inFlight -> do
-                  let open = OPost [name] ["cancelled"] (dedupe inFlight) ""
-                  (nextLog, stored) <- runK (step (commitPost rootAbs)) (logState, open)
-                  pure (nextLog, ids <> [node (snd stored)])
-          )
-          (committed, [])
-          stopped
-      let update busState =
-            foldr
-              ( \name ->
-                  writeRetirement name
-                    . ( if null (inFlights name)
-                          then id
-                          else writeTransaction name (nextCursor name) . writeCursor name (nextCursor name)
-                      )
-              )
-              busState
-              stopped
-      saved <- timeout 5_000_000 (modifyBusState rootAbs update)
+          transition = planStopTransition bus stopped posts
+          state3 = stopRecordTransition transition state2
+      (_, evidenceIds) <- commitStopEvidence legs root committed (stopCancelEvidence transition)
+      let state4 = stopRecordEvidence evidenceIds state3
+      saved <- stopTimeout legs 5_000_000 (stopUpdateState legs root (\current -> applyStopTransition current transition))
       pure $ case saved of
         Nothing -> Left "stop: seats killed and marker written, but state update timed out on the state lock"
         Just (Left why) -> Left ("stop: seats killed and marker written, but state update failed: " <> why)
         Just (Right ()) ->
-          Right
-            StopReport
-              { stoppedSeats = stopped,
-                cancelledPosts = evidenceIds,
-                stopMarker = stopMarkerPath rootAbs
-              }
+          let state5 = stopMarkSaved state4
+           in Right
+                StopReport
+                  { stoppedSeats = stopStoppedSeats transition,
+                    cancelledPosts = stopEvidenceIds state5,
+                    stopMarker = stopMarkerPath root
+                  }
 
 -- | Clear the stop marker. A later explicit launch resumes the bus.
 resumeBus :: FilePath -> IO (Either Text ())
@@ -154,44 +390,9 @@ readStateNoLock root = do
         Left err -> Left ("could not read " <> T.pack path <> ": " <> T.pack (show err))
         Right raw -> decodeBusState raw
 
-liveSeats :: BusState -> [Text] -> IO [Text]
-liveSeats bus names = do
-  checks <- traverse isLive names
-  pure [name | (name, True) <- zip names checks]
-  where
-    isLive name
-      | readRetirement bus name = pure False
-      | otherwise = do
-          heartbeat <- readHeartbeat bus name
-          pure $ case heartbeat of
-            Just hb | heartbeatAlive hb == Just True -> True
-            _ -> False
-
-terminateSeat :: BusState -> Text -> IO ()
-terminateSeat bus name = case Map.lookup name (busPids bus) of
-  Nothing -> pure ()
-  Just pid -> do
-    sendTERM pid
-    threadDelay 200_000
-    alive <- pidAlive pid
-    whenTrue alive (sendKILL pid)
-  where
-    whenTrue flag action = if flag then action else pure ()
-
-sendTERM :: CPid -> IO ()
-sendTERM pid = do
-  _ <- try @IOException (signalProcess sigTERM (negatePid pid))
-  _ <- try @IOException (signalProcess sigTERM pid)
-  pure ()
-
-sendKILL :: CPid -> IO ()
-sendKILL pid = do
-  _ <- try @IOException (signalProcess sigKILL (negatePid pid))
-  _ <- try @IOException (signalProcess sigKILL pid)
-  pure ()
-
-negatePid :: CPid -> CPid
-negatePid pid = fromIntegral (negate (fromIntegral pid :: Integer))
+signalCode :: StopSignal -> Signal
+signalCode StopTERM = sigTERM
+signalCode StopKILL = sigKILL
 
 pidAlive :: CPid -> IO Bool
 pidAlive pid = do

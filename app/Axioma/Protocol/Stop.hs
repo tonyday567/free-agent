@@ -15,17 +15,20 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (forConcurrently)
 import Control.Exception (IOException, try)
 import Control.Monad (when)
+import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Data.Time (UTCTime)
+import Data.Time (UTCTime (..))
+import Data.Time.Calendar (fromGregorian)
 import FreeAgent.Backend (commandBackend)
-import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, stamperPosts)
+import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, commitStamper, fromCommitted, stamperPosts)
 import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
 import FreeAgent.Bus.State (BusState (..), acquireSeat, defaultBusState, loadBusState, readCursorAll, readTransaction, releaseSeat, saveBusState)
-import FreeAgent.Cli.Stop (StopReport (..), resumeBus, stopBus, stopMarkerPath)
-import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
+import FreeAgent.Cli.Stop
+import FreeAgent.Protocol.Heartbeat
 import FreeAgent.Protocol.Runtime (AfterTurn (..), RuntimeAgents (..), RuntimeError (..), Seat (..), runSeat)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
@@ -34,6 +37,347 @@ import System.Posix.Types (CPid)
 import System.Process (ProcessHandle, createProcess, proc, terminateProcess, waitForProcess)
 import System.Process qualified as Process
 import System.Timeout (timeout)
+
+newtype Script s a = Script {runScript :: s -> (a, s)}
+
+instance Functor (Script s) where
+  fmap f (Script g) = Script $ \s -> let (a, s') = g s in (f a, s')
+
+instance Applicative (Script s) where
+  pure a = Script $ \s -> (a, s)
+  Script f <*> Script x =
+    Script $ \s ->
+      let (g, s1) = f s
+          (a, s2) = x s1
+       in (g a, s2)
+
+instance Monad (Script s) where
+  Script x >>= f =
+    Script $ \s ->
+      let (a, s1) = x s
+       in runScript (f a) s1
+
+scriptModify :: (s -> s) -> Script s ()
+scriptModify f = Script $ \s -> ((), f s)
+
+fixedStopClock :: UTCTime
+fixedStopClock = UTCTime (fromGregorian 2026 12 20) 0
+
+stopTestPosts :: [BusPost]
+stopTestPosts =
+  [ Post ["probe"] ["active"] 0 [] "in-flight",
+    Post ["other"] ["other"] 1 [] "peer",
+    Post ["active"] ["active"] 2 [] "self"
+  ]
+
+stopTestBus :: BusState
+stopTestBus =
+  defaultBusState
+    { busPids =
+        Map.fromList
+          [ ("active", 1001 :: CPid),
+            ("dead", 1004 :: CPid),
+            ("idle", 1002 :: CPid),
+            ("retired", 1003 :: CPid),
+            ("zombie", 1005 :: CPid)
+          ],
+      busCursors = Map.fromList [("active", 0), ("dead", 0), ("idle", 0), ("retired", 0), ("zombie", 0)],
+      busRetirements = Set.singleton "retired"
+    }
+
+stopTestHeartbeats :: Map Text (Maybe Heartbeat)
+stopTestHeartbeats =
+  Map.fromList
+    [ ("active", Just (Heartbeat 1001 (Just True))),
+      ("dead", Just (Heartbeat 1004 (Just False))),
+      ("idle", Just (Heartbeat 1002 (Just True))),
+      ("retired", Just (Heartbeat 1003 (Just True))),
+      ("zombie", Just (Heartbeat 1005 (Just False)))
+    ]
+
+data StopTestWorld = StopTestWorld
+  { swBus :: BusState,
+    swMarkerText :: Maybe Text,
+    swMarkerFail :: Maybe Text,
+    swHeartbeats :: Map Text (Maybe Heartbeat),
+    swAliveAfterTerm :: Map CPid Bool,
+    swLog :: Stamper UTCTime,
+    swCommitted :: [BPost'],
+    swOps :: [String],
+    swSignals :: [(StopSignal, CPid)],
+    swDelays :: [Int],
+    swTimeout :: Bool,
+    swUpdateFail :: Maybe Text,
+    swUpdatedBus :: Maybe BusState
+  }
+
+stopTestLegs :: StopLegs (Script StopTestWorld)
+stopTestLegs =
+  StopLegs
+    { stopClock = Script $ \w -> (fixedStopClock, w),
+      stopWriteMarker = \path content -> Script $ \w ->
+        case swMarkerFail w of
+          Just err -> (Left err, w {swOps = ("markerFail:" <> path) : swOps w})
+          Nothing -> (Right (), w {swMarkerText = Just content, swOps = ("marker:" <> path) : swOps w}),
+      stopReadStateNoLock = \_root -> Script $ \w -> (Right (swBus w), w {swOps = "readStateNoLock" : swOps w}),
+      stopProbe = \_bus name ->
+        Script $ \w ->
+          (Map.findWithDefault Nothing name (swHeartbeats w), w {swOps = ("probe:" <> T.unpack name) : swOps w}),
+      stopDelay = \micros ->
+        scriptModify $ \w ->
+          w
+            { swDelays = micros : swDelays w,
+              swOps = ("delay:" <> show micros) : swOps w
+            },
+      stopSendSignal = \sig pid ->
+        scriptModify $ \w ->
+          w
+            { swSignals = (sig, pid) : swSignals w,
+              swOps = ("signal:" <> show sig <> ":" <> show pid) : swOps w
+            },
+      stopPidAlive = \pid ->
+        Script $ \w ->
+          (Map.findWithDefault False pid (swAliveAfterTerm w), w {swOps = ("alive:" <> show pid) : swOps w}),
+      stopLoadLog = \_root -> Script $ \w -> (swLog w, w {swOps = "loadLog" : swOps w}),
+      stopCommit = \_root st open -> Script $ \w ->
+        case commitStamper fixedStopClock (st, open) of
+          Right (next, stored) ->
+            ( (next, stored),
+              w
+                { swCommitted = stored : swCommitted w,
+                  swOps = "commit" : swOps w
+                }
+            )
+          Left _ -> ((st, (fixedStopClock, Post [] [] 0 [] "invalid")), w),
+      stopUpdateState = \_root transition -> Script $ \w ->
+        case swUpdateFail w of
+          Just err -> (Left err, w {swOps = "updateFail" : swOps w})
+          Nothing ->
+            let next = transition (swBus w)
+             in ( Right (),
+                  w
+                    { swBus = next,
+                      swUpdatedBus = Just next,
+                      swOps = "updateState" : swOps w
+                    }
+                ),
+      stopTimeout = \_micros action -> Script $ \w ->
+        if swTimeout w
+          then (Nothing, w {swOps = "timeout" : swOps w})
+          else
+            let (a, w') = runScript action w
+             in (Just a, w')
+    }
+
+stopPlanWitness :: (BusState -> StopPlan -> Map Text (Maybe Heartbeat) -> [Text]) -> Bool
+stopPlanWitness effective =
+  let plan = planStop Nothing stopTestBus
+      targeted = planStop (Just "active") stopTestBus
+      stopped = effective stopTestBus plan stopTestHeartbeats
+   in stopCandidates plan == ["active", "dead", "idle", "retired", "zombie"]
+        && stopProbeSeats plan == ["active", "dead", "idle", "zombie"]
+        && stopCandidates targeted == ["active"]
+        && stopProbeSeats targeted == ["active"]
+        && stopped == ["active", "idle"]
+        && "retired" `notElem` stopped
+
+mutantRetireLiveSeat :: BusState -> StopPlan -> Map Text (Maybe Heartbeat) -> [Text]
+mutantRetireLiveSeat _ plan probes =
+  [ name
+  | name <- stopCandidates plan,
+    case Map.lookup name probes of
+      Just (Just hb) | heartbeatAlive hb == Just True -> True
+      _ -> False
+  ]
+
+stopTransitionWitness :: (BusState -> [Text] -> [BusPost] -> StopTransition) -> Bool
+stopTransitionWitness planTransition =
+  let stopped = ["active", "idle"]
+      transition = planTransition stopTestBus stopped stopTestPosts
+      advanced = Map.keysSet (stopNextCursors transition)
+      evidenced = Set.fromList (map fst (stopCancelEvidence transition))
+   in stopStoppedSeats transition == stopped
+        && stopInFlights transition == Map.fromList [("active", [0]), ("idle", [])]
+        && stopCancelEvidence transition == [("active", OPost ["active"] ["cancelled"] [0] "")]
+        && stopNextCursors transition == Map.fromList [("active", 1)]
+        && stopRetireSeats transition == stopped
+        && advanced == evidenced
+
+mutantMissInFlight :: BusState -> [Text] -> [BusPost] -> StopTransition
+mutantMissInFlight bus stopped _posts = planStopTransition bus stopped []
+
+mutantAdvanceCursorWithoutEvidence :: BusState -> [Text] -> [BusPost] -> StopTransition
+mutantAdvanceCursorWithoutEvidence bus stopped posts =
+  let transition = planStopTransition bus stopped posts
+   in transition {stopCancelEvidence = []}
+
+stopApplyWitness :: (BusState -> StopTransition -> BusState) -> Bool
+stopApplyWitness apply =
+  let transition = planStopTransition stopTestBus ["active", "idle"] stopTestPosts
+      bus = apply stopTestBus transition
+   in readCursorAll bus "active" == 1
+        && readTransaction bus "active" == Just 1
+        && readCursorAll bus "idle" == 0
+        && readTransaction bus "idle" == Nothing
+        && Set.member "active" (busRetirements bus)
+        && Set.member "idle" (busRetirements bus)
+        && Set.member "retired" (busRetirements bus)
+        && not (Set.member "dead" (busRetirements bus))
+        && Map.lookup "active" (busPids bus) == Just 1001
+
+stopSignalWitness :: (CPid -> [CPid]) -> Bool
+stopSignalWitness targets =
+  let pid = 4242 :: CPid
+      got = targets pid
+   in got == [negatePid pid, pid]
+        && negatePid pid < 0
+        && negatePid pid /= pid
+
+mutantWrongProcessGroup :: CPid -> [CPid]
+mutantWrongProcessGroup pid = [pid]
+
+stopLifecycleWitness :: Bool
+stopLifecycleWitness =
+  let state0 = stopBegin Nothing stopTestBus
+      state1 = stopRecordProbes stopTestHeartbeats state0
+      stopped = stopEffectiveSeats stopTestBus (stopPlan state1) (stopProbes state1)
+      state2 = stopMarkTerminated state1
+      transition = planStopTransition stopTestBus stopped stopTestPosts
+      state3 = stopRecordTransition transition state2
+      state4 = stopRecordEvidence [3] state3
+      state5 = stopMarkSaved state4
+   in stopPhase state0 == StopSelected
+        && stopPhase state1 == StopProbed
+        && stopPhase state2 == StopTerminated
+        && stopPhase state4 == StopEvidenceCommitted
+        && stopPhase state5 == StopStateSaved
+        && stopTransitionPlan state5 == Just transition
+        && stopEvidenceIds state5 == [3]
+
+stopScriptedWitness :: Bool
+stopScriptedWitness =
+  case fromCommitted [(fixedStopClock, p) | p <- stopTestPosts] of
+    Left _ -> False
+    Right stamper ->
+      let world =
+            StopTestWorld
+              { swBus = stopTestBus,
+                swMarkerText = Nothing,
+                swMarkerFail = Nothing,
+                swHeartbeats = stopTestHeartbeats,
+                swAliveAfterTerm = Map.fromList [(1001, False), (1002, True)],
+                swLog = stamper,
+                swCommitted = [],
+                swOps = [],
+                swSignals = [],
+                swDelays = [],
+                swTimeout = False,
+                swUpdateFail = Nothing,
+                swUpdatedBus = Nothing
+              }
+          (result, final) = runScript (stopMarkedWith stopTestLegs "/script-stop" Nothing) world
+          ops = reverse (swOps final)
+          signals = reverse (swSignals final)
+          expectedSignals =
+            [ (StopTERM, negatePid 1001),
+              (StopTERM, 1001),
+              (StopTERM, negatePid 1002),
+              (StopTERM, 1002),
+              (StopKILL, negatePid 1002),
+              (StopKILL, 1002)
+            ]
+          evidenceOk = case swCommitted final of
+            [stored] ->
+              node (snd stored) == 3
+                && from (snd stored) == ["active"]
+                && to (snd stored) == ["cancelled"]
+                && edge (snd stored) == [0]
+            _ -> False
+          reportOk = case result of
+            Right report ->
+              stoppedSeats report == ["active", "idle"]
+                && cancelledPosts report == [3]
+                && stopMarker report == stopMarkerPath "/script-stop"
+            Left _ -> False
+          stateOk = case swUpdatedBus final of
+            Nothing -> False
+            Just bus ->
+              readCursorAll bus "active" == 1
+                && readTransaction bus "active" == Just 1
+                && readCursorAll bus "idle" == 0
+                && readTransaction bus "idle" == Nothing
+                && Set.member "active" (busRetirements bus)
+                && Set.member "idle" (busRetirements bus)
+                && not (Set.member "dead" (busRetirements bus))
+                && not (Set.member "zombie" (busRetirements bus))
+       in reportOk
+            && evidenceOk
+            && stateOk
+            && signals == expectedSignals
+            && reverse (swDelays final) == [200_000, 200_000]
+            && "probe:retired" `notElem` ops
+            && "probe:active" `elem` ops
+            && "probe:dead" `elem` ops
+            && "loadLog" `elem` ops
+            && "updateState" `elem` ops
+            && not (swTimeout final)
+
+stopScriptedTimeoutWitness :: Bool
+stopScriptedTimeoutWitness =
+  case fromCommitted [(fixedStopClock, p) | p <- stopTestPosts] of
+    Left _ -> False
+    Right stamper ->
+      let world =
+            StopTestWorld
+              { swBus = stopTestBus,
+                swMarkerText = Nothing,
+                swMarkerFail = Nothing,
+                swHeartbeats = stopTestHeartbeats,
+                swAliveAfterTerm = Map.fromList [(1001, False), (1002, False)],
+                swLog = stamper,
+                swCommitted = [],
+                swOps = [],
+                swSignals = [],
+                swDelays = [],
+                swTimeout = True,
+                swUpdateFail = Nothing,
+                swUpdatedBus = Nothing
+              }
+          (result, final) = runScript (stopMarkedWith stopTestLegs "/script-stop" Nothing) world
+       in case result of
+            Left why ->
+              why == "stop: seats killed and marker written, but state update timed out on the state lock"
+                && swUpdatedBus final == Nothing
+                && "timeout" `elem` swOps final
+            Right _ -> False
+
+stopScriptedMarkerWitness :: Bool
+stopScriptedMarkerWitness =
+  case fromCommitted [(fixedStopClock, p) | p <- stopTestPosts] of
+    Left _ -> False
+    Right stamper ->
+      let baseWorld =
+            StopTestWorld
+              { swBus = stopTestBus,
+                swMarkerText = Nothing,
+                swMarkerFail = Nothing,
+                swHeartbeats = stopTestHeartbeats,
+                swAliveAfterTerm = Map.empty,
+                swLog = stamper,
+                swCommitted = [],
+                swOps = [],
+                swSignals = [],
+                swDelays = [],
+                swTimeout = False,
+                swUpdateFail = Nothing,
+                swUpdatedBus = Nothing
+              }
+          (okResult, okWorld) = runScript (stopMarkStopWith stopTestLegs "/script-stop") baseWorld
+          failWorld = baseWorld {swMarkerFail = Just "disk full"}
+          (failResult, _) = runScript (stopMarkStopWith stopTestLegs "/script-stop") failWorld
+       in okResult == Right ()
+            && swMarkerText okWorld == Just (stopMarkerText fixedStopClock)
+            && failResult == Left "disk full"
 
 stopTopic :: Verbosity -> IO [Bool]
 stopTopic verbosity = do
@@ -193,7 +537,27 @@ stopTopic verbosity = do
   _ <- try @IOException (terminateProcess retiredHandle)
   _ <- waitForProcess retiredHandle
   removePathForcibly retiredRoot
-  pure ([stopCheck, markerBlockCheck, resumedCheck, restartCheck, singleLiveCheck, acquisitionRaceCheck] <> releaseChecks <> [settledCheck, retiredCheck])
+  when (verbosity == Axioms) $ putStrLn "stop policy transitions and scripted legs"
+  policyChecks <-
+    sequence
+      [ checkV verbosity "pure stop plan selects candidates and non-retired probe seats" (stopPlanWitness stopEffectiveSeats),
+        checkV verbosity "named mutation: ignoring retirement treats a retired live seat as live and fails the retirement skip witness" $
+          stopPlanWitness stopEffectiveSeats && not (stopPlanWitness mutantRetireLiveSeat),
+        checkV verbosity "pure transition derives in-flight ids, cancel evidence, cursor advances and retire set" (stopTransitionWitness planStopTransition),
+        checkV verbosity "named mutation: missing in-flight ids fails the stop transition witness" $
+          stopTransitionWitness planStopTransition && not (stopTransitionWitness mutantMissInFlight),
+        checkV verbosity "named mutation: advancing cursor without cancelled evidence fails the stop transition witness" $
+          stopTransitionWitness planStopTransition && not (stopTransitionWitness mutantAdvanceCursorWithoutEvidence),
+        checkV verbosity "process-group signal targets are negate pid then pid" (stopSignalWitness stopSignalTargets),
+        checkV verbosity "named mutation: wrong process group (pid only) fails the signal target witness" $
+          stopSignalWitness stopSignalTargets && not (stopSignalWitness mutantWrongProcessGroup),
+        checkV verbosity "stop transition advances cursor/transaction only for in-flight seats and retires stopped seats" (stopApplyWitness applyStopTransition),
+        checkV verbosity "explicit StopState phase lifecycle tracks selected/probed/terminated/evidence/saved" stopLifecycleWitness,
+        checkV verbosity "scripted stop runner signals groups, skips retired seats, commits evidence and updates state" stopScriptedWitness,
+        checkV verbosity "scripted stop state-update timeout returns the timeout error and leaves state unsaved" stopScriptedTimeoutWitness,
+        checkV verbosity "scripted marker leg preserves marker text and failure propagation" stopScriptedMarkerWitness
+      ]
+  pure ([stopCheck, markerBlockCheck, resumedCheck, restartCheck, singleLiveCheck, acquisitionRaceCheck] <> releaseChecks <> [settledCheck, retiredCheck] <> policyChecks)
 
 spawnSleeping :: FilePath -> FilePath -> IO (ProcessHandle, CPid, CPid)
 spawnSleeping pidFile childPidFile = do
