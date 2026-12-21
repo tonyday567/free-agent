@@ -53,7 +53,7 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Parser.Json (decodeJson)
-import Circuit.Post (OPost (..), Post (..), deliversTo, nextStamp)
+import Circuit.Post (OPost (..), Post (..), nextStamp)
 import Control.Monad (forM_, unless, when)
 import Data.Foldable (traverse_)
 import Data.List (minimumBy, nub, sortOn)
@@ -65,7 +65,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
-import FreeAgent.Bus (BPost', BusPost, OBusPost, decodeOPost, encodeRow, readSince, stamperGraph, stamperPosts)
+import FreeAgent.Bus (BPost', BusPost, OBusPost, decodeOPost, encodeRow, readSince, stamperGraph, stamperPosts, deliversTo)
 import FreeAgent.Bus.File (Flow (Continue), tailLog)
 import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
 import FreeAgent.Bus.Runner

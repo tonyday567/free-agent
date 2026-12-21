@@ -8,7 +8,7 @@ where
 
 import Circuit.Axioma.Test (Verbosity, checkV)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
-import Circuit.Post (Post (..), closePost, deliversTo)
+import Circuit.Post (Post (..), closePost)
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)

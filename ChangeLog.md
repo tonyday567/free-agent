@@ -2,6 +2,11 @@
 
 ## unreleased
 
+- **circuits API turn migration.** `deliversTo` moved out of `Circuit.Post` and
+  now lives in `FreeAgent.Bus` (audience intersection over explicit routes),
+  imported by Agent, Bus, Cli.Bus and the Axioma app modules. `WireGraph meta`
+  is now `PostGraph Natural Text (meta, Text)` after `Circuit.Post` made the
+  graph's stamp type a parameter.
 - **Idle follower log-lock fix.** An idle `tailLog` follower never slept
   (`takeTMVar signal <|> pure ()` returns immediately in STM) and every poll
   retried the exclusive log lock with 500 µs hammering, even when the file

@@ -34,6 +34,7 @@ module FreeAgent.Bus
     StamperError (..),
     Stamper (..),
     WireGraph,
+    deliversTo,
     fromCommitted,
     loadStamper,
     syncStamper,
@@ -46,7 +47,7 @@ where
 
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Circuit.Parser.Json.Lexer qualified as Lexer
-import Circuit.Post (OPost (..), Post (..), PostGraph, closePost, deliversTo, fromPosts, insertPost, nextStamp)
+import Circuit.Post (OPost (..), Post (..), PostGraph, closePost, fromPosts, insertPost, nextStamp)
 import Control.Monad (foldM)
 import Data.Bifunctor (first)
 import Data.ByteString qualified as BS
@@ -218,7 +219,7 @@ data StamperError
   | InvalidCommit Natural
   deriving (Eq, Show)
 
-type WireGraph meta = PostGraph Text (meta, Text)
+type WireGraph meta = PostGraph Natural Text (meta, Text)
 
 data Stamper meta = Stamper
   { stamperGraph :: WireGraph meta,
@@ -281,6 +282,14 @@ decodeBytes = first BadLog . decodeLogStrict . TE.decodeUtf8
 
 decodeLogStrict :: Text -> Either RowError [BPost']
 decodeLogStrict = decodeLog
+
+-- | Whether any subscription occurs in the explicit routes of a post.
+--
+-- Migrated from @Circuit.Post@ (runner decision, 21 Dec 2026): delivery is
+-- audience intersection over @to@, with no null, discard, or broadcast
+-- sentinel; wire compatibility conventions belong to codecs.
+deliversTo :: (Eq name, Foldable f) => Post stamp f name post -> [name] -> Bool
+deliversTo p subs = any (`elem` to p) subs
 
 readSince :: Stamper meta -> [Text] -> Natural -> [BPost meta]
 readSince state names since =
