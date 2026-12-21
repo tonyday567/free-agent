@@ -6,7 +6,7 @@ module Axioma.Protocol.Bus.Codec
   )
 where
 
-import Circuit.Axioma.Test (Verbosity, checkV)
+import Axioma.Run (check)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Circuit.Post (Post (..), closePost)
 import Data.Maybe (fromMaybe)
@@ -16,11 +16,11 @@ import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
 import Data.Vector qualified as V
 import FreeAgent.Bus
 
-codecTopic :: Verbosity -> IO [Bool]
-codecTopic verbosity = traverse (\(name, verdict) -> checkV verbosity name verdict) codecCases
+codecTopic :: IO [Bool]
+codecTopic = traverse (\(name, verdict) -> check name verdict) codecCases
 
-check :: (Eq a) => String -> a -> a -> (String, Bool)
-check name expected actual = (name, expected == actual)
+codecCheck :: (Eq a) => String -> a -> a -> (String, Bool)
+codecCheck name expected actual = (name, expected == actual)
 
 codecTime :: UTCTime
 codecTime =
@@ -110,24 +110,24 @@ changedFields fields key new =
 rejectAt :: String -> Int -> Int -> T.Text -> (String, Bool)
 rejectAt name expectedRow expectedOffset input =
   case decodeLog input of
-    Left (RowError row offset _) -> check name (expectedRow, expectedOffset) (row, offset)
+    Left (RowError row offset _) -> codecCheck name (expectedRow, expectedOffset) (row, offset)
     Right _ -> (name, False)
 
 rejectRow :: String -> RowError -> T.Text -> (String, Bool)
 rejectRow name expected input =
   case decodeLog input of
-    Left err -> check name expected err
+    Left err -> codecCheck name expected err
     Right _ -> (name, False)
 
 codecCases :: [(String, Bool)]
 codecCases =
-  [ check "bus post roundtrip" (Right (snd stored)) (decodePost (encodePost (snd stored))),
-    check "bus open post roundtrip" (Right (snd stored)) (fmap (closePost 42) (decodeOPost (encodePost (snd stored)))),
-    check "bus timestamp roundtrip" (Right codecTime) (decodeUTCTime (encodeUTCTime codecTime)),
-    check "bus row roundtrip" (Right stored) (decodeRow (encodeRow stored)),
-    check "bus plain roundtrip" (Right plainWirePost) (decodeRow (encodeRow plainWirePost)),
-    check "bus anonymous authors roundtrip" (Right anonymousWirePost) (decodeRow (encodeRow anonymousWirePost)),
-    check
+  [ codecCheck "bus post roundtrip" (Right (snd stored)) (decodePost (encodePost (snd stored))),
+    codecCheck "bus open post roundtrip" (Right (snd stored)) (fmap (closePost 42) (decodeOPost (encodePost (snd stored)))),
+    codecCheck "bus timestamp roundtrip" (Right codecTime) (decodeUTCTime (encodeUTCTime codecTime)),
+    codecCheck "bus row roundtrip" (Right stored) (decodeRow (encodeRow stored)),
+    codecCheck "bus plain roundtrip" (Right plainWirePost) (decodeRow (encodeRow plainWirePost)),
+    codecCheck "bus anonymous authors roundtrip" (Right anonymousWirePost) (decodeRow (encodeRow anonymousWirePost)),
+    codecCheck
       "bus legacy singleton author decode"
       (Right plainWirePost)
       (decodeRow (objectRow (("from", JString "a") : filter ((/= "from") . fst) plainFields))),
@@ -141,36 +141,36 @@ codecCases =
       1
       0
       (objectRow (("body", JString "legacy") : filter ((/= "post") . fst) plainFields)),
-    check
+    codecCheck
       "bus empty names decode unchanged"
       (Right emptyNameWirePost)
       (decodeRow (objectRow (("from", JString "") : ("to", JArray (V.fromList [JString ""])) : filter ((`notElem` ["from", "to"]) . fst) plainFields))),
-    check
+    codecCheck
       "bus mixed empty recipient is preserved"
       (Right ["yin", ""])
       (fmap (to . snd) (decodeRow (changedPlainRow "to" (JArray (V.fromList [JString "yin", JString ""]))))),
-    check
+    codecCheck
       "bus empty recipient delivers to the empty name"
       (Right True)
       (fmap (\stored' -> deliversTo (snd stored') [""]) (decodeRow (encodeRow emptyNameWirePost))),
-    check
+    codecCheck
       "bus empty audience delivers nowhere"
       (Right False)
       (fmap (\stored' -> deliversTo (snd stored') ["a", "b"]) (decodeRow (encodeRow discardWirePost))),
-    check
+    codecCheck
       "bus empty audience does not deliver to the empty subscription"
       (Right False)
       (fmap (\stored' -> deliversTo (snd stored') [""]) (decodeRow (encodeRow discardWirePost))),
-    check
+    codecCheck
       "bus named recipient delivers"
       (Right True)
       (fmap (\stored' -> deliversTo (snd stored') ["b"]) (decodeRow (encodeRow plainWirePost))),
-    check "bus integral decimal id" (Right stored) (decodeRow (changedRow "id" (JNumber 42.0))),
-    check
+    codecCheck "bus integral decimal id" (Right stored) (decodeRow (changedRow "id" (JNumber 42.0))),
+    codecCheck
       "bus oldest-first encoding"
       (encodeRow stored <> "\n" <> encodeRow secondWirePost <> "\n")
       (encodeLog [stored, secondWirePost]),
-    check
+    codecCheck
       "bus oldest-first decoding and blank rows"
       (Right [stored, secondWirePost])
       (decodeLog ("\n" <> encodeRow stored <> "\n \t\n" <> encodeRow secondWirePost)),
@@ -184,7 +184,7 @@ codecCases =
     rejectAt "bus sender type" 1 0 (changedRow "from" (JBool True)),
     rejectAt "bus timestamp type" 1 0 (changedRow "ts" (JNumber 0)),
     rejectAt "bus malformed timestamp" 1 0 (changedRow "ts" (JString "not-a-time")),
-    check "bus legacy channel is ignored as an unknown field" (Right stored) (decodeRow (changedRow "channel" (JBool False))),
+    codecCheck "bus legacy channel is ignored as an unknown field" (Right stored) (decodeRow (changedRow "channel" (JBool False))),
     rejectAt "bus recipients type" 1 0 (changedRow "to" (JString "yin")),
     rejectAt "bus parents type" 1 0 (changedRow "edge" (JObject [])),
     rejectAt "bus post content type" 1 0 (changedRow "post" (JNumber 1)),
@@ -210,7 +210,7 @@ codecCases =
       "bus timestamp row error triple"
       (RowError 2 (T.length (encodeRow stored) + 1) "ts: expected %Y-%m-%dT%H:%M:%S UTC timestamp")
       (encodeRow stored <> "\n" <> changedRow "ts" (JString "2026-08-07T01:01:14.369092+00:00")),
-    check
+    codecCheck
       "bus syntax error names a byte offset"
       (Left "invalid JSON at byte 10: unterminated string")
       (decodeRow "{\"id\":\"abc")

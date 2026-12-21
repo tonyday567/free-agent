@@ -6,14 +6,14 @@ module Axioma.Protocol.BusFile
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Post (OPost (..), Post (..))
 import Control.Concurrent (forkIO, killThread, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, threadDelay)
 import Control.Concurrent.Async (forConcurrently)
-import Control.Monad (forM, replicateM, when)
+import Control.Monad (forM, replicateM)
 import Data.List (sort)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
@@ -76,9 +76,9 @@ seatWitnessMatches n name actual =
         && Set.member name (busRetirements actual) == Set.member name (busRetirements expected)
         && Map.lookup name (busRefreshOverrides actual) == Map.lookup name (busRefreshOverrides expected)
 
-busFileTopic :: Verbosity -> IO [Bool]
-busFileTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "explicit-log tailLog"
+busFileTopic :: IO [Bool]
+busFileTopic = do
+  putStrLn "explicit-log tailLog"
   root <- tempRoot "free-agent-tail-axioma"
   initial <- loadLog root
   collected <- newMVar []
@@ -114,29 +114,29 @@ busFileTopic verbosity = do
   (completed, _) <- commitOne root latest (OPost ["human"] ["test"] [] "four")
   let allPosts = stamperPosts completed
   followChecks <- case observed of
-    Nothing -> sequence [checkV verbosity "explicit-log follower completes" False]
+    Nothing -> sequence [check "explicit-log follower completes" False]
     Just (firstSeen, secondSeen, (finalState, _)) ->
       sequence
-        [ checkV verbosity "the initial committed state is available to the follower" $
+        [ check "the initial committed state is available to the follower" $
             firstSeen && take 1 (bodies finalBatches) == ["one"],
-          checkV verbosity "an external commit syncs into the same follower sequence" $
+          check "an external commit syncs into the same follower sequence" $
             secondSeen && "two" `elem` bodies finalBatches,
-          checkV verbosity "the follower threads state and halts after the complete examined batch" $
+          check "the follower threads state and halts after the complete examined batch" $
             bodies finalBatches == ["one", "two", "halt"]
               && map fst finalBatches == [0, 1, 2]
               && finalState == (3, snd (last finalBatches)),
-          checkV verbosity "history queries remain available after the follower halts" $
+          check "history queries remain available after the follower halts" $
             map (post . snd) allPosts == ["one", "two", "halt", "four"]
         ]
   secondFollower <- timeout 5_000_000 (tailLog root ["test"] 2 batchAgent ((0 :: Int, []), completed))
   pointerCheck <-
-    checkV verbosity "followers have independent pointers and queries do not consume history" $
+    check "followers have independent pointers and queries do not consume history" $
       case secondFollower of
         Just ((1, batch), _) ->
           map (post . snd) batch == ["halt", "four"]
             && map (post . snd) (readSince completed ["test"] 3) == ["four"]
         _ -> False
-  when (verbosity == Axioms) $ putStrLn "log lock contention"
+  putStrLn "log lock contention"
   let lockPath = logPath root <.> "lock"
       lockedPoll micros action = do
         held <- newEmptyMVar
@@ -152,14 +152,14 @@ busFileTopic verbosity = do
   stalePoll <- lockedPoll 11_000_000 (timeout 15_000_000 (syncLogPoll root latest))
   lockChecks <-
     sequence
-      [ checkV verbosity "an unchanged log syncs without taking the log lock" $
+      [ check "an unchanged log syncs without taking the log lock" $
           unchangedUnderLock == Just completed,
-        checkV verbosity "a contended follower poll retries and picks up the appended post" $
+        check "a contended follower poll retries and picks up the appended post" $
           contendedPoll == Just completed,
-        checkV verbosity "a lock held past the timeout leaves the follower on its prior view instead of crashing" $
+        check "a lock held past the timeout leaves the follower on its prior view instead of crashing" $
           stalePoll == Just latest
       ]
-  when (verbosity == Axioms) $ putStrLn "idle followers under concurrent polling"
+  putStrLn "idle followers under concurrent polling"
   idleRoot <- tempRoot "free-agent-idle-followers"
   idleSeeded <- loadLog idleRoot
   let oneShot =
@@ -177,27 +177,27 @@ busFileTopic verbosity = do
   idleResults <- forM idleOuts $ \out -> timeout 5_000_000 (takeMVar out)
   idleChecks <-
     sequence
-      [ checkV verbosity "three idle followers all receive one external commit after an idle poll window" $
+      [ check "three idle followers all receive one external commit after an idle poll window" $
           case sequence idleResults of
             Nothing -> False
             Just results -> all (\case (seen, _) -> seen == ["wake"]) results
       ]
   removePathForcibly idleRoot
-  when (verbosity == Axioms) $ putStrLn "transaction recovery"
+  putStrLn "transaction recovery"
   recoveryChecks <-
     sequence
-      [ checkV verbosity "no completed transaction authorises no recovery" $
+      [ check "no completed transaction authorises no recovery" $
           recoverTransaction Nothing Nothing == Nothing,
-        checkV verbosity "a completed transaction restores a missing cursor" $
+        check "a completed transaction restores a missing cursor" $
           recoverTransaction (Just 4) Nothing == Just 4,
-        checkV verbosity "a later transaction advances an older cursor" $
+        check "a later transaction advances an older cursor" $
           recoverTransaction (Just 4) (Just 3) == Just 4,
-        checkV verbosity "an equal transaction leaves the cursor alone" $
+        check "an equal transaction leaves the cursor alone" $
           recoverTransaction (Just 4) (Just 4) == Nothing,
-        checkV verbosity "an older transaction cannot rewind a newer cursor" $
+        check "an older transaction cannot rewind a newer cursor" $
           recoverTransaction (Just 3) (Just 4) == Nothing
       ]
-  when (verbosity == Axioms) $ putStrLn "pure bus state and whole snapshots"
+  putStrLn "pure bus state and whole snapshots"
   let missingMail = readCursorAll defaultBusState "seat"
       coldCursor = readCursor 4 defaultBusState "seat"
       state1 = writeCursor "seat" 2 defaultBusState
@@ -214,28 +214,28 @@ busFileTopic verbosity = do
   entries <- sort <$> listDirectory root
   stateChecks <-
     sequence
-      [ checkV verbosity "missing mail and cold-seat cursors retain their distinct pure defaults" $
+      [ check "missing mail and cold-seat cursors retain their distinct pure defaults" $
           missingMail == 0 && coldCursor == 4,
-        checkV verbosity "cursor writes are pure channel transitions" $ readCursorAll state1 "seat" == 2,
-        checkV verbosity "transaction writes are pure channel transitions" $ readTransaction state2 "seat" == Just 4,
-        checkV verbosity "topics need no agent and agent identity need not be addressable" $
+        check "cursor writes are pure channel transitions" $ readCursorAll state1 "seat" == 2,
+        check "transaction writes are pure channel transitions" $ readTransaction state2 "seat" == Just 4,
+        check "topics need no agent and agent identity need not be addressable" $
           busNames state7 == Set.fromList ["a-topic", "b-topic", "direct"]
             && Map.lookup "agent-1" (busAgents state7) == Just (Set.fromList ["a-topic", "b-topic"])
             && Map.notMember "a-topic" (busAgents state7)
             && Set.notMember "agent-1" (busNames state6),
-        checkV verbosity "refresh policy selects defaults, overrides, disablement, and inheritance" $
+        check "refresh policy selects defaults, overrides, disablement, and inheritance" $
           readRefreshPolicy "other" snapshot == Just policy
             && readRefreshPolicy "custom" snapshot == Just policy {policyTokens = 200000}
             && readRefreshPolicy "disabled" snapshot == Nothing
             && readRefreshPolicy "disabled" (clearRefreshOverride "disabled" snapshot) == Just policy,
-        checkV verbosity "the complete state codec round-trips every field" $
+        check "the complete state codec round-trips every field" $
           decodeBusState (encodeBusState snapshot) == Right snapshot,
-        checkV verbosity "a snapshot without refresh state keeps refresh disabled" $
+        check "a snapshot without refresh state keeps refresh disabled" $
           decodeBusState "{\"names\":[],\"agents\":{},\"cursors\":{},\"transactions\":{},\"pids\":{},\"retired\":[],\"active\":{}}" == Right defaultBusState,
-        checkV verbosity "one whole snapshot loads on a later runner" $
+        check "one whole snapshot loads on a later runner" $
           saved == Right () && loaded == Right snapshot && entries == ["log.jsonl", "log.jsonl.lock", "state.json", "state.json.lock"]
       ]
-  when (verbosity == Axioms) $ putStrLn "concurrent bus-state checkpoints"
+  putStrLn "concurrent bus-state checkpoints"
   concurrentRoot <- tempRoot "free-agent-concurrent-state"
   let defaultPolicy = RefreshPolicy 50000 400000 (Just "default-pre") (Just "default-post")
       base = writeRefreshPolicy (Just defaultPolicy) defaultBusState
@@ -254,7 +254,7 @@ busFileTopic verbosity = do
     checkpointBusState concurrentRoot name (seatWitness n name base)
   controlledLoaded <- loadBusState concurrentRoot
   controlledCheck <-
-    checkV verbosity "stale concurrent checkpoints preserve every independent seat field" $
+    check "stale concurrent checkpoints preserve every independent seat field" $
       completeState 0 controlledSaved controlledLoaded
   stressChecks <- forM [1 .. 30] $ \iteration -> do
     results <- forConcurrently numberedSeats $ \(n, name) ->
@@ -264,7 +264,7 @@ busFileTopic verbosity = do
     loadedState <- loadBusState concurrentRoot
     pure (completeState iteration results loadedState)
   stressCheck <-
-    checkV verbosity "thirty concurrent checkpoint and command-transition rounds retain every seat and the refresh default" $
+    check "thirty concurrent checkpoint and command-transition rounds retain every seat and the refresh default" $
       and stressChecks
   removePathForcibly concurrentRoot
   removePathForcibly root

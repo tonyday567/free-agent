@@ -6,15 +6,14 @@ module Axioma.Protocol.Stop
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Post (OPost (..), Post (..), edge, from, node, post, to)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (forConcurrently)
 import Control.Exception (IOException, try)
-import Control.Monad (when)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
@@ -379,9 +378,9 @@ stopScriptedMarkerWitness =
             && swMarkerText okWorld == Just (stopMarkerText fixedStopClock)
             && failResult == Left "disk full"
 
-stopTopic :: Verbosity -> IO [Bool]
-stopTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "red stop button and single live seat"
+stopTopic :: IO [Bool]
+stopTopic = do
+  putStrLn "red stop button and single live seat"
   root <- tempRoot "free-agent-stop"
   TIO.writeFile (root </> "log.jsonl") ""
   initial <- loadLog root
@@ -422,7 +421,7 @@ stopTopic verbosity = do
         [p] -> from p == ["seat"] && edge p == [node input]
         _ -> False
   stopCheck <-
-    checkV verbosity "stop kills the seat process group, cancels its batch, writes the marker and advances the cursor" $
+    check "stop kills the seat process group, cancels its batch, writes the marker and advances the cursor" $
       reportOk
         && stateOk
         && evidenceOk
@@ -438,14 +437,14 @@ stopTopic verbosity = do
   blocked <- timeout 5_000_000 (runSeat (runtimeAgents root) (Right bus) (Seat "seat" ["seat"] root) blockedBackend unitPromptAgent)
   invoked <- doesFileExist (root </> "invoked")
   markerBlockCheck <-
-    checkV verbosity "the stop marker blocks seat startup before any backend invocation" $
+    check "the stop marker blocks seat startup before any backend invocation" $
       case blocked of
         Just (Left (RuntimeStopped _)) -> not invoked
         _ -> False
   resumed <- resumeBus root
   markerGone <- doesFileExist (stopMarkerPath root)
   resumedCheck <-
-    checkV verbosity "stop --resume clears the marker" $
+    check "stop --resume clears the marker" $
       resumed == Right () && not markerGone
   committedAfter <- loadLog root
   _ <- commitOne root committedAfter (OPost ["probe"] ["other"] [] "peer backlog")
@@ -453,7 +452,7 @@ stopTopic verbosity = do
   restarted <- timeout 800_000 (runSeat (runtimeAgents root) stoppedAt (Seat "seat" ["seat"] root) restartBackend unitPromptAgent)
   restartInvoked <- doesFileExist (root </> "restart-invoked")
   restartCheck <-
-    checkV verbosity "restart after stop does not replay peer-only backlog into a model turn" $
+    check "restart after stop does not replay peer-only backlog into a model turn" $
       restarted == Nothing && not restartInvoked
   removePathForcibly root
 
@@ -467,7 +466,7 @@ stopTopic verbosity = do
   liveInvoked <- doesFileExist (liveRoot </> "invoked")
   liveStateAfter <- loadBusState liveRoot
   singleLiveCheck <-
-    checkV verbosity "a second start with a live pid refuses without invoking the backend or writing state" $
+    check "a second start with a live pid refuses without invoking the backend or writing state" $
       case liveRefused of
         Just (Left (RuntimeSeatLive "seat" _)) ->
           not liveInvoked && liveStateAfter == Right liveState
@@ -480,7 +479,7 @@ stopTopic verbosity = do
   raceResults <- forConcurrently [1, 2] $ \candidatePid ->
     acquireSeat raceRoot defaultBusState "seat" candidatePid (const (pure True))
   acquisitionRaceCheck <-
-    checkV verbosity "simultaneous seat acquisition has exactly one winner" $
+    check "simultaneous seat acquisition has exactly one winner" $
       length [() | Right (Right _) <- raceResults] == 1
         && length [() | Right (Left _) <- raceResults] == 1
   removePathForcibly raceRoot
@@ -490,9 +489,9 @@ stopTopic verbosity = do
       acquiredState = recordPid "seat" pidA defaultBusState
   releaseChecks <-
     sequence
-      [ checkV verbosity "releaseSeat removes the caller's own recorded pid" $
+      [ check "releaseSeat removes the caller's own recorded pid" $
           Map.lookup "seat" (busPids (releaseSeat "seat" pidA acquiredState)) == Nothing,
-        checkV verbosity "releaseSeat leaves a pid re-acquired by another process alone" $
+        check "releaseSeat leaves a pid re-acquired by another process alone" $
           Map.lookup "seat" (busPids (releaseSeat "seat" pidB acquiredState)) == Just pidA
       ]
 
@@ -512,7 +511,7 @@ stopTopic verbosity = do
   settledAfter <- loadBusState settledRoot
   settledStored <- readLogStrict (settledRoot </> "log.jsonl")
   settledCheck <-
-    checkV verbosity "stop with no in-flight batch leaves cursor, transaction and log untouched" $
+    check "stop with no in-flight batch leaves cursor, transaction and log untouched" $
       case (settledStop, settledAfter) of
         (Right report, Right current) ->
           null (cancelledPosts report)
@@ -530,32 +529,32 @@ stopTopic verbosity = do
   retiredStop <- stopBus retiredRoot Nothing
   retiredAlive <- pidAlive retiredPid
   retiredCheck <-
-    checkV verbosity "stop leaves a retired seat's live PID untouched" $
+    check "stop leaves a retired seat's live PID untouched" $
       case retiredStop of
         Right report -> null (stoppedSeats report) && null (cancelledPosts report) && retiredAlive
         Left _ -> False
   _ <- try @IOException (terminateProcess retiredHandle)
   _ <- waitForProcess retiredHandle
   removePathForcibly retiredRoot
-  when (verbosity == Axioms) $ putStrLn "stop policy transitions and scripted legs"
+  putStrLn "stop policy transitions and scripted legs"
   policyChecks <-
     sequence
-      [ checkV verbosity "pure stop plan selects candidates and non-retired probe seats" (stopPlanWitness stopEffectiveSeats),
-        checkV verbosity "named mutation: ignoring retirement treats a retired live seat as live and fails the retirement skip witness" $
+      [ check "pure stop plan selects candidates and non-retired probe seats" (stopPlanWitness stopEffectiveSeats),
+        check "named mutation: ignoring retirement treats a retired live seat as live and fails the retirement skip witness" $
           stopPlanWitness stopEffectiveSeats && not (stopPlanWitness mutantRetireLiveSeat),
-        checkV verbosity "pure transition derives in-flight ids, cancel evidence, cursor advances and retire set" (stopTransitionWitness planStopTransition),
-        checkV verbosity "named mutation: missing in-flight ids fails the stop transition witness" $
+        check "pure transition derives in-flight ids, cancel evidence, cursor advances and retire set" (stopTransitionWitness planStopTransition),
+        check "named mutation: missing in-flight ids fails the stop transition witness" $
           stopTransitionWitness planStopTransition && not (stopTransitionWitness mutantMissInFlight),
-        checkV verbosity "named mutation: advancing cursor without cancelled evidence fails the stop transition witness" $
+        check "named mutation: advancing cursor without cancelled evidence fails the stop transition witness" $
           stopTransitionWitness planStopTransition && not (stopTransitionWitness mutantAdvanceCursorWithoutEvidence),
-        checkV verbosity "process-group signal targets are negate pid then pid" (stopSignalWitness stopSignalTargets),
-        checkV verbosity "named mutation: wrong process group (pid only) fails the signal target witness" $
+        check "process-group signal targets are negate pid then pid" (stopSignalWitness stopSignalTargets),
+        check "named mutation: wrong process group (pid only) fails the signal target witness" $
           stopSignalWitness stopSignalTargets && not (stopSignalWitness mutantWrongProcessGroup),
-        checkV verbosity "stop transition advances cursor/transaction only for in-flight seats and retires stopped seats" (stopApplyWitness applyStopTransition),
-        checkV verbosity "explicit StopState phase lifecycle tracks selected/probed/terminated/evidence/saved" stopLifecycleWitness,
-        checkV verbosity "scripted stop runner signals groups, skips retired seats, commits evidence and updates state" stopScriptedWitness,
-        checkV verbosity "scripted stop state-update timeout returns the timeout error and leaves state unsaved" stopScriptedTimeoutWitness,
-        checkV verbosity "scripted marker leg preserves marker text and failure propagation" stopScriptedMarkerWitness
+        check "stop transition advances cursor/transaction only for in-flight seats and retires stopped seats" (stopApplyWitness applyStopTransition),
+        check "explicit StopState phase lifecycle tracks selected/probed/terminated/evidence/saved" stopLifecycleWitness,
+        check "scripted stop runner signals groups, skips retired seats, commits evidence and updates state" stopScriptedWitness,
+        check "scripted stop state-update timeout returns the timeout error and leaves state unsaved" stopScriptedTimeoutWitness,
+        check "scripted marker leg preserves marker text and failure propagation" stopScriptedMarkerWitness
       ]
   pure ([stopCheck, markerBlockCheck, resumedCheck, restartCheck, singleLiveCheck, acquisitionRaceCheck] <> releaseChecks <> [settledCheck, retiredCheck] <> policyChecks)
 

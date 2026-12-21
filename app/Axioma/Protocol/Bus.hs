@@ -8,14 +8,14 @@ module Axioma.Protocol.Bus
 where
 
 import Axioma.Protocol.Bus.Codec (codecTopic)
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
 import Circuit.Post (OPost (..), Post (..))
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, displayException, try)
-import Control.Monad (foldM, when)
+import Control.Monad (foldM)
 import Data.ByteString qualified as BS
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sort)
@@ -503,31 +503,31 @@ stateLockLifecycleWitness =
         && releasedNone == Nothing
         && stateLockHandle closedNone == Nothing
 
-busTopic :: Verbosity -> IO [Bool]
-busTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "canonical post and JSONL codec"
-  codecChecks <- codecTopic verbosity
-  when (verbosity == Axioms) $ putStrLn "incremental JSONL stamper"
+busTopic :: IO [Bool]
+busTopic = do
+  putStrLn "canonical post and JSONL codec"
+  codecChecks <- codecTopic
+  putStrLn "incremental JSONL stamper"
   incrementalChecks <- do
     root <- tempRoot "free-agent-incremental-stamper"
     initial <- loadLog root
     (seeded, _) <- commitOne root initial (OPost ["seed"] ["seat"] [] "seed")
     (committed, _) <- commitOne root seeded (OPost ["alice"] ["seat"] [] "one")
     commitCheck <-
-      checkV verbosity "explicit commits extend the committed entries and graph index" $
+      check "explicit commits extend the committed entries and graph index" $
         map (node . snd) (stamperPosts committed) == [0, 1]
           && map (post . snd) (stamperPosts committed) == ["seed", "one"]
     external <- loadLog root
     _ <- commitOne root external (OPost ["external"] ["seat"] [] "external")
     refreshed <- syncLog root committed
     emitCheck <-
-      checkV verbosity "sync reconciles an external append into the same committed log" $
+      check "sync reconciles an external append into the same committed log" $
         map (node . snd) (stamperPosts refreshed) == [0, 1, 2]
           && map (post . snd) (stamperPosts refreshed) == ["seed", "one", "external"]
     (final, _) <- commitOne root refreshed (OPost ["bob"] ["seat"] [] "two")
     disk <- readLogStrict (root </> "log.jsonl")
     logCheck <-
-      checkV verbosity "the in-memory log and complete JSONL log agree" $
+      check "the in-memory log and complete JSONL log agree" $
         stamperPosts final == disk
     removePathForcibly root
     pure [commitCheck, emitCheck, logCheck]
@@ -541,14 +541,14 @@ busTopic verbosity = do
         (initial, [OPost ["event"] ["seat"] [] (T.pack (show i)) | i <- [1 .. 925 :: Int]])
     disk <- readLogStrict (root </> "log.jsonl")
     streamCheck <-
-      checkV verbosity "one loaded log commits a Gateway-sized event stream in order" $
+      check "one loaded log commits a Gateway-sized event stream in order" $
         map (node . snd) (stamperPosts final) == [0 .. 924]
           && stamperPosts final == disk
           && length (readSince final ["seat"] 900) == 25
     removePathForcibly root
     pure [streamCheck]
 
-  when (verbosity == Axioms) $ putStrLn "canonical stamping"
+  putStrLn "canonical stamping"
   let seed = Post ["seed"] ["seat"] 0 [] "seed" :: BusPost
       initial = fromCommitted ([("seed", seed)] :: [(T.Text, BusPost)])
       duplicate = fromCommitted ([("first", seed), ("second", seed)] :: [(T.Text, BusPost)]) == Left (DuplicateStamp 0)
@@ -576,31 +576,31 @@ busTopic verbosity = do
         Left _ -> False
   stampingChecks <-
     sequence
-      [ checkV verbosity "one gateway allocates the next identity and attaches metadata" valid,
-        checkV verbosity "forward ancestry is rejected before commitment" invalid,
-        checkV verbosity "duplicate committed identities are rejected" duplicate,
-        checkV verbosity "commit conses without evaluating previous entries" constantAppend,
-        checkV verbosity "cursor reads stop at the first older entry" boundedRead
+      [ check "one gateway allocates the next identity and attaches metadata" valid,
+        check "forward ancestry is rejected before commitment" invalid,
+        check "duplicate committed identities are rejected" duplicate,
+        check "commit conses without evaluating previous entries" constantAppend,
+        check "cursor reads stop at the first older entry" boundedRead
       ]
-  when (verbosity == Axioms) $ putStrLn "bus malformed-row decode"
+  putStrLn "bus malformed-row decode"
   decodeChecks <- do
     let line0 = "{\"id\":0,\"ts\":\"2026-11-12T05:00:00\",\"from\":\"a\",\"to\":[\"b\"],\"edge\":[],\"post\":\"hi\"}\n"
         bad = "{\"id\":1,\"ts\":\"2026-08-07T01:01:14.369092+00:00\",\"from\":\"a\",\"to\":[\"b\"],\"edge\":[],\"post\":\"x\"}\n"
-    cleanCheck <- checkV verbosity "a clean log decodes as one post" $
+    cleanCheck <- check "a clean log decodes as one post" $
       case decodeLogStrict line0 of
         Right [_] -> True
         _ -> False
     malformedCheck <-
-      checkV verbosity "a malformed row carries its 1-based row, 0-based offset and parser reason" $
+      check "a malformed row carries its 1-based row, 0-based offset and parser reason" $
         decodeLogStrict (line0 <> bad)
           == Left (RowError 2 (T.length line0) "ts: expected %Y-%m-%dT%H:%M:%S UTC timestamp")
-    blankCheck <- checkV verbosity "blank and whitespace-only lines are tolerated, not flagged" $
+    blankCheck <- check "blank and whitespace-only lines are tolerated, not flagged" $
       case decodeLogStrict (line0 <> "\n\n   \n" <> line0) of
         Right posts -> length posts == 2
         _ -> False
     pure [cleanCheck, malformedCheck, blankCheck]
 
-  when (verbosity == Axioms) $ putStrLn "same-process bus-handle exclusion"
+  putStrLn "same-process bus-handle exclusion"
   handleChecks <- do
     root <- tempRoot "free-agent-handle-exclusion"
     seedLog <- loadLog root
@@ -615,29 +615,29 @@ busTopic verbosity = do
       takeMVar started
       threadDelay 50_000
       timeout 1_000_000 (takeMVar result)
-    earlyCheck <- checkV verbosity "a same-process bus writer waits for the file lock" $
+    earlyCheck <- check "a same-process bus writer waits for the file lock" $
       case early of
         Nothing -> True
         Just _ -> False
     settled <- timeout 5_000_000 (takeMVar result)
     errorChecks <- case settled of
       Just (Left err) -> do
-        failed <- checkV verbosity "contending writer failed" False
+        failed <- check "contending writer failed" False
         putStrLn (displayException err)
         pure [failed]
       _ -> pure []
-    settledCheck <- checkV verbosity "the contender completes after handle release" $
+    settledCheck <- check "the contender completes after handle release" $
       case settled of
         Just (Right _) -> True
         _ -> False
     (posts :: [BPost']) <- readLogStrict (root </> "log.jsonl")
     postsCheck <-
-      checkV verbosity "both posts survive the excluded handle windows" $
+      check "both posts survive the excluded handle windows" $
         length posts == 2
     removePathForcibly root
     pure ([earlyCheck] <> errorChecks <> [settledCheck, postsCheck])
 
-  when (verbosity == Axioms) $ putStrLn "locked concurrent file appends"
+  putStrLn "locked concurrent file appends"
   lockChecks <- do
     root <- tempRoot "free-agent-lock-stress"
     let writers = 4
@@ -662,44 +662,44 @@ busTopic verbosity = do
         (zip [1 :: Int ..] dones)
       mapM takeMVar dones
     checks <- case result of
-      Nothing -> (: []) <$> checkV verbosity "lock stress completes within 60s" False
+      Nothing -> (: []) <$> check "lock stress completes within 60s" False
       Just collected -> do
         idsCheck <-
-          checkV verbosity "locked appends return every unique file id exactly once" $
+          check "locked appends return every unique file id exactly once" $
             sort (concat collected) == [0 .. total - 1]
         (posts :: [BPost']) <- readLogStrict (root </> "log.jsonl")
         postsCheck <-
-          checkV verbosity "the file contains every locked append exactly once" $
+          check "the file contains every locked append exactly once" $
             sort (map (node . snd) posts) == [0 .. total - 1]
         pure [idsCheck, postsCheck]
     removePathForcibly root
     pure checks
-  when (verbosity == Axioms) $ putStrLn "bus storage kernel transitions"
+  putStrLn "bus storage kernel transitions"
   storageChecks <-
     sequence
-      [ checkV verbosity "pure commit plan advances the stamper offset by the exact appended row bytes" (logOffsetWitness planLogCommit),
-        checkV verbosity "named mutation: append without offset fails the offset witness" (logOffsetWitness planLogCommit && not (logOffsetWitness mutantAppendWithoutOffset)),
-        checkV verbosity "log lock retry transitions time out at 10s with capped backoff" (logLockTimeoutWitness logLockDecision),
-        checkV verbosity "named mutation: timeout spin ignoring elapsed time fails the log lock retry witness" (logLockTimeoutWitness logLockDecision && not (logLockTimeoutWitness mutantLogTimeoutSpin)),
-        checkV verbosity "log lock channel is a visible Nothing -> Just -> Nothing lifecycle" logLockLifecycleWitness,
-        checkV verbosity "scripted log lock contention retries, exposes the handle, and releases in order" logScriptedLockWitness,
-        checkV verbosity "scripted log lock timeout returns the timeout and does not run the action" logScriptedTimeoutWitness,
-        checkV verbosity "scripted log commits share the pure plan, offset, lock legs and JSONL rows" logScriptedCommitWitness,
-        checkV verbosity "state lock retry budget decrements from 20k attempts at 500us and times out at zero" (stateLockTimeoutWitness stateLockDecision),
-        checkV verbosity "named mutation: state timeout spin ignores the exhausted budget" (stateLockTimeoutWitness stateLockDecision && not (stateLockTimeoutWitness mutantStateTimeoutSpin)),
-        checkV verbosity "state lock channel is a visible Nothing -> Just -> Nothing lifecycle" stateLockLifecycleWitness,
-        checkV verbosity "scripted state lock contention exposes the handle and releases after the action" stateScriptedLockWitness,
-        checkV verbosity "scripted state lock timeout exhausts 20k retries and stops without action" stateScriptedTimeoutWitness,
-        checkV verbosity "checkpoint merge preserves other seats, global policy, names and own-row clearing" (mergeCheckpointWitness mergeCheckpoint),
-        checkV verbosity "named mutation: merge clobbering other seats fails the checkpoint merge witness" (mergeCheckpointWitness mergeCheckpoint && not (mergeCheckpointWitness mutantMergeClobbers)),
-        checkV verbosity "locked sequential RMW preserves both seats' rows and global policy" (rmwTraceWitness lockedRmwTrace),
-        checkV verbosity "named mutation: lockless stale-snapshot RMW clobbers the first seat" (rmwTraceWitness lockedRmwTrace && not (rmwTraceWitness mutantLocklessRmw)),
-        checkV verbosity "scripted update holds the state lock for read-modify-write and round-trips the snapshot" (stateScriptedUpdateWitness updateBusStateWith),
-        checkV verbosity "named mutation: lockless state RMW fails the locked read/write witness" (stateScriptedUpdateWitness updateBusStateWith && not (stateScriptedUpdateWitness mutantLocklessUpdate)),
-        checkV verbosity "acquire decision blocks a live recorded PID and installs on dead/absent/self" (acquireDecisionWitness seatAcquireDecision),
-        checkV verbosity "named mutation: acquire overwriting a live PID fails the acquisition witness" (acquireDecisionWitness seatAcquireDecision && not (acquireDecisionWitness mutantAcquireOverwritesLive))
+      [ check "pure commit plan advances the stamper offset by the exact appended row bytes" (logOffsetWitness planLogCommit),
+        check "named mutation: append without offset fails the offset witness" (logOffsetWitness planLogCommit && not (logOffsetWitness mutantAppendWithoutOffset)),
+        check "log lock retry transitions time out at 10s with capped backoff" (logLockTimeoutWitness logLockDecision),
+        check "named mutation: timeout spin ignoring elapsed time fails the log lock retry witness" (logLockTimeoutWitness logLockDecision && not (logLockTimeoutWitness mutantLogTimeoutSpin)),
+        check "log lock channel is a visible Nothing -> Just -> Nothing lifecycle" logLockLifecycleWitness,
+        check "scripted log lock contention retries, exposes the handle, and releases in order" logScriptedLockWitness,
+        check "scripted log lock timeout returns the timeout and does not run the action" logScriptedTimeoutWitness,
+        check "scripted log commits share the pure plan, offset, lock legs and JSONL rows" logScriptedCommitWitness,
+        check "state lock retry budget decrements from 20k attempts at 500us and times out at zero" (stateLockTimeoutWitness stateLockDecision),
+        check "named mutation: state timeout spin ignores the exhausted budget" (stateLockTimeoutWitness stateLockDecision && not (stateLockTimeoutWitness mutantStateTimeoutSpin)),
+        check "state lock channel is a visible Nothing -> Just -> Nothing lifecycle" stateLockLifecycleWitness,
+        check "scripted state lock contention exposes the handle and releases after the action" stateScriptedLockWitness,
+        check "scripted state lock timeout exhausts 20k retries and stops without action" stateScriptedTimeoutWitness,
+        check "checkpoint merge preserves other seats, global policy, names and own-row clearing" (mergeCheckpointWitness mergeCheckpoint),
+        check "named mutation: merge clobbering other seats fails the checkpoint merge witness" (mergeCheckpointWitness mergeCheckpoint && not (mergeCheckpointWitness mutantMergeClobbers)),
+        check "locked sequential RMW preserves both seats' rows and global policy" (rmwTraceWitness lockedRmwTrace),
+        check "named mutation: lockless stale-snapshot RMW clobbers the first seat" (rmwTraceWitness lockedRmwTrace && not (rmwTraceWitness mutantLocklessRmw)),
+        check "scripted update holds the state lock for read-modify-write and round-trips the snapshot" (stateScriptedUpdateWitness updateBusStateWith),
+        check "named mutation: lockless state RMW fails the locked read/write witness" (stateScriptedUpdateWitness updateBusStateWith && not (stateScriptedUpdateWitness mutantLocklessUpdate)),
+        check "acquire decision blocks a live recorded PID and installs on dead/absent/self" (acquireDecisionWitness seatAcquireDecision),
+        check "named mutation: acquire overwriting a live PID fails the acquisition witness" (acquireDecisionWitness seatAcquireDecision && not (acquireDecisionWitness mutantAcquireOverwritesLive))
       ]
-  when (verbosity == Axioms) $ putStrLn "bus storage kernel acquireSeat IO predicate"
+  putStrLn "bus storage kernel acquireSeat IO predicate"
   acquireRoot <- tempRoot "free-agent-bus-kernel-acquire"
   _ <- saveBusState acquireRoot (defaultBusState {busPids = Map.singleton "seat" 4242})
   aliveCalls <- newIORef (0 :: Int)
@@ -719,7 +719,7 @@ busTopic verbosity = do
       recoveredOk = case recoveredResult of
         Right (Right state) -> Map.lookup "seat" (busPids state) == Just 99
         _ -> False
-  blockedCheck <- checkV verbosity "acquireSeat calls the IO alive predicate on a live PID and leaves it recorded" (blockedOk && callsAfterBlocked == 1 && heldOk)
-  recoveredCheck <- checkV verbosity "acquireSeat replaces a dead PID when the IO alive predicate returns False" (recoveredOk && callsAfterRecovered == 2)
+  blockedCheck <- check "acquireSeat calls the IO alive predicate on a live PID and leaves it recorded" (blockedOk && callsAfterBlocked == 1 && heldOk)
+  recoveredCheck <- check "acquireSeat replaces a dead PID when the IO alive predicate returns False" (recoveredOk && callsAfterRecovered == 2)
   removePathForcibly acquireRoot
   pure (concat [codecChecks, incrementalChecks, streamChecks, stampingChecks, decodeChecks, handleChecks, lockChecks, storageChecks, [blockedCheck, recoveredCheck]])

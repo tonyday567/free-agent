@@ -6,14 +6,13 @@ module Axioma.Cli.Bus
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
 import Circuit.Post (OPost (..), Post (..), closePost)
 import Control.Concurrent (forkIO, killThread, newEmptyMVar, takeMVar, threadDelay, tryPutMVar)
 import Control.Exception (SomeException, bracket, displayException, try)
-import Control.Monad (when)
 import Data.ByteString qualified as BS
 import Data.Either (isLeft)
 import Data.Maybe (listToMaybe, mapMaybe)
@@ -22,7 +21,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
-import FreeAgent.Bus (BPost', OBusPost, Stamper, decodeRow, encodeRow, deliversTo)
+import FreeAgent.Bus (BPost', OBusPost, Stamper, decodeRow, deliversTo, encodeRow)
 import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
 import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, saveBusState, writeCursor)
 import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), WatchSpec (..), applyEdgeFlag, busParser, checkEdgeId, runBusCommand, runStatus, seatCircle, threadComponents)
@@ -57,35 +56,35 @@ captureStatus root depth = do
       hDuplicateTo saved stdout
       hClose saved
 
-cliBusTopic :: Verbosity -> IO [Bool]
-cliBusTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "bus malformed-row CLI refusal"
+cliBusTopic :: IO [Bool]
+cliBusTopic = do
+  putStrLn "bus malformed-row CLI refusal"
   decodeChecks <- do
     cliRoot <- tempRoot "free-agent-b12-cli"
     TIO.writeFile (cliRoot </> "log.jsonl") ("{\"id\":0,\"ts\":\"BROKEN\",\"from\":\"a\",\"to\":[\"b\"],\"edge\":[],\"post\":\"x\"}\n")
     refused <- try @SomeException (runBusCommand (ReadCommand cliRoot ["b"] (Just (SinceId 0)) Nothing (Depth 2)))
-    cliCheck <- checkV verbosity "a malformed row makes bus read exit non-zero" (isLeft refused)
+    cliCheck <- check "a malformed row makes bus read exit non-zero" (isLeft refused)
     removePathForcibly cliRoot
     pure [cliCheck]
 
   -------------------------------------------------------------------------
-  when (verbosity == Axioms) $ putStrLn "bus heartbeat circles"
+  putStrLn "bus heartbeat circles"
   heartbeatChecks <- do
     let live = Just (Heartbeat 123 (Just True))
         gone = Just (Heartbeat 123 (Just False))
         unknown = Just (Heartbeat 123 Nothing)
     sequence
-      [ checkV verbosity "a live pid is live" $ seatCircle False live == CircleLive,
-        checkV verbosity "a dead pid without retirement is crashed" $ seatCircle False gone == CircleCrashed,
-        checkV verbosity "an inconclusive pid probe is non-fab" $ seatCircle False unknown == CircleNonFab,
-        checkV verbosity "no pid is non-fab" $ seatCircle False Nothing == CircleNonFab,
-        checkV verbosity "retirement takes precedence over a live pid" $ seatCircle True live == CircleRetired
+      [ check "a live pid is live" $ seatCircle False live == CircleLive,
+        check "a dead pid without retirement is crashed" $ seatCircle False gone == CircleCrashed,
+        check "an inconclusive pid probe is non-fab" $ seatCircle False unknown == CircleNonFab,
+        check "no pid is non-fab" $ seatCircle False Nothing == CircleNonFab,
+        check "retirement takes precedence over a live pid" $ seatCircle True live == CircleRetired
       ]
 
   -------------------------------------------------------------------------
   -- One status snapshot drives census, rows, and raw evidence.
   -------------------------------------------------------------------------
-  when (verbosity == Axioms) $ putStrLn "bus unified status"
+  putStrLn "bus unified status"
   statusChecks <- do
     root <- tempRoot "free-agent-unified-status"
     initial <- loadLog root
@@ -111,7 +110,7 @@ cliBusTopic verbosity = do
     mpid <- getPid ph
     _ <- waitForProcess ph
     pidChecks <- case mpid of
-      Nothing -> (: []) <$> checkV verbosity "status oracle acquired a child pid" False
+      Nothing -> (: []) <$> check "status oracle acquired a child pid" False
       Just _ -> pure []
     let state = maybe baseState (\deadPid -> recordPid "crashed" deadPid baseState) mpid
     saved <- saveBusState root state
@@ -126,44 +125,44 @@ cliBusTopic verbosity = do
     let header = "🟣 2 🔴 1 ⚫ 1 ⚪ 3 | last [#3]"
     snapshotChecks <-
       sequence
-        [ checkV verbosity "plain census has exact circles, counts, and last anchor" $
+        [ check "plain census has exact circles, counts, and last anchor" $
             take 1 (T.lines plain) == [header],
-          checkV verbosity "plain rows carry circle, directed unread, and last post" $
+          check "plain rows carry circle, directed unread, and last post" $
             "🟣 busy (1) post [#3]" `elem` T.lines plain,
-          checkV verbosity "explicitly retired membership remains visible" $
+          check "explicitly retired membership remains visible" $
             "⚫ retired (0) post [#0]" `elem` T.lines plain,
-          checkV verbosity "a participant without a pid is non-fab" $
+          check "a participant without a pid is non-fab" $
             "⚪ participant (0) post [#1]" `elem` T.lines plain,
-          checkV verbosity "a cursor-only name is non-fab" $
+          check "a cursor-only name is non-fab" $
             "⚪ unknown (0) no posts" `elem` T.lines plain,
-          checkV verbosity "a sender without a pid is non-fab" $
+          check "a sender without a pid is non-fab" $
             "⚪ alice (0) post [#3]" `elem` T.lines plain,
-          checkV verbosity "status contains the census and all seven members exactly once" $ length (T.lines plain) == 8,
-          checkV verbosity "the cursor summary and repeated state prose are gone" $
+          check "status contains the census and all seven members exactly once" $ length (T.lines plain) == 8,
+          check "the cursor summary and repeated state prose are gone" $
             not ("cursor summary" `T.isInfixOf` plain)
               && not ("cursor [#" `T.isInfixOf` plain)
               && not ("no heartbeat" `T.isInfixOf` plain)
               && not (" — idle" `T.isInfixOf` plain),
-          checkV verbosity "depth zero is exactly the census" $ T.lines census == [header],
-          checkV verbosity "depth two retains raw diagnostic evidence" $
+          check "depth zero is exactly the census" $ T.lines census == [header],
+          check "depth two retains raw diagnostic evidence" $
             "    cursor: 3" `elem` T.lines detailed
               && "    retired: yes" `elem` T.lines detailed
               && any (\line -> "    pid: " `T.isPrefixOf` line && " live" `T.isSuffixOf` line) (T.lines detailed)
               && any ("    log: " `T.isPrefixOf`) (T.lines detailed)
               && not (any ("    hb: " `T.isPrefixOf`) (T.lines detailed)),
-          checkV verbosity "status reads leave the log untouched" $ before == after,
-          checkV verbosity "status reloads state without changing it" $
+          check "status reads leave the log untouched" $ before == after,
+          check "status reloads state without changing it" $
             saved == Right () && loadedAfter == Right state && cursorBefore == cursorAfter
         ]
     let retired = readRetirement state "retired"
     retiredHeartbeat <- readHeartbeat state "retired"
     retiredCheck <-
-      checkV verbosity "status leaves independent retirement evidence untouched and invents no pid" $
+      check "status leaves independent retirement evidence untouched and invents no pid" $
         retired && retiredHeartbeat == Nothing
     removePathForcibly root
     pure (pidChecks <> snapshotChecks <> [retiredCheck])
 
-  when (verbosity == Axioms) $ putStrLn "bus thread components"
+  putStrLn "bus thread components"
   threadChecks <- do
     let stored i ancestors = case parseTimeText "2026-10-28T00:00:00" of
           Just ts -> (ts, Post ["moka"] [] i ancestors "cycle fixture")
@@ -182,14 +181,14 @@ cliBusTopic verbosity = do
             listToMaybe [vs | vs <- threadComponents posts, any ((== pid) . node . snd) vs]
         cycleIds = componentIds cyclePosts
     sequence
-      [ checkV verbosity "a two-post ancestry cycle keeps its child in one component" (cycleIds 1 == [3, 2, 1]),
-        checkV verbosity "ordinary ancestry still resolves to its root" (cycleIds 8 == [8, 7]),
-        checkV verbosity "a self-ancestor is its own root" (cycleIds 9 == [9]),
-        checkV verbosity "thread grouping accounts for every cyclic and ordinary post" (length (threadComponents cyclePosts) == 3),
-        checkV verbosity "a missing parent still forms a stable group" (componentIds unresolvedPosts 101 == [113, 101])
+      [ check "a two-post ancestry cycle keeps its child in one component" (cycleIds 1 == [3, 2, 1]),
+        check "ordinary ancestry still resolves to its root" (cycleIds 8 == [8, 7]),
+        check "a self-ancestor is its own root" (cycleIds 9 == [9]),
+        check "thread grouping accounts for every cyclic and ordinary post" (length (threadComponents cyclePosts) == 3),
+        check "a missing parent still forms a stable group" (componentIds unresolvedPosts 101 == [113, 101])
       ]
 
-  when (verbosity == Axioms) $ putStrLn "bus post --edge"
+  putStrLn "bus post --edge"
   flagChecks <- do
     root <- tempRoot "free-agent-post-flags"
     initial <- loadLog root
@@ -197,23 +196,23 @@ cliBusTopic verbosity = do
     let parseFlags = execParserPure defaultPrefs (info (busParser) mempty)
     parseChecks <-
       sequence
-        [ checkV verbosity "post --edge reaches the command record" $
+        [ check "post --edge reaches the command record" $
             case parseFlags ["post", "--root", root, "--from", "seat", "--post", "reply", "--edge", "0"] of
               Success (PostCommand _ (Just "seat") _ (Just "reply") [0]) -> True
               _ -> False,
-          checkV verbosity "post accepts repeated --edge flags" $
+          check "post accepts repeated --edge flags" $
             case parseFlags ["post", "--root", root, "--from", "seat", "--post", "reply", "--edge", "0", "--edge", "1"] of
               Success (PostCommand _ _ _ _ [0, 1]) -> True
               _ -> False,
-          checkV verbosity "post without --edge stays a root" $
+          check "post without --edge stays a root" $
             case parseFlags ["post", "--root", root, "--from", "seat", "--post", "reply"] of
               Success (PostCommand _ _ _ _ []) -> True
               _ -> False,
-          checkV verbosity "post rejects the removed --channel flag" $
+          check "post rejects the removed --channel flag" $
             case parseFlags ["post", "--root", root, "--from", "seat", "--post", "reply", "--channel", "ops"] of
               Failure _ -> True
               _ -> False,
-          checkV verbosity "post rejects the removed --body and --thread flags" $
+          check "post rejects the removed --body and --thread flags" $
             case ( parseFlags ["post", "--root", root, "--from", "seat", "--body", "reply"],
                    parseFlags ["post", "--root", root, "--from", "seat", "--post", "reply", "--thread", "0"]
                  ) of
@@ -221,26 +220,26 @@ cliBusTopic verbosity = do
               _ -> False,
           -- `bus say` was removed: post is the surviving command, and it takes the
           -- piped content say used to take (the parser allows --from with no --post).
-          checkV verbosity "bus say is gone from the interface" $
+          check "bus say is gone from the interface" $
             case parseFlags ["say", "--root", root, "--from", "seat", "--to", "human", "hello"] of
               Failure _ -> True
               _ -> False,
-          checkV verbosity "attach and detach are gone from the interface" $
+          check "attach and detach are gone from the interface" $
             case (parseFlags ["attach", "--root", root, "person"], parseFlags ["detach", "--root", root, "person"]) of
               (Failure _, Failure _) -> True
               _ -> False,
-          checkV verbosity "post accepts --from with no --post, which is the piped-content form" $
+          check "post accepts --from with no --post, which is the piped-content form" $
             case parseFlags ["post", "--root", root, "--from", "seat", "--to", "human"] of
               Success (PostCommand _ (Just "seat") ["human"] Nothing []) -> True
               _ -> False,
-          checkV verbosity "post --help names --post and --edge without the removed flags" $
+          check "post --help names --post and --edge without the removed flags" $
             case parseFlags ["post", "--help"] of
               Failure f ->
                 let msg = T.pack (fst (renderFailure f "free-agent"))
                  in all (`T.isInfixOf` msg) ["--post", "--edge"]
                       && all (not . (`T.isInfixOf` msg)) ["--channel", "--body", "--thread"]
               _ -> False,
-          checkV verbosity "status rejects the removed heartbeat-age threshold" $
+          check "status rejects the removed heartbeat-age threshold" $
             case parseFlags ["status", "--threshold", "900"] of
               Failure _ -> True
               _ -> False
@@ -250,34 +249,34 @@ cliBusTopic verbosity = do
     let landed = map snd (mapMaybe (either (const Nothing) Just . decodeRow) (T.lines content))
         replyPost = last landed
     edgeCheck <-
-      checkV verbosity "post --edge stores one ancestry edge to the named post" $
+      check "post --edge stores one ancestry edge to the named post" $
         edge replyPost == [0]
     deliveryCheck <-
-      checkV verbosity "post delivers to its audience and not to its sender" $
+      check "post delivers to its audience and not to its sender" $
         deliversTo replyPost ["ops"] && not (deliversTo replyPost ["seat"])
     state <- loadBusState root
     namesCheck <-
-      checkV verbosity "post registers addresses without inventing agents" $
+      check "post registers addresses without inventing agents" $
         case state of
           Left _ -> False
           Right current -> busNames current == Set.fromList ["ops", "seat"] && busAgents current == mempty
     present <- checkEdgeId root 0
     missing <- checkEdgeId root 99
     validationCheck <-
-      checkV verbosity "the shared --edge rule accepts an existing id and refuses a typo" $
+      check "the shared --edge rule accepts an existing id and refuses a typo" $
         present == Right () && case missing of Left _ -> True; Right _ -> False
     let jsonPost = OPost ["a"] ["old"] [] "content" :: OBusPost
         updated = closePost 0 (applyEdgeFlag [4, 5] jsonPost)
     untouchedCheck <-
-      checkV verbosity "no edge flag leaves a JSON post untouched" $
+      check "no edge flag leaves a JSON post untouched" $
         applyEdgeFlag [] jsonPost == jsonPost
     audienceCheck <-
-      checkV verbosity "an edge flag sets ancestry without changing the audience" $
+      check "an edge flag sets ancestry without changing the audience" $
         edge updated == [4, 5]
           && to updated == ["old"]
     removePathForcibly root
     pure (parseChecks <> [edgeCheck, deliveryCheck, namesCheck, validationCheck, untouchedCheck, audienceCheck])
-  when (verbosity == Axioms) $ putStrLn "glyph payload is text"
+  putStrLn "glyph payload is text"
   glyphChecks <- do
     root <- tempRoot "free-agent-glyph-text"
     initial <- loadLog root
@@ -285,14 +284,14 @@ cliBusTopic verbosity = do
     stored <- readLogStrict (root </> "log.jsonl")
     glyphCheck <- case map snd stored of
       [p] ->
-        checkV verbosity "a bare glyph post is delivered as ordinary text" $
+        check "a bare glyph post is delivered as ordinary text" $
           post p == "🛑" && to p == ["seat"] && deliversTo p ["seat"]
-      _ -> checkV verbosity "glyph fixture holds exactly one stored post" False
+      _ -> check "glyph fixture holds exactly one stored post" False
     removePathForcibly root
     pure [glyphCheck]
 
-  when (verbosity == Axioms) $ putStrLn "bus watch read-only observation"
-  watchChecks <- watchWitnesses verbosity
+  putStrLn "bus watch read-only observation"
+  watchChecks <- watchWitnesses
 
   pure (concat [decodeChecks, heartbeatChecks, statusChecks, threadChecks, flagChecks, glyphChecks, watchChecks])
 
@@ -352,33 +351,33 @@ captureWatch scratch cmd during = do
   content <- readFileStrict outPath
   pure (value, outcome, content)
 
-watchWitnesses :: Verbosity -> IO [Bool]
-watchWitnesses verbosity = do
-  parserChecks <- watchParserWitness verbosity
-  readOnlyChecks <- watchReadOnlyWitness verbosity
-  replayChecks <- watchReplayWitness verbosity
-  malformedChecks <- watchMalformedWitness verbosity
-  legacyChecks <- watchLegacyWitness verbosity
+watchWitnesses :: IO [Bool]
+watchWitnesses = do
+  parserChecks <- watchParserWitness
+  readOnlyChecks <- watchReadOnlyWitness
+  replayChecks <- watchReplayWitness
+  malformedChecks <- watchMalformedWitness
+  legacyChecks <- watchLegacyWitness
   pure (parserChecks <> readOnlyChecks <> replayChecks <> malformedChecks <> legacyChecks)
 
-watchParserWitness :: Verbosity -> IO [Bool]
-watchParserWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "bus watch CLI parser"
+watchParserWitness :: IO [Bool]
+watchParserWitness = do
+  putStrLn "bus watch CLI parser"
   let parseFlags = execParserPure defaultPrefs (info busParser mempty)
   sequence
-    [ checkV verbosity "the read-only filtered watch parses the designed pattern" $
+    [ check "the read-only filtered watch parses the designed pattern" $
         case parseFlags ["watch", "--root", "scratch", "--read-only", "--from", "deep", "--to", "hermes-tui"] of
           Success (WatchCommand "scratch" (WatchSpec [] ["hermes-tui"] ["deep"] True Nothing)) -> True
           _ -> False,
-      checkV verbosity "watch composes positional audience with repeated --to and --from" $
+      check "watch composes positional audience with repeated --to and --from" $
         case parseFlags ["watch", "--root", "scratch", "ops", "--to", "a", "--to", "b", "--from", "x", "--from", "y"] of
           Success (WatchCommand "scratch" (WatchSpec ["ops"] ["a", "b"] ["x", "y"] False Nothing)) -> True
           _ -> False,
-      checkV verbosity "watch --since parses a next-post replay cursor" $
+      check "watch --since parses a next-post replay cursor" $
         case parseFlags ["watch", "--root", "scratch", "--read-only", "ops", "--since", "4"] of
           Success (WatchCommand "scratch" (WatchSpec ["ops"] [] [] True (Just 4))) -> True
           _ -> False,
-      checkV verbosity "watch help separates read-only observation from registration" $
+      check "watch help separates read-only observation from registration" $
         case parseFlags ["watch", "--help"] of
           Failure f ->
             let msg = T.pack (fst (renderFailure f "free-agent"))
@@ -386,9 +385,9 @@ watchParserWitness verbosity = do
           _ -> False
     ]
 
-watchReadOnlyWitness :: Verbosity -> IO [Bool]
-watchReadOnlyWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "bus watch read-only filtered observation"
+watchReadOnlyWitness :: IO [Bool]
+watchReadOnlyWitness = do
+  putStrLn "bus watch read-only filtered observation"
   root <- tempRoot "free-agent-watch-readonly"
   TIO.writeFile (root </> "log.jsonl") ""
   initial <- loadLog root
@@ -422,23 +421,23 @@ watchReadOnlyWitness verbosity = do
       bodies ls = map (post . snd) <$> decodeWatchLines (T.unlines ls)
   checks <-
     sequence
-      [ checkV verbosity "the filtered watch emits only newly appended deep->hermes-tui posts in committed order" $
+      [ check "the filtered watch emits only newly appended deep->hermes-tui posts in committed order" $
           T.lines content == map encodeRow newMatches
             && bodies (T.lines content) == Just ["new deep match", "second deep match"],
-        checkV verbosity "history is not replayed at the committed tip" $
+        check "history is not replayed at the committed tip" $
           not ("old deep match" `T.isInfixOf` content)
             && not ("old other match" `T.isInfixOf` content),
-        checkV verbosity "author and audience mismatches remain silent" $
+        check "author and audience mismatches remain silent" $
           bodies afterFirst == Just ["new deep match"]
             && bodies quiet == Just ["new deep match"]
             && bodies finalOut == Just ["new deep match", "second deep match"]
             && all (\needle -> not (needle `T.isInfixOf` content)) ["wrong audience", "wrong author", "both wrong"],
-        checkV verbosity "the first selected row is flushed while the watch is still running and cancellation is clean" $
+        check "the first selected row is flushed while the watch is still running and cancellation is clean" $
           not (null afterFirst)
             && case outcome of
               Just (Left _) -> True
               _ -> False,
-        checkV verbosity "read-only writes identical state.json bytes and performs no registration" $
+        check "read-only writes identical state.json bytes and performs no registration" $
           saved == Right ()
             && beforeBytes == afterBytes
             && afterState == Right seeded
@@ -446,9 +445,9 @@ watchReadOnlyWitness verbosity = do
   removePathForcibly root
   pure checks
 
-watchReplayWitness :: Verbosity -> IO [Bool]
-watchReplayWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "bus watch explicit replay"
+watchReplayWitness :: IO [Bool]
+watchReplayWitness = do
+  putStrLn "bus watch explicit replay"
   root <- tempRoot "free-agent-watch-replay"
   TIO.writeFile (root </> "log.jsonl") ""
   s0 <- loadLog root
@@ -475,16 +474,16 @@ watchReplayWitness verbosity = do
       expectedRemaining = [s | s <- stored, node (snd s) >= 1 && node (snd s) <= 2]
   checks <-
     sequence
-      [ checkV verbosity "explicit --since replay starts at its next-post cursor and keeps committed order" $
+      [ check "explicit --since replay starts at its next-post cursor and keeps committed order" $
           bodies content1 == Just ["one", "two"]
             && T.lines content1 == map encodeRow expectedRemaining,
-        checkV verbosity "--since replay still applies author and audience filters" $
+        check "--since replay still applies author and audience filters" $
           all (\needle -> not (needle `T.isInfixOf` content1)) ["zero", "skip author", "skip audience"],
-        checkV verbosity "--since 0 replays the whole matching history" $
+        check "--since 0 replays the whole matching history" $
           bodies content0 == Just ["zero", "one", "two"],
-        checkV verbosity "read-only replay leaves no state.json behind" $
+        check "read-only replay leaves no state.json behind" $
           not stateAfter1 && not stateAfter0,
-        checkV verbosity "replay watch is cancellable and leaves the log untouched" $
+        check "replay watch is cancellable and leaves the log untouched" $
           length stored == 5
             && case (outcome1, outcome0) of
               (Just (Left _), Just (Left _)) -> True
@@ -493,9 +492,9 @@ watchReplayWitness verbosity = do
   removePathForcibly root
   pure checks
 
-watchMalformedWitness :: Verbosity -> IO [Bool]
-watchMalformedWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "bus watch malformed log"
+watchMalformedWitness :: IO [Bool]
+watchMalformedWitness = do
+  putStrLn "bus watch malformed log"
   root <- tempRoot "free-agent-watch-malformed"
   TIO.writeFile
     (root </> "log.jsonl")
@@ -508,7 +507,7 @@ watchMalformedWitness verbosity = do
     captureWatch root (WatchCommand root spec) (threadDelay 200_000)
   afterBytes <- BS.readFile (root </> "state.json")
   check <-
-    checkV verbosity "a malformed log makes read-only watch fail loudly without output or state writes" $
+    check "a malformed log makes read-only watch fail loudly without output or state writes" $
       saved == Right ()
         && ( case outcome of
                Just (Left err) -> "malformed JSONL row" `T.isInfixOf` T.pack (displayException err)
@@ -519,9 +518,9 @@ watchMalformedWitness verbosity = do
   removePathForcibly root
   pure [check]
 
-watchLegacyWitness :: Verbosity -> IO [Bool]
-watchLegacyWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "bus watch legacy registration"
+watchLegacyWitness :: IO [Bool]
+watchLegacyWitness = do
+  putStrLn "bus watch legacy registration"
   root <- tempRoot "free-agent-watch-legacy"
   TIO.writeFile (root </> "log.jsonl") ""
   let out = root </> "watch.out"
@@ -549,12 +548,12 @@ watchLegacyWitness verbosity = do
         Left _ -> Nothing
   checks <-
     sequence
-      [ checkV verbosity "legacy watch registers positional and --to audience names" $
+      [ check "legacy watch registers positional and --to audience names" $
           registeredNames == Just (Set.fromList ["listener", "topic"]),
-        checkV verbosity "legacy watch still streams canonical JSONL rows for new posts" $
+        check "legacy watch still streams canonical JSONL rows for new posts" $
           decodeWatchLines content == Just stored
             && T.lines content == map encodeRow stored,
-        checkV verbosity "legacy follower is cancellable" $
+        check "legacy follower is cancellable" $
           case outcome of
             Just (Left _) -> True
             _ -> False

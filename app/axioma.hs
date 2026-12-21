@@ -19,9 +19,9 @@ import Axioma.Protocol.Refresh (refreshTopic)
 import Axioma.Protocol.RunnerTail (runnerTailTopic)
 import Axioma.Protocol.Runtime (runtimeTopic)
 import Axioma.Protocol.Stop (stopTopic)
-import Circuit.Axioma.Test (Topics, runAxioma)
+import Axioma.Run (Topic, runAxioma)
 
-topics :: Topics
+topics :: [Topic]
 topics =
   [ ("agent", "circuit agents, per-input emission, and streaming meetings", agentTopic),
     ("stdports", "process framing, death-as-content, merged stdio, and honest doubles (S1-S6)", stdPortsTopic),

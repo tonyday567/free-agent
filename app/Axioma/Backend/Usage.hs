@@ -5,9 +5,8 @@ module Axioma.Backend.Usage
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
-import Control.Monad (when)
 import Data.Either (fromRight, isLeft)
 import Data.Functor.Identity (Identity, runIdentity)
 import Data.Maybe (isJust)
@@ -36,20 +35,20 @@ import FreeAgent.Backend.Usage
 import System.Directory (createDirectoryIfMissing, removePathForcibly)
 import System.FilePath ((</>))
 
-usageTopic :: Verbosity -> IO [Bool]
-usageTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "Hermes latest-prompt usage"
+usageTopic :: IO [Bool]
+usageTopic = do
+  putStrLn "Hermes latest-prompt usage"
   let valid = "{\"model_config\":{\"_usage_anchor\":{\"prompt_tokens\":24111}},\"input_tokens\":18735}"
       stringConfig = "{\"model_config\":\"{\\\"_usage_anchor\\\":{\\\"prompt_tokens\\\":24111}}\"}"
   anchorChecks <-
     sequence
-      [ checkV verbosity "usage anchor beats cumulative input" $ promptTokensFromExport valid == Right 24111,
-        checkV verbosity "string-encoded live model_config unwraps" $ promptTokensFromExport stringConfig == Right 24111,
-        checkV verbosity "cumulative input alone is not a context measurement" $ isLeft (promptTokensFromExport "{\"input_tokens\":18735}"),
-        checkV verbosity "missing anchor is explicit" $ isLeft (promptTokensFromExport "{\"model_config\":{}}"),
-        checkV verbosity "fractional anchor is rejected" $ isLeft (promptTokensFromExport "{\"model_config\":{\"_usage_anchor\":{\"prompt_tokens\":1.5}}}"),
-        checkV verbosity "malformed export is rejected" $ isLeft (promptTokensFromExport "not-json"),
-        checkV verbosity "empty export is rejected" $ isLeft (promptTokensFromExport "")
+      [ check "usage anchor beats cumulative input" $ promptTokensFromExport valid == Right 24111,
+        check "string-encoded live model_config unwraps" $ promptTokensFromExport stringConfig == Right 24111,
+        check "cumulative input alone is not a context measurement" $ isLeft (promptTokensFromExport "{\"input_tokens\":18735}"),
+        check "missing anchor is explicit" $ isLeft (promptTokensFromExport "{\"model_config\":{}}"),
+        check "fractional anchor is rejected" $ isLeft (promptTokensFromExport "{\"model_config\":{\"_usage_anchor\":{\"prompt_tokens\":1.5}}}"),
+        check "malformed export is rejected" $ isLeft (promptTokensFromExport "not-json"),
+        check "empty export is rejected" $ isLeft (promptTokensFromExport "")
       ]
 
   let live =
@@ -76,23 +75,23 @@ usageTopic verbosity = do
           }
   identityChecks <-
     sequence
-      [ checkV verbosity "usage-file extracts the real session C/F/O identity" $ parsed == Right expected,
-        checkV verbosity "C/F/O shares divide by main mass" $ case parsed of
+      [ check "usage-file extracts the real session C/F/O identity" $ parsed == Right expected,
+        check "C/F/O shares divide by main mass" $ case parsed of
           Left _ -> False
           Right u ->
             let (c, f, o) = usageShares u
              in abs (c - 51.70) < 0.01 && abs (f - 47.57) < 0.01 && abs (o - 0.73) < 0.01,
-        checkV verbosity "usage-file render names unavailable context history" $ case parsed of
+        check "usage-file render names unavailable context history" $ case parsed of
           Left _ -> False
           Right u -> "ctx0=unavailable" `T.isInfixOf` renderUsageIdentity u && "compaction segments=unavailable" `T.isInfixOf` renderUsageIdentity u,
-        checkV verbosity "total-prompt accounting mismatch fails closed" $
+        check "total-prompt accounting mismatch fails closed" $
           isLeft (usageIdentityFromFile (T.replace "\"total_tokens\":33670" "\"total_tokens\":33671" live)),
-        checkV verbosity "cache traffic cannot exceed input" $
+        check "cache traffic cannot exceed input" $
           isLeft (usageIdentityFromFile (T.replace "\"cache_read_tokens\":17408" "\"cache_read_tokens\":33425" live)),
-        checkV verbosity "failed runs are not metered as live sessions" $
+        check "failed runs are not metered as live sessions" $
           isLeft (usageIdentityFromFile (T.replace "\"failed\":false" "\"failed\":true" live))
       ]
-  when (verbosity == Axioms) $ putStrLn "DSH native exact-token meter"
+  putStrLn "DSH native exact-token meter"
   let dshLog =
         T.unlines
           [ "{\"type\":\"session\",\"version\":4,\"id\":\"dsh-sid\",\"createdAt\":1,\"isSeeded\":false}",
@@ -107,9 +106,9 @@ usageTopic verbosity = do
       malformedUsage = T.replace "\"inputTokens\":10" "\"inputTokens\":-10" dshLog
   exactChecks <-
     sequence
-      [ checkV verbosity "DSH native log yields exact per-attempt prompt tokens (input + cache read/write)" $
+      [ check "DSH native log yields exact per-attempt prompt tokens (input + cache read/write)" $
           attemptPrompts == [1150, 520, 1210] && latestDsh == Just 1210,
-        checkV verbosity "DSH native log retains attempt metadata and used stream usage sample" $
+        check "DSH native log retains attempt metadata and used stream usage sample" $
           case parsedDsh of
             Right [_, attempt, message] ->
               dshAttemptTurn attempt == Just 1
@@ -119,14 +118,14 @@ usageTopic verbosity = do
                 && dshAttemptSeq message == Just 13
                 && dshAttemptReasoningTokens message == Just 2
             _ -> False,
-        checkV verbosity "malformed DSH usage fails closed" $ isLeft (parseDshSessionLog malformedUsage),
-        checkV verbosity "DSH log without exact assistant usage yields no meter" $
+        check "malformed DSH usage fails closed" $ isLeft (parseDshSessionLog malformedUsage),
+        check "DSH log without exact assistant usage yields no meter" $
           latestDshPromptTokens [] == Nothing && not (isJust (latestDshPromptTokens []))
       ]
   let acpOccupancyOnly = "{\"sessionUpdate\":\"usage_update\",\"used\":999999,\"size\":1000000}\n"
       occupancyParsed = parseDshSessionLog acpOccupancyOnly
   occupancyCheck <-
-    checkV verbosity "ACP usage_update occupancy frame never supplies the exact native refresh meter" $
+    check "ACP usage_update occupancy frame never supplies the exact native refresh meter" $
       case occupancyParsed of
         Right attempts -> null attempts && latestDshPromptTokens attempts == Nothing
         Left _ -> False
@@ -176,28 +175,28 @@ usageTopic verbosity = do
       mutantFallback = Right (MeterSample "dsh-sid" 999999)
   meterChecks <-
     sequence
-      [ checkV verbosity "DSH session id resolves native log and returns exact latest prompt tokens" $
+      [ check "DSH session id resolves native log and returns exact latest prompt tokens" $
           meterResult == Right ("dsh-sid", 1210),
-        checkV verbosity "missing DSH session evidence fails closed rather than falling back to occupancy" $
+        check "missing DSH session evidence fails closed rather than falling back to occupancy" $
           isLeft missingMeter,
-        checkV verbosity "pure meter calculations produce explicit samples" $
+        check "pure meter calculations produce explicit samples" $
           hermesExportSample "hermes-sid" valid == Right (MeterSample "hermes-sid" 24111)
             && dshLogSample "dsh-sid" "/native/session.v4.jsonl" dshLog == Right (MeterSample "dsh-sid" 1210),
-        checkV verbosity "scripted pure legs and production IO run the same canonical meter transitions" $
+        check "scripted pure legs and production IO run the same canonical meter transitions" $
           scriptedDsh == Right (MeterSample "dsh-sid" 1210)
             && scriptedHermes == Right (MeterSample "hermes-sid" 321)
             && scriptedIdentity == parsed
             && fmap (\(MeterSample sid tokens) -> (sid, tokens)) scriptedDsh == meterResult
             && productionIdentity == parsed,
-        checkV verbosity "effect legs are substitutable without rewriting caller transitions" $
+        check "effect legs are substitutable without rewriting caller transitions" $
           alternateDsh == Right (MeterSample "dsh-sid" 42),
-        checkV verbosity "missing native log and ACP occupancy-only log fail closed" $
+        check "missing native log and ACP occupancy-only log fail closed" $
           isLeft missingLogMeter && isLeft occupancyMeter,
-        checkV verbosity "named mutation: dropping cache-write tokens fails the exact prompt-token witness" $
+        check "named mutation: dropping cache-write tokens fails the exact prompt-token witness" $
           cacheWitness attemptPrompts && not (cacheWitness mutantCachePrompts),
-        checkV verbosity "named mutation: summing attempts instead of taking the latest fails the meter witness" $
+        check "named mutation: summing attempts instead of taking the latest fails the meter witness" $
           latestWitness latestDshPromptTokens && not (latestWitness mutantLatest),
-        checkV verbosity "named mutation: occupancy or missing-log fallback fails the fail-closed witness" $
+        check "named mutation: occupancy or missing-log fallback fails the fail-closed witness" $
           isLeft missingLogMeter && isLeft occupancyMeter && not (isLeft mutantFallback)
       ]
   removePathForcibly dshRoot

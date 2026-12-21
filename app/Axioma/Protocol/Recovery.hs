@@ -6,14 +6,13 @@ module Axioma.Protocol.Recovery
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Post (OPost (..), Post (..), edge, node, post, to)
 import Control.Concurrent (Chan, newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, wait, withAsync)
-import Control.Monad (when)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -30,9 +29,9 @@ import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((-<.>), (</>))
 import System.Timeout (timeout)
 
-recoveryTopic :: Verbosity -> IO [Bool]
-recoveryTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "detached recovery with a no-prompt recovery recipe"
+recoveryTopic :: IO [Bool]
+recoveryTopic = do
+  putStrLn "detached recovery with a no-prompt recovery recipe"
   root <- tempRoot "free-agent-detached-recovery"
   TIO.writeFile (root </> "log.jsonl") ""
   let sessionFile = root </> "seat.sid"
@@ -65,7 +64,7 @@ recoveryTopic verbosity = do
             && readTransaction bus "seat" == Just 1
         Left _ -> False
   reattachCheck <-
-    checkV verbosity "gateway disconnect reattaches without a prompt and settles once" $
+    check "gateway disconnect reattaches without a prompt and settles once" $
       outcome == Just (Right ())
         && settled
         && session == "session-1"
@@ -79,7 +78,7 @@ recoveryTopic verbosity = do
         && all ((== [0]) . edge) (filter ((`elem` [["started"], ["reply"], ["completed"]]) . to) posts)
   removePathForcibly root
 
-  when (verbosity == Axioms) $ putStrLn "continuation round when no recovery recipe exists"
+  putStrLn "continuation round when no recovery recipe exists"
   contRoot <- tempRoot "free-agent-continuation"
   TIO.writeFile (contRoot </> "log.jsonl") ""
   let contSessionFile = contRoot </> "seat.sid"
@@ -117,7 +116,7 @@ recoveryTopic verbosity = do
           && T.count "(Recovery round" callText == 2
           && length (filter ("prompt:" `T.isPrefixOf`) contCalls) == 4
   continuationCheck <-
-    checkV verbosity "no recovery recipe continues each detached batch in its saved session" $
+    check "no recovery recipe continues each detached batch in its saved session" $
       contOutcome == Just (Right ())
         && contSettled
         && continuedPrompt

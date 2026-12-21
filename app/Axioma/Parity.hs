@@ -12,15 +12,14 @@ module Axioma.Parity
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Parser.Json (Json (..), decodeJson)
 import Circuit.Post (OPost (..), Post (..), edge, from, post, to)
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, SomeException, bracket, finally, try)
-import Control.Monad (when)
 import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
@@ -547,8 +546,8 @@ freshTurnsAgree h1 h2 d1 d2 =
     && nonEmptySid d1
     && tsSession d1 == tsSession d2
 
-scenarioFreshSecond :: Verbosity -> IO [Bool]
-scenarioFreshSecond verbosity = do
+scenarioFreshSecond :: IO [Bool]
+scenarioFreshSecond = do
   envH <- newParityEnv "h-fresh"
   envD <- newParityEnv "d-fresh"
   let requestOne = defaultRequest "probe PARITY_REPLY=agreed"
@@ -588,10 +587,10 @@ scenarioFreshSecond verbosity = do
         _ -> False
   checks <-
     sequence
-      [ checkV verbosity "scenario 1 fresh session and second turn: Hermes and DSH agree on reply, settlement, and continued session identity" $
+      [ check "scenario 1 fresh session and second turn: Hermes and DSH agree on reply, settlement, and continued session identity" $
           hStartup == Nothing && dStartup == Nothing && bothCompleted && agrees && sidAgree && callsAgree && framesAgree,
-        checkV verbosity "scenario 1 capability boundary: Hermes file/one-shot and DSH server/incremental are recorded, not flattened" capsRecorded,
-        checkV verbosity "mutation: changed second-turn session identity fails the fresh/second comparison" mutationRejected
+        check "scenario 1 capability boundary: Hermes file/one-shot and DSH server/incremental are recorded, not flattened" capsRecorded,
+        check "mutation: changed second-turn session identity fails the fresh/second comparison" mutationRejected
       ]
   removePathForcibly (peRoot envH)
   removePathForcibly (peRoot envD)
@@ -609,8 +608,8 @@ resumeTranscriptAgree frames =
   any ("session/resume" `T.isInfixOf`) frames
     && not (any ("session/new" `T.isInfixOf`) frames)
 
-scenarioRestartResume :: Verbosity -> IO [Bool]
-scenarioRestartResume verbosity = do
+scenarioRestartResume :: IO [Bool]
+scenarioRestartResume = do
   envH <- newParityEnv "h-resume"
   envD <- newParityEnv "d-resume"
   let r1 = defaultRequest "probe PARITY_REPLY=resumed-one"
@@ -665,7 +664,7 @@ scenarioRestartResume verbosity = do
       dExplicitSidUnchanged = dExplicitSidAfter == dSid2
   checks <-
     sequence
-      [ checkV verbosity "scenario 2 process restart and native resume: both retain stored session id and complete a resumed turn" $
+      [ check "scenario 2 process restart and native resume: both retain stored session id and complete a resumed turn" $
           hStartup1 == Nothing
             && hStartup2 == Nothing
             && dStartup1 == Nothing
@@ -676,8 +675,8 @@ scenarioRestartResume verbosity = do
             && dshResumed
             && dshFirstFresh
             && dshClosed,
-        checkV verbosity "mutation: a second-turn session/new transcript fails the native-resume comparison" mutationRejected,
-        checkV verbosity "scenario 2 capability boundary: explicit ResumeSession is accepted by Hermes FileSessions; DSH ServerSessions (session bound at open) refuses SendUnsupportedSession without prompting or changing the stored id" $
+        check "mutation: a second-turn session/new transcript fails the native-resume comparison" mutationRejected,
+        check "scenario 2 capability boundary: explicit ResumeSession is accepted by Hermes FileSessions; DSH ServerSessions (session bound at open) refuses SendUnsupportedSession without prompting or changing the stored id" $
           hExplicitOk && dExplicitRefused && dExplicitNoPrompt && dExplicitSidUnchanged
       ]
   removePathForcibly (peRoot envH)
@@ -691,8 +690,8 @@ scenarioRestartResume verbosity = do
 orderedDshTopics :: [Text]
 orderedDshTopics = ["thought", "tool", "reply", "tool", "usage"]
 
-scenarioOrderedEvents :: Verbosity -> IO [Bool]
-scenarioOrderedEvents verbosity = do
+scenarioOrderedEvents :: IO [Bool]
+scenarioOrderedEvents = do
   envH <- newParityEnv "h-ordered"
   envD <- newParityEnv "d-ordered"
   let request = defaultRequest "PARITY_ORDERED PARITY_REPLY=ordered"
@@ -716,10 +715,10 @@ scenarioOrderedEvents verbosity = do
       mutationOrdered = sharedAgree && dshOrdered && swapped /= orderedDshTopics
   checks <-
     sequence
-      [ checkV verbosity "scenario 3 ordered events: shared reply/settlement agree; Hermes is one-shot reply only and DSH carries native ordered thought/tool/usage extension" $
+      [ check "scenario 3 ordered events: shared reply/settlement agree; Hermes is one-shot reply only and DSH carries native ordered thought/tool/usage extension" $
           hStartup == Nothing && dStartup == Nothing && orderedAgree && dshContext == Just (BackendContextUsage 999999 (Just 1000000)),
-        checkV verbosity "mutation: swapping ordered DSH event order fails the ordered-event comparison" mutationOrdered,
-        checkV verbosity "mutation: divergent reply text fails the shared-turn comparison" $
+        check "mutation: swapping ordered DSH event order fails the ordered-event comparison" mutationOrdered,
+        check "mutation: divergent reply text fails the shared-turn comparison" $
           case (hSum, dSum) of
             (Just h, Just d) -> sharedAgree && not (sharedTurnAgree h (d {tsReply = "different"}))
             _ -> False
@@ -773,8 +772,8 @@ closeAgree hermesSend dshSend frames =
     && dshSend == Left SendClosed
     && any ("session/close" `T.isInfixOf`) frames
 
-scenarioLifecycle :: Verbosity -> IO [Bool]
-scenarioLifecycle verbosity = do
+scenarioLifecycle :: IO [Bool]
+scenarioLifecycle = do
   -- cancellation
   envHC <- newParityEnv "h-cancel"
   envDC <- newParityEnv "d-cancel"
@@ -845,10 +844,10 @@ scenarioLifecycle verbosity = do
           && hCancelGroupDead
           && hCancelPostClose == Left SendClosed
           && maybe False ((== "cancelled") . tsKind) hCancelSummary
-  cancelVerdict <- checkV verbosity "scenario 4a cancellation: both terminate Cancelled and cancelSession observes the terminal outcome" cancelCheck
-  cancelMutationVerdict <- checkV verbosity "mutation: a completed outcome fails the cancellation comparison" cancelMutation
+  cancelVerdict <- check "scenario 4a cancellation: both terminate Cancelled and cancelSession observes the terminal outcome" cancelCheck
+  cancelMutationVerdict <- check "mutation: a completed outcome fails the cancellation comparison" cancelMutation
   cancelLifecycleVerdict <-
-    checkV verbosity "scenario 4a CLI/Hermes cancellation: prompt cancel, process group and child dead, non-zero Cancelled evidence, post-close SendClosed" cancelLifecycleCheck
+    check "scenario 4a CLI/Hermes cancellation: prompt cancel, process group and child dead, non-zero Cancelled evidence, post-close SendClosed" cancelLifecycleCheck
 
   -- normal completion racing a late cancel: must stay Completed, not masked
   let raceMarker = peRoot envHR </> "hermes-race"
@@ -889,11 +888,11 @@ scenarioLifecycle verbosity = do
       raceMutationRejected = raceCompleted && not (raceCompletedWitness raceSummaryMasked)
       raceLifecycle = raceCompleted && raceChildDead && raceGroupDead && racePostClose == Left SendClosed
   raceVerdict <-
-    checkV verbosity "scenario 4a normal completion racing a late cancel remains Completed and is not masked as Cancelled" raceCompleted
+    check "scenario 4a normal completion racing a late cancel remains Completed and is not masked as Cancelled" raceCompleted
   raceMutationVerdict <-
-    checkV verbosity "mutation: masking a completed race outcome as Cancelled fails the normal-completion witness" raceMutationRejected
+    check "mutation: masking a completed race outcome as Cancelled fails the normal-completion witness" raceMutationRejected
   raceLifecycleVerdict <-
-    checkV verbosity "scenario 4a race cleanup: late-cancel child/group dead and post-close send SendClosed" raceLifecycle
+    check "scenario 4a race cleanup: late-cancel child/group dead and post-close send SendClosed" raceLifecycle
 
   -- failure
   envHF <- newParityEnv "h-fail"
@@ -915,9 +914,9 @@ scenarioLifecycle verbosity = do
         (Just h, Just d) -> failAgree && not (tsKind h == "completed" || tsKind d == "completed")
         _ -> False
   failVerdict <-
-    checkV verbosity "scenario 4b failures: both settle Failed with empty reply; Hermes ProcessFailure and DSH ProtocolFailure remain backend-native" $
+    check "scenario 4b failures: both settle Failed with empty reply; Hermes ProcessFailure and DSH ProtocolFailure remain backend-native" $
       hFailStartup == Nothing && dFailStartup == Nothing && failAgree
-  failMutationVerdict <- checkV verbosity "mutation: treating a failed turn as completed fails the failure comparison" failMutation
+  failMutationVerdict <- check "mutation: treating a failed turn as completed fails the failure comparison" failMutation
 
   -- explicit close
   envHX <- newParityEnv "h-close"
@@ -937,8 +936,8 @@ scenarioLifecycle verbosity = do
       pure (leftover, frames)
   let closeCheck = closeAgree hCloseSend dCloseSend dCloseFrames
       closeMutation = closeCheck && not (closeAgree hCloseSend dCloseSend (filter (not . T.isInfixOf "session/close") dCloseFrames))
-  closeVerdict <- checkV verbosity "scenario 4c explicit close: both reject later sends with SendClosed; DSH sends session/close before closing its process" closeCheck
-  closeMutationVerdict <- checkV verbosity "mutation: missing session/close frame fails the clean-close comparison" closeMutation
+  closeVerdict <- check "scenario 4c explicit close: both reject later sends with SendClosed; DSH sends session/close before closing its process" closeCheck
+  closeMutationVerdict <- check "mutation: missing session/close frame fails the clean-close comparison" closeMutation
 
   -- stale resume: both recover with a fresh retry after a stale stored session
   envHS <- newParityEnv "h-stale"
@@ -979,9 +978,9 @@ scenarioLifecycle verbosity = do
       -- Named asymmetric-recovery mutant: DSH stale recovery is dropped while
       -- Hermes remains recovered; the agreement witness must fail.
       staleMutation = staleAgree && not (staleRecoveryAgrees hermesRecovered False)
-  staleVerdict <- checkV verbosity "scenario 4d stale session recovery: both Hermes and DSH retry fresh after a stale stored session and complete the seat with a new session id" staleAgree
+  staleVerdict <- check "scenario 4d stale session recovery: both Hermes and DSH retry fresh after a stale stored session and complete the seat with a new session id" staleAgree
   staleMutationVerdict <-
-    checkV verbosity "mutation: asymmetric stale recovery (DSH missing fresh retry) fails the stale-recovery agreement" staleMutation
+    check "mutation: asymmetric stale recovery (DSH missing fresh retry) fails the stale-recovery agreement" staleMutation
 
   -- unrelated resume failure remains a startup failure, not stale recovery
   envDB <- newParityEnv "d-broken"
@@ -1000,7 +999,7 @@ scenarioLifecycle verbosity = do
             [(_, Left SendClosed)] -> True
             _ -> False
   brokenVerdict <-
-    checkV verbosity "scenario 4d unrelated resume failure remains a startup failure without stale fresh fallback or prompt" $
+    check "scenario 4d unrelated resume failure remains a startup failure without stale fresh fallback or prompt" $
       dBrokenFailure && dBrokenNoFallback
   removePathForcibly (peRoot envHC)
   removePathForcibly (peRoot envDC)
@@ -1074,8 +1073,8 @@ runRefreshSeat root backend meter sessionFile promptText = do
         (runRefreshedSeatWithMeter meter agents (Right initialBus) reboot seat backend parityRunAgent)
   readLogStrict (root </> "log.jsonl")
 
-scenarioExactRefresh :: Verbosity -> IO [Bool]
-scenarioExactRefresh verbosity = do
+scenarioExactRefresh :: IO [Bool]
+scenarioExactRefresh = do
   envH <- newParityEnv "h-refresh"
   envD <- newParityEnv "d-refresh"
   let promptHigh = "probe PARITY_REPLY=refreshed PARITY_TOKENS=150000"
@@ -1105,7 +1104,7 @@ scenarioExactRefresh verbosity = do
           && all (T.isInfixOf "refresh prompt tokens: 150000") (take 1 dHandoff)
           && any (T.isInfixOf "previous session:") (take 1 hHandoff)
           && any (T.isInfixOf "previous session:") (take 1 dHandoff)
-  highCheck <- checkV verbosity "scenario 5a exact-token refresh: both Hermes usage anchor and DSH native per-attempt tokens trigger the same 150000 handoff with archive facts" handoffAgrees
+  highCheck <- check "scenario 5a exact-token refresh: both Hermes usage anchor and DSH native per-attempt tokens trigger the same 150000 handoff with archive facts" handoffAgrees
 
   -- low native tokens with high ACP occupancy never trigger refresh or supply meter
   envHL <- newParityEnv "h-low"
@@ -1134,8 +1133,8 @@ scenarioExactRefresh verbosity = do
       occupancyMutation =
         refreshMeterAgree 1000 999999 150000 False
           && not (refreshMeterAgree 1000 999999 150000 True)
-  lowCheck <- checkV verbosity "scenario 5b occupancy boundary: low exact native tokens stay below threshold while ACP usage_update occupancy 999999 is retained only as evidence" lowAgree
-  occupancyMutationCheck <- checkV verbosity "mutation: substituting ACP occupancy for the exact refresh meter fails the refresh comparison" occupancyMutation
+  lowCheck <- check "scenario 5b occupancy boundary: low exact native tokens stay below threshold while ACP usage_update occupancy 999999 is retained only as evidence" lowAgree
+  occupancyMutationCheck <- check "mutation: substituting ACP occupancy for the exact refresh meter fails the refresh comparison" occupancyMutation
   removePathForcibly (peRoot envH)
   removePathForcibly (peRoot envD)
   removePathForcibly (peRoot envHL)
@@ -1186,8 +1185,8 @@ publicationAgree hPosts dPosts hCursor hTxn dCursor dTxn =
       "started" : _ -> True
       _ -> False
 
-scenarioPublication :: Verbosity -> IO [Bool]
-scenarioPublication verbosity = do
+scenarioPublication :: IO [Bool]
+scenarioPublication = do
   envH <- newParityEnv "h-publication"
   envD <- newParityEnv "d-publication"
   let promptText = "PARITY_ORDERED PARITY_REPLY=ordered"
@@ -1210,8 +1209,8 @@ scenarioPublication verbosity = do
           && not (publicationAgree hView dView hCursor hTxn (Just 0) dTxn)
   checks <-
     sequence
-      [ checkV verbosity "scenario 6 publication: Hermes and DSH share start/reply/completed/assembled semantics, ancestry, cursor and transaction settlement, with DSH native event order" agrees,
-        checkV verbosity "mutation: wrong transaction or ancestry settlement fails the publication comparison" (mutationEdge && mutationOrder)
+      [ check "scenario 6 publication: Hermes and DSH share start/reply/completed/assembled semantics, ancestry, cursor and transaction settlement, with DSH native event order" agrees,
+        check "mutation: wrong transaction or ancestry settlement fails the publication comparison" (mutationEdge && mutationOrder)
       ]
   removePathForcibly (peRoot envH)
   removePathForcibly (peRoot envD)
@@ -1229,8 +1228,8 @@ idleAgree hermesCalls dshFrames hermesAfterClose dshAfterClose =
     && hermesAfterClose == Left SendClosed
     && dshAfterClose == Left SendClosed
 
-scenarioIdleShutdown :: Verbosity -> IO [Bool]
-scenarioIdleShutdown verbosity = do
+scenarioIdleShutdown :: IO [Bool]
+scenarioIdleShutdown = do
   envH <- newParityEnv "h-idle"
   envD <- newParityEnv "d-idle"
   (hStartup, hAfterClose) <-
@@ -1255,8 +1254,8 @@ scenarioIdleShutdown verbosity = do
       mutationRejected = agrees && not (idleAgree hCalls (dFrames <> ["{\"method\":\"session/prompt\"}"]) hAfterClose dAfterClose)
   checks <-
     sequence
-      [ checkV verbosity "scenario 7 idle and clean shutdown: both stay prompt-free while idle, close cleanly (DSH session/close), and reject later sends" (agrees && closePresent),
-        checkV verbosity "mutation: an idle prompt or non-closed send fails the idle/shutdown comparison" mutationRejected
+      [ check "scenario 7 idle and clean shutdown: both stay prompt-free while idle, close cleanly (DSH session/close), and reject later sends" (agrees && closePresent),
+        check "mutation: an idle prompt or non-closed send fails the idle/shutdown comparison" mutationRejected
       ]
   removePathForcibly (peRoot envH)
   removePathForcibly (peRoot envD)
@@ -1266,14 +1265,14 @@ scenarioIdleShutdown verbosity = do
 -- Topic
 -- ---------------------------------------------------------------------------
 
-parityTopic :: Verbosity -> IO [Bool]
-parityTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "scripted Hermes/DSH differential parity matrix"
-  s1 <- scenarioFreshSecond verbosity
-  s2 <- scenarioRestartResume verbosity
-  s3 <- scenarioOrderedEvents verbosity
-  s4 <- scenarioLifecycle verbosity
-  s5 <- scenarioExactRefresh verbosity
-  s6 <- scenarioPublication verbosity
-  s7 <- scenarioIdleShutdown verbosity
+parityTopic :: IO [Bool]
+parityTopic = do
+  putStrLn "scripted Hermes/DSH differential parity matrix"
+  s1 <- scenarioFreshSecond
+  s2 <- scenarioRestartResume
+  s3 <- scenarioOrderedEvents
+  s4 <- scenarioLifecycle
+  s5 <- scenarioExactRefresh
+  s6 <- scenarioPublication
+  s7 <- scenarioIdleShutdown
   pure (concat [s1, s2, s3, s4, s5, s6, s7])

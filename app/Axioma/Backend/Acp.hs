@@ -6,13 +6,12 @@ module Axioma.Backend.Acp
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Control.Exception (IOException, bracket, throwIO, try)
-import Control.Monad (when)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe, isNothing, mapMaybe)
 import Data.Text qualified as T
@@ -137,13 +136,13 @@ import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
 
-acpTopic :: Verbosity -> IO [Bool]
-acpTopic verbosity = do
+acpTopic :: IO [Bool]
+acpTopic = do
   -- A scripted NDJSON peer answers initialize / session/new / prompt with
   -- a streamed agent_message_chunk in memory. Counterexample: a peer whose
   -- response id does not echo the request hangs the turn; a chunk that is not
   -- a session/update notification leaves the reply empty.
-  when (verbosity == Axioms) $ putStrLn "ACP seat (R2a)"
+  putStrLn "ACP seat (R2a)"
 
   protocolChecks <- do
     let ridOf line = case decodeJson (encodeUtf8 line) of
@@ -160,21 +159,21 @@ acpTopic verbosity = do
     _ <- acpInitialize client 1_000_000
     (msid, _) <- acpNewSession client 1_000_000 "."
     sessionCheck <-
-      checkV verbosity "R2a initialize and session/new yield the peer's session id" $
+      check "R2a initialize and session/new yield the peer's session id" $
         msid == Just "fake-session"
     let sid = fromMaybe "fake-session" msid
     result <- acpPrompt client 1_000_000 sid "You are terse.\n\nUser messages:\nhello\n"
     replyCheck <-
-      checkV verbosity "R2a the ACP prompt returns the streamed chunk" $
+      check "R2a the ACP prompt returns the streamed chunk" $
         prReply result == "acp says hi"
     pure [sessionCheck, replyCheck]
 
-  bodyChecks <- acpBodyWitness verbosity
-  dshChecks <- dshProtocolWitnesses verbosity
+  bodyChecks <- acpBodyWitness
+  dshChecks <- dshProtocolWitnesses
   pure (protocolChecks <> bodyChecks <> dshChecks)
 
-acpBodyWitness :: Verbosity -> IO [Bool]
-acpBodyWitness verbosity = do
+acpBodyWitness :: IO [Bool]
+acpBodyWitness = do
   root <- tempRoot "free-agent-acp-body"
   let evidenceFile = root </> "evidence.txt"
       transcriptFile = root </> "acp-transcript.jsonl"
@@ -209,7 +208,7 @@ acpBodyWitness verbosity = do
   constructed <- acquire
   quietTranscript <- TIO.readFile transcriptFile
   constructionCheck <-
-    checkV verbosity "quiet construction retains SessionId without sending a prompt" $
+    check "quiet construction retains SessionId without sending a prompt" $
       dshSession constructed == "body-session"
         && not ("session/prompt" `T.isInfixOf` quietTranscript)
   let (initialise, Channel commitBody emitBody) = dshBody (dshPromptLegs client (pure ())) (clientPolicy client 2_000_000) constructed
@@ -220,7 +219,7 @@ acpBodyWitness verbosity = do
   seeded <- runK initialise Cancel
   cancelTranscript <- TIO.readFile transcriptFile
   cancelCheck <-
-    checkV verbosity "Cancel is an ordinary first act and does not acquire a prompt branch" $
+    check "Cancel is an ordinary first act and does not acquire a prompt branch" $
       "session/cancel" `T.isInfixOf` cancelTranscript
         && not ("session/prompt" `T.isInfixOf` cancelTranscript)
         && case dshPhase seeded of
@@ -228,7 +227,7 @@ acpBodyWitness verbosity = do
           _ -> False
   first <- runK commitBody (seeded, Prompt "first")
   promptCheck <-
-    checkV verbosity "an ordinary Prompt after seeding commits against the quiet session" $
+    check "an ordinary Prompt after seeding commits against the quiet session" $
       dshSession first == "body-session"
         && case dshPhase first of
           AcpAwaiting _ _ -> True
@@ -239,7 +238,7 @@ acpBodyWitness verbosity = do
       (thoughtChannel, thought) <- step observer first
       thoughtCount <- currentTokens observer
       thoughtCheck <-
-        checkV verbosity "the first emit is a live thought chunk before reply or settlement" $
+        check "the first emit is a live thought chunk before reply or settlement" $
           thoughtCount == TokenCount 2
             && case thought of
               AcpProtocol raw -> frameUpdate raw == Just (AgentThoughtChunk "two thoughts")
@@ -247,7 +246,7 @@ acpBodyWitness verbosity = do
       (maintenanceChannel, maintenance) <- step observer thoughtChannel
       maintenanceCount <- currentTokens observer
       maintenanceCheck <-
-        checkV verbosity "reverse RPC is protocol maintenance with no update or token output" $
+        check "reverse RPC is protocol maintenance with no update or token output" $
           maintenanceCount == TokenCount 2
             && case maintenance of
               AcpProtocol raw -> frameUpdate raw == Nothing
@@ -255,20 +254,20 @@ acpBodyWitness verbosity = do
       (replyChannel, reply) <- step observer maintenanceChannel
       replyCount <- currentTokens observer
       replyCheck <-
-        checkV verbosity "reply text commits independently after thought" $
+        check "reply text commits independently after thought" $
           replyCount == TokenCount 4
             && case reply of
               AcpProtocol raw -> frameUpdate raw == Just (AgentMessageChunk "two replies")
               _ -> False
       (responseChannel, response) <- step observer replyChannel
-      responseCheck <- checkV verbosity "the correlated stop frame starts draining rather than settling early" $
+      responseCheck <- check "the correlated stop frame starts draining rather than settling early" $
         case (response, dshPhase responseChannel) of
           (AcpProtocol _, AcpDraining _ _) -> True
           _ -> False
       (usageChannel, usage) <- step observer responseChannel
       usageCount <- currentTokens observer
       usageCheck <-
-        checkV verbosity "trailing usage stays ordered and does not invent generated tokens" $
+        check "trailing usage stays ordered and does not invent generated tokens" $
           usageCount == TokenCount 4
             && case usage of
               AcpProtocol raw -> case frameUpdate raw of
@@ -280,7 +279,7 @@ acpBodyWitness verbosity = do
         AcpPromptDone terminalResponse messages -> pure (settled, promptResult terminalResponse messages, [thoughtCheck, maintenanceCheck, replyCheck, responseCheck, usageCheck])
         _ -> error "ACP Body did not settle after its bounded drain"
   terminalCheck <-
-    checkV verbosity "one terminal result retains ordered thought, reply, usage, stop, and raw frames" $
+    check "one terminal result retains ordered thought, reply, usage, stop, and raw frames" $
       prReply result == "two replies"
         && prThoughts result == "two thoughts"
         && prStopReason result == Just "end_turn"
@@ -288,21 +287,21 @@ acpBodyWitness verbosity = do
         && case prUpdates result of
           [AgentThoughtChunk _, AgentMessageChunk _, UsageUpdate _] -> True
           _ -> False
-  reuseCheck <- checkV verbosity "the settled channel is reusable by a later commit" $
+  reuseCheck <- check "the settled channel is reusable by a later commit" $
     case dshPhase done of
       AcpDone -> True
       _ -> False
   later <- runK commitBody (done, Prompt "second")
   (laterReplyChannel, laterReply) <- runK emitBody later
   laterCommitCheck <-
-    checkV verbosity "later commit uses the same session and emits its own reply" $
+    check "later commit uses the same session and emits its own reply" $
       dshSession laterReplyChannel == "body-session"
         && case laterReply of
           AcpProtocol raw -> frameUpdate raw == Just (AgentMessageChunk "later reply")
           _ -> False
   (laterResponseChannel, _) <- runK emitBody laterReplyChannel
   (laterDone, laterTerminal) <- runK emitBody laterResponseChannel
-  laterSettledCheck <- checkV verbosity "later prompt also settles exactly once" $
+  laterSettledCheck <- check "later prompt also settles exactly once" $
     case (laterTerminal, dshPhase laterDone) of
       (AcpPromptDone response messages, AcpDone) ->
         let value = promptResult response messages
@@ -313,7 +312,7 @@ acpBodyWitness verbosity = do
   activity <- TIO.readFile activityFile
   busExists <- doesFileExist (root </> "log.jsonl")
   localCheck <-
-    checkV verbosity "reverse RPC was answered and activity stayed on a local surface" $
+    check "reverse RPC was answered and activity stayed on a local surface" $
       "fs/read_text_file" `T.isInfixOf` transcript
         && "local evidence" `T.isInfixOf` transcript
         && not (T.null activity)
@@ -1539,73 +1538,73 @@ wrapperA12Witness =
         && closeDecisionWitness acpCloseDecision
         && noneResult == (Nothing, [])
 
-a1a2Witnesses :: Verbosity -> IO [Bool]
-a1a2Witnesses verbosity = do
-  when (verbosity == Axioms) $ putStrLn "ACP A1+A2 client exchange, reverse-RPC, selection, typed body, adapter"
+a1a2Witnesses :: IO [Bool]
+a1a2Witnesses = do
+  putStrLn "ACP A1+A2 client exchange, reverse-RPC, selection, typed body, adapter"
   sequence
-    [ checkV verbosity "wire builders encode request/result/error/cancel JSON-RPC frames purely" wireBuilderWitness,
-      checkV verbosity "client request pure frame decision waits on wrong response id, answers reverse-RPC, and settles on matching id" (requestFrameWitness acpRequestFrame),
-      checkV verbosity "named mutation: accept wrong response id fails the client request frame witness" (requestFrameWitness acpRequestFrame && not (requestFrameWitness mutantAcceptWrongResponse)),
-      checkV verbosity "scripted client request answers reverse-RPC through the exchange leg before settling" (requestReverseWitness scriptExchangeLegs),
-      checkV verbosity "named mutation: answering reverse-RPC incorrectly fails the client exchange reverse witness" (requestReverseWitness scriptExchangeLegs && not (requestReverseWitness mutantWrongReverseLegs)),
-      checkV verbosity "supplied-clock request exchange anchors deadline after send/afterSend and passes remaining budget to reads" (requestClockWitness scriptExchangeLegs),
-      checkV verbosity "named mutation: ignoring supplied clock/deadline fails the supplied-clock request witness" (requestClockWitness scriptExchangeLegs && not (requestClockWitness mutantStuckClockLegs)),
-      checkV verbosity "pure reverse-RPC plan covers read/write/permission/unsupported under Kimi and DSH profiles" (reversePlanWitness acpReversePlan),
-      checkV verbosity "named mutation: incorrect reverse-RPC plan fails the pure reverse-RPC witness" (reversePlanWitness acpReversePlan && not (reversePlanWitness mutantReversePlanWrong)),
-      checkV verbosity "pure/scripted selection applies model then reasoning and rejects advertised mismatch before any set-config or prompt" (selectionWitness acpCheckSelectionOption && selectionCanonicalWitness),
-      checkV verbosity "named mutation: mismatch still prompts fails the selection witness" (selectionWitness acpCheckSelectionOption && not (selectionWitness mutantSelectionIgnoreMismatch)),
-      checkV verbosity "named mutation: skipping drain policy fails the drained settlement witness" (drainLatencyWitness dshEmit && not (drainLatencyWitness mutantSkipDrainEmit)),
-      checkV verbosity "named mutation: clearing poisoned timeout fails the timeout poison witness" (poisonTimeoutWitness dshEmit && not (poisonTimeoutWitness mutantClearPoisonEmit)),
-      checkV verbosity "typed prompt body surfaces AcpProtocolError values and adapter error mapping preserves failure text" typedBodyErrorWitness,
-      checkV verbosity "scripted adapter drive projects incremental/non-incremental outputs and typed body error without hidden outcome policy" adapterDriveWitness,
-      checkV verbosity "pure adapter startup response classification maps initialize/new/resume outcomes with evidence" startupOutcomeWitness,
-      checkV verbosity "pure adapter terminal outcome maps timeout/error/cancel/stops/empty/usage with evidence" (terminalOutcomeWitness acpPromptOutcome),
-      checkV verbosity "named mutation: mapping terminal ACP outcome wrong fails the adapter outcome witness" (terminalOutcomeWitness acpPromptOutcome && not (terminalOutcomeWitness mutantMapTerminalOutcome)),
-      checkV verbosity "pure adapter close decision and scripted close legs order mark/cancel/close only for timeout/error paths" (closeDecisionWitness acpCloseDecision && scriptedCloseLegsWitness),
-      checkV verbosity "wrapper refusal: canonical A1+A2 transitions shared pure/scripted/production, bypass fails named witness, legs substitutable" wrapperA12Witness
+    [ check "wire builders encode request/result/error/cancel JSON-RPC frames purely" wireBuilderWitness,
+      check "client request pure frame decision waits on wrong response id, answers reverse-RPC, and settles on matching id" (requestFrameWitness acpRequestFrame),
+      check "named mutation: accept wrong response id fails the client request frame witness" (requestFrameWitness acpRequestFrame && not (requestFrameWitness mutantAcceptWrongResponse)),
+      check "scripted client request answers reverse-RPC through the exchange leg before settling" (requestReverseWitness scriptExchangeLegs),
+      check "named mutation: answering reverse-RPC incorrectly fails the client exchange reverse witness" (requestReverseWitness scriptExchangeLegs && not (requestReverseWitness mutantWrongReverseLegs)),
+      check "supplied-clock request exchange anchors deadline after send/afterSend and passes remaining budget to reads" (requestClockWitness scriptExchangeLegs),
+      check "named mutation: ignoring supplied clock/deadline fails the supplied-clock request witness" (requestClockWitness scriptExchangeLegs && not (requestClockWitness mutantStuckClockLegs)),
+      check "pure reverse-RPC plan covers read/write/permission/unsupported under Kimi and DSH profiles" (reversePlanWitness acpReversePlan),
+      check "named mutation: incorrect reverse-RPC plan fails the pure reverse-RPC witness" (reversePlanWitness acpReversePlan && not (reversePlanWitness mutantReversePlanWrong)),
+      check "pure/scripted selection applies model then reasoning and rejects advertised mismatch before any set-config or prompt" (selectionWitness acpCheckSelectionOption && selectionCanonicalWitness),
+      check "named mutation: mismatch still prompts fails the selection witness" (selectionWitness acpCheckSelectionOption && not (selectionWitness mutantSelectionIgnoreMismatch)),
+      check "named mutation: skipping drain policy fails the drained settlement witness" (drainLatencyWitness dshEmit && not (drainLatencyWitness mutantSkipDrainEmit)),
+      check "named mutation: clearing poisoned timeout fails the timeout poison witness" (poisonTimeoutWitness dshEmit && not (poisonTimeoutWitness mutantClearPoisonEmit)),
+      check "typed prompt body surfaces AcpProtocolError values and adapter error mapping preserves failure text" typedBodyErrorWitness,
+      check "scripted adapter drive projects incremental/non-incremental outputs and typed body error without hidden outcome policy" adapterDriveWitness,
+      check "pure adapter startup response classification maps initialize/new/resume outcomes with evidence" startupOutcomeWitness,
+      check "pure adapter terminal outcome maps timeout/error/cancel/stops/empty/usage with evidence" (terminalOutcomeWitness acpPromptOutcome),
+      check "named mutation: mapping terminal ACP outcome wrong fails the adapter outcome witness" (terminalOutcomeWitness acpPromptOutcome && not (terminalOutcomeWitness mutantMapTerminalOutcome)),
+      check "pure adapter close decision and scripted close legs order mark/cancel/close only for timeout/error paths" (closeDecisionWitness acpCloseDecision && scriptedCloseLegsWitness),
+      check "wrapper refusal: canonical A1+A2 transitions shared pure/scripted/production, bypass fails named witness, legs substitutable" wrapperA12Witness
     ]
 
-dshPureWitness :: Verbosity -> IO [Bool]
-dshPureWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "ACP DSH pure prompt-turn protocol witnesses"
+dshPureWitness :: IO [Bool]
+dshPureWitness = do
+  putStrLn "ACP DSH pure prompt-turn protocol witnesses"
   sequence
-    [ checkV verbosity "pure lifecycle: handle moves Nothing -> Just -> Nothing through scripted acquire/release legs" pureLifecycleWitness,
-      checkV verbosity "pure ordered settlement: update ordering, response correlation, and terminal projection" pureOrderedWitness,
-      checkV verbosity "pure drained settlement: response enters drain window and trailing frame settles at deadline" pureDrainWitness,
-      checkV verbosity "pure poison: timeout poisons channel and blocks later prompt and emit" purePoisonWitness,
-      checkV verbosity "pure clock injection: expired deadline poisons without consuming a pending frame" (clockInjectionWitness dshEmit),
-      checkV verbosity "pure reverse-RPC: classified agent request is dispatched before frame return" pureReverseWitness,
-      checkV verbosity "pure wrong-id correlation: wrong response id does not settle; right id settles" pureWrongIdWitness,
-      checkV verbosity "policy ownership: AcpTurnPolicy owns prompt micros and settlement; DshLegs carries actions only" policyOwnerWitness,
-      checkV verbosity "acceptance: identical legs with different AcpTurnPolicy values observe their own timeout and settlement; dshEmit has one settlement owner" policyBehaviorWitness,
-      checkV verbosity "acceptance: session id exists only in DshChannel and prompt/cancel requests use it" sessionIdentityWitness,
-      checkV verbosity "deadline anchoring prompt: send/afterSend latency does not shorten prompt budget" (promptDeadlineWitness dshCommit),
-      checkV verbosity "deadline anchoring drain: read latency beyond drain window still drains trailing frame" (drainLatencyWitness dshEmit),
-      checkV verbosity "named mutation: stale pre-send prompt anchoring fails prompt deadline witness" (promptDeadlineWitness dshCommit && not (promptDeadlineWitness mutantStalePromptCommit)),
-      checkV verbosity "named mutation: stale pre-read drain anchoring fails drain latency witness" (drainLatencyWitness dshEmit && not (drainLatencyWitness mutantStaleDrainEmit)),
-      checkV verbosity "named mutation: ignoring deadline/clock fails clock-injection witness" (clockInjectionWitness dshEmit && not (clockInjectionWitness mutantClockIgnoreEmit)),
-      checkV verbosity "named mutation: bypassing poison guard fails poison-reuse witness" (poisonReuseWitness dshCommit && not (poisonReuseWitness mutantReusePoisonedCommit)),
-      checkV verbosity "named mutation: wrong-id acceptance via bypassed dshEmit fails correlation witness" (not (wrongIdSettlesWith dshEmit) && wrongIdSettlesWith mutantEmitWrongId),
-      checkV verbosity "named mutation: no-op reverse-RPC answer leg fails dshEmit reverse witness" (reverseEmitWitness scriptDshLegs && not (reverseEmitWitness (scriptDshLegs {dshAnswerReverse = \_ _ _ _ -> pure ()}))),
-      checkV verbosity "named mutation: ignoring AcpTurnPolicy prompt micros fails policy ownership witness" (promptMicrosWitness dshCommit && not (promptMicrosWitness mutantIgnoredPromptMicros)),
-      checkV verbosity "named mutation: policy settlement swapped (ordered/drain confusion) fails pure drain witness" (drainPhaseWitness (AcpDrain 500_000) && not (drainPhaseWitness AcpOrdered))
+    [ check "pure lifecycle: handle moves Nothing -> Just -> Nothing through scripted acquire/release legs" pureLifecycleWitness,
+      check "pure ordered settlement: update ordering, response correlation, and terminal projection" pureOrderedWitness,
+      check "pure drained settlement: response enters drain window and trailing frame settles at deadline" pureDrainWitness,
+      check "pure poison: timeout poisons channel and blocks later prompt and emit" purePoisonWitness,
+      check "pure clock injection: expired deadline poisons without consuming a pending frame" (clockInjectionWitness dshEmit),
+      check "pure reverse-RPC: classified agent request is dispatched before frame return" pureReverseWitness,
+      check "pure wrong-id correlation: wrong response id does not settle; right id settles" pureWrongIdWitness,
+      check "policy ownership: AcpTurnPolicy owns prompt micros and settlement; DshLegs carries actions only" policyOwnerWitness,
+      check "acceptance: identical legs with different AcpTurnPolicy values observe their own timeout and settlement; dshEmit has one settlement owner" policyBehaviorWitness,
+      check "acceptance: session id exists only in DshChannel and prompt/cancel requests use it" sessionIdentityWitness,
+      check "deadline anchoring prompt: send/afterSend latency does not shorten prompt budget" (promptDeadlineWitness dshCommit),
+      check "deadline anchoring drain: read latency beyond drain window still drains trailing frame" (drainLatencyWitness dshEmit),
+      check "named mutation: stale pre-send prompt anchoring fails prompt deadline witness" (promptDeadlineWitness dshCommit && not (promptDeadlineWitness mutantStalePromptCommit)),
+      check "named mutation: stale pre-read drain anchoring fails drain latency witness" (drainLatencyWitness dshEmit && not (drainLatencyWitness mutantStaleDrainEmit)),
+      check "named mutation: ignoring deadline/clock fails clock-injection witness" (clockInjectionWitness dshEmit && not (clockInjectionWitness mutantClockIgnoreEmit)),
+      check "named mutation: bypassing poison guard fails poison-reuse witness" (poisonReuseWitness dshCommit && not (poisonReuseWitness mutantReusePoisonedCommit)),
+      check "named mutation: wrong-id acceptance via bypassed dshEmit fails correlation witness" (not (wrongIdSettlesWith dshEmit) && wrongIdSettlesWith mutantEmitWrongId),
+      check "named mutation: no-op reverse-RPC answer leg fails dshEmit reverse witness" (reverseEmitWitness scriptDshLegs && not (reverseEmitWitness (scriptDshLegs {dshAnswerReverse = \_ _ _ _ -> pure ()}))),
+      check "named mutation: ignoring AcpTurnPolicy prompt micros fails policy ownership witness" (promptMicrosWitness dshCommit && not (promptMicrosWitness mutantIgnoredPromptMicros)),
+      check "named mutation: policy settlement swapped (ordered/drain confusion) fails pure drain witness" (drainPhaseWitness (AcpDrain 500_000) && not (drainPhaseWitness AcpOrdered))
     ]
 
-dshProtocolWitnesses :: Verbosity -> IO [Bool]
-dshProtocolWitnesses verbosity = do
-  pureChecks <- dshPureWitness verbosity
-  configChecks <- dshConfigWitness verbosity
-  lifecycleChecks <- dshLifecycleWitness verbosity
-  settlementChecks <- dshSettlementWitness verbosity
-  cancelChecks <- dshCancelWitness verbosity
-  acceptanceChecks <- dshAcceptanceWitness verbosity
-  a1a2Checks <- a1a2Witnesses verbosity
-  backendChecks <- dshBackendWitness verbosity
+dshProtocolWitnesses :: IO [Bool]
+dshProtocolWitnesses = do
+  pureChecks <- dshPureWitness
+  configChecks <- dshConfigWitness
+  lifecycleChecks <- dshLifecycleWitness
+  settlementChecks <- dshSettlementWitness
+  cancelChecks <- dshCancelWitness
+  acceptanceChecks <- dshAcceptanceWitness
+  a1a2Checks <- a1a2Witnesses
+  backendChecks <- dshBackendWitness
   pure (pureChecks <> configChecks <> lifecycleChecks <> settlementChecks <> cancelChecks <> acceptanceChecks <> a1a2Checks <> backendChecks)
 
-dshConfigWitness :: Verbosity -> IO [Bool]
-dshConfigWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "ACP DSH advertised config and explicit selection"
+dshConfigWitness :: IO [Bool]
+dshConfigWitness = do
+  putStrLn "ACP DSH advertised config and explicit selection"
   root <- tempRoot "free-agent-acp-dsh-config"
   let modelFlash = "[\"deepseek-official\",\"deepseek-v4-flash\"]"
       modelOllama = "[\"ollama\",\"gemma4-house\"]"
@@ -1696,12 +1695,12 @@ dshConfigWitness verbosity = do
           && "\"writeTextFile\":true" `T.isInfixOf` kimiInitFrame
   checks <-
     sequence
-      [ checkV verbosity "DSH advertised config exposes model and reasoning options without Kimi client-fs capabilities" advertisedCheck,
-        checkV verbosity "explicit DSH route and reasoning selection are applied and verified before prompting" selectionCheck,
-        checkV verbosity "DSH selection mismatch is rejected before prompting with no set-config or prompt frame" (mismatchCheck && mismatchFramesCheck),
-        checkV verbosity "incomplete explicit route selection is rejected before prompting" incompleteCheck,
-        checkV verbosity "profile records keep Kimi reverse-fs, permission, and 500ms drain quirks apart from DSH ordered settlement" profileCheck,
-        checkV verbosity "Kimi profile still advertises client filesystem capabilities" kimiProfileCheck
+      [ check "DSH advertised config exposes model and reasoning options without Kimi client-fs capabilities" advertisedCheck,
+        check "explicit DSH route and reasoning selection are applied and verified before prompting" selectionCheck,
+        check "DSH selection mismatch is rejected before prompting with no set-config or prompt frame" (mismatchCheck && mismatchFramesCheck),
+        check "incomplete explicit route selection is rejected before prompting" incompleteCheck,
+        check "profile records keep Kimi reverse-fs, permission, and 500ms drain quirks apart from DSH ordered settlement" profileCheck,
+        check "Kimi profile still advertises client filesystem capabilities" kimiProfileCheck
       ]
   removePathForcibly root
   removePathForcibly mismatchRoot
@@ -1716,9 +1715,9 @@ dshConfigWitness verbosity = do
           | needle `T.isInfixOf` frame = Just frame
           | otherwise = go rest
 
-dshLifecycleWitness :: Verbosity -> IO [Bool]
-dshLifecycleWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "ACP DSH fresh, resume, and close sessions"
+dshLifecycleWitness :: IO [Bool]
+dshLifecycleWitness = do
+  putStrLn "ACP DSH fresh, resume, and close sessions"
   root <- tempRoot "free-agent-acp-dsh-lifecycle"
   let transcript = root </> "lifecycle.jsonl"
       modelFlash = "[\"deepseek-official\",\"deepseek-v4-flash\"]"
@@ -1756,10 +1755,10 @@ dshLifecycleWitness verbosity = do
           && any (\frame -> "session/close" `T.isInfixOf` frame && "persisted-session" `T.isInfixOf` frame) frames
   checks <-
     sequence
-      [ checkV verbosity "fresh session yields its id and advertised configuration" freshCheck,
-        checkV verbosity "resume restores the requested session id and advertised configuration" resumeCheck,
-        checkV verbosity "explicit session close receives an empty result" closeCheck,
-        checkV verbosity "fresh, resume, and close requests carry their session arguments" framesCheck
+      [ check "fresh session yields its id and advertised configuration" freshCheck,
+        check "resume restores the requested session id and advertised configuration" resumeCheck,
+        check "explicit session close receives an empty result" closeCheck,
+        check "fresh, resume, and close requests carry their session arguments" framesCheck
       ]
   removePathForcibly root
   pure checks
@@ -1768,9 +1767,9 @@ dshLifecycleWitness verbosity = do
     unwrap (JObject fields) = fields
     unwrap _ = []
 
-dshSettlementWitness :: Verbosity -> IO [Bool]
-dshSettlementWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "ACP DSH ordered settlement without Kimi drain"
+dshSettlementWitness :: IO [Bool]
+dshSettlementWitness = do
+  putStrLn "ACP DSH ordered settlement without Kimi drain"
   root <- tempRoot "free-agent-acp-dsh-settlement"
   let transcript = root </> "settlement.jsonl"
       thoughtNote = dshNote (chunkUpdate "agent_thought_chunk" "ordered thought")
@@ -1805,9 +1804,9 @@ dshSettlementWitness verbosity = do
         _ -> False
   checks <-
     sequence
-      [ checkV verbosity "DSH ordered settlement emits thought, tool, reply, tool-update, usage before the terminal response" $
+      [ check "DSH ordered settlement emits thought, tool, reply, tool-update, usage before the terminal response" $
           length frames == 5 && orderedUpdates,
-        checkV verbosity "DSH settles directly on the correlated response without a draining phase" $
+        check "DSH settles directly on the correlated response without a draining phase" $
           case terminal of
             Just (finalChannel, _, result) ->
               (case dshPhase finalChannel of AcpDone -> True; _ -> False)
@@ -1817,15 +1816,15 @@ dshSettlementWitness verbosity = do
                 && length (prUpdates result) == 5
                 && acpProfileSettlement (acpProfile (acpConfig client)) == AcpOrdered
             Nothing -> False,
-        checkV verbosity "Kimi profile retains its 500ms post-response drain as a separate profile" $
+        check "Kimi profile retains its 500ms post-response drain as a separate profile" $
           acpProfileSettlement kimiAcpProfile == AcpDrain 500_000
       ]
   removePathForcibly root
   pure checks
 
-dshCancelWitness :: Verbosity -> IO [Bool]
-dshCancelWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "ACP DSH cancellation witness"
+dshCancelWitness :: IO [Bool]
+dshCancelWitness = do
+  putStrLn "ACP DSH cancellation witness"
   root <- tempRoot "free-agent-acp-dsh-cancel"
   let transcript = root </> "cancel.jsonl"
       thoughtNote = dshNote (chunkUpdate "agent_thought_chunk" "before cancel")
@@ -1857,18 +1856,18 @@ dshCancelWitness verbosity = do
         _ -> False
   checks <-
     sequence
-      [ checkV verbosity "cancel during an active prompt sends session/cancel after session/prompt" $
+      [ check "cancel during an active prompt sends session/cancel after session/prompt" $
           promptIndex < cancelIndex
             && cancelIndex < length frames
             && phaseBeforeCancel,
-        checkV verbosity "cancellation terminal response settles the DSH channel" terminal
+        check "cancellation terminal response settles the DSH channel" terminal
       ]
   removePathForcibly root
   pure checks
 
-dshAcceptanceWitness :: Verbosity -> IO [Bool]
-dshAcceptanceWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "ACP DSH cleanup acceptance witnesses"
+dshAcceptanceWitness :: IO [Bool]
+dshAcceptanceWitness = do
+  putStrLn "ACP DSH cleanup acceptance witnesses"
   root <- tempRoot "free-agent-acp-dsh-acceptance"
   let responseLine line = acpResponse (acpRidOf line) "{\"stopReason\":\"end_turn\"}"
       replyLine text =
@@ -1893,7 +1892,7 @@ dshAcceptanceWitness verbosity = do
             AcpPromptDone (Just _) _ -> True
             _ -> False
   transcriptVerdict <-
-    checkV verbosity "acceptance: production raw-frame transcript logging still works after dshLogTranscript leaves DshLegs" transcriptOk
+    check "acceptance: production raw-frame transcript logging still works after dshLogTranscript leaves DshLegs" transcriptOk
 
   -- Dropping a lease clears DshChannel state while the outer client remains
   -- usable for a second prompt that settles with its reply.
@@ -1934,7 +1933,7 @@ dshAcceptanceWitness verbosity = do
           && leaseTurnOk secondTurn
           && promptFrames == 2
   leaseDropVerdict <-
-    checkV verbosity "acceptance: dropping a lease leaves the outer client usable for a second prompt that settles with its reply" leaseDropOk
+    check "acceptance: dropping a lease leaves the outer client usable for a second prompt that settles with its reply" leaseDropOk
 
   -- Bracketed release: record dshRelease, closeDshChannel state, and exercise
   -- normal cancel plus a throwing body (same bracket shape as the owning
@@ -1996,9 +1995,9 @@ dshAcceptanceWitness verbosity = do
             Left _ -> True
             Right _ -> False
   bracketVerdict <-
-    checkV verbosity "acceptance: bracketed release runs on normal cancel and exception paths, calls release once, and leaves channel closed Nothing" bracketReleaseOk
+    check "acceptance: bracketed release runs on normal cancel and exception paths, calls release once, and leaves channel closed Nothing" bracketReleaseOk
   leaseIdentityVerdict <-
-    checkV verbosity "acceptance: session id lives only in DshChannel.dshSession, AcpClientLease holds only the client, and prompt/cancel frames carry the channel session id" $
+    check "acceptance: session id lives only in DshChannel.dshSession, AcpClientLease holds only the client, and prompt/cancel frames carry the channel session id" $
       leaseIdentityOk && sessionFramesOk
 
   -- Named mutation: skip the release finalizer when the body throws; the
@@ -2015,7 +2014,7 @@ dshAcceptanceWitness verbosity = do
   afterMutant <- readIORef releaseCount
   let mutantSkipped = afterMutant == afterException
   bracketMutationVerdict <-
-    checkV verbosity "named mutation: skipping release on exception leaves release count unchanged and fails the bracketed-release witness" $
+    check "named mutation: skipping release on exception leaves release count unchanged and fails the bracketed-release witness" $
       bracketReleaseOk && mutantSkipped
   removePathForcibly root
   pure [transcriptVerdict, leaseDropVerdict, bracketVerdict, leaseIdentityVerdict, bracketMutationVerdict]
@@ -2108,9 +2107,9 @@ fakeAcpServer =
       "        pass"
     ]
 
-dshBackendWitness :: Verbosity -> IO [Bool]
-dshBackendWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "ACP DSH public Backend boundary"
+dshBackendWitness :: IO [Bool]
+dshBackendWitness = do
+  putStrLn "ACP DSH public Backend boundary"
   root <- tempRoot "free-agent-acp-dsh-backend"
   let script = root </> "fake_acp.py"
   TIO.writeFile script fakeAcpServer
@@ -2329,12 +2328,12 @@ dshBackendWitness verbosity = do
 
   checks <-
     sequence
-      [ checkV verbosity "public DSH Backend streams ordered thought, tool, reply, usage then completes" (orderedEventCheck && orderedWiringCheck),
-        checkV verbosity "public DSH Backend rejects an unadvertised selection before any set-config or prompt" mismatchCheck,
-        checkV verbosity "public DSH Backend rejects a server selection mismatch before prompting" stubbornCheck,
-        checkV verbosity "public DSH Backend resumes a stored session and closes it explicitly" resumeCheck,
-        checkV verbosity "public DSH Backend cancellation sends session/cancel and settles Cancelled" cancelCheck,
-        checkV verbosity "public DSH Backend maps exhaustion, ceiling, and empty-reply terminal outcomes" terminalCheck
+      [ check "public DSH Backend streams ordered thought, tool, reply, usage then completes" (orderedEventCheck && orderedWiringCheck),
+        check "public DSH Backend rejects an unadvertised selection before any set-config or prompt" mismatchCheck,
+        check "public DSH Backend rejects a server selection mismatch before prompting" stubbornCheck,
+        check "public DSH Backend resumes a stored session and closes it explicitly" resumeCheck,
+        check "public DSH Backend cancellation sends session/cancel and settles Cancelled" cancelCheck,
+        check "public DSH Backend maps exhaustion, ceiling, and empty-reply terminal outcomes" terminalCheck
       ]
   removePathForcibly root
   pure checks

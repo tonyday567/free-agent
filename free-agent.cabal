@@ -107,6 +107,7 @@ executable free-agent-axioma
     Axioma.Backend.StdPorts
     Axioma.Backend.Usage
     Axioma.Cli.Bus
+    Axioma.Parity
     Axioma.Protocol.Bus
     Axioma.Protocol.Bus.Codec
     Axioma.Protocol.BusFile
@@ -116,7 +117,7 @@ executable free-agent-axioma
     Axioma.Protocol.RunnerTail
     Axioma.Protocol.Runtime
     Axioma.Protocol.Stop
-    Axioma.Parity
+    Axioma.Run
     Axioma.Test
 
   build-depends:

@@ -6,10 +6,9 @@ module Axioma.Protocol.Heartbeat
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Control.Concurrent (threadDelay)
-import Control.Monad (when)
 import Data.Functor.Identity (Identity, runIdentity)
 import Data.Text qualified as T
 import FreeAgent.Bus.State (defaultBusState)
@@ -46,33 +45,33 @@ scriptedProbe :: SignalProbe -> Bool -> Maybe Bool
 scriptedProbe signal zombie =
   runIdentity (probePidWith (scriptedHeartbeatLegs signal zombie) 4242)
 
-heartbeatTopic :: Verbosity -> IO [Bool]
-heartbeatTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "pid-backed heartbeats"
+heartbeatTopic :: IO [Bool]
+heartbeatTopic = do
+  putStrLn "pid-backed heartbeats"
   root <- tempRoot "free-agent-heartbeat"
   pid <- getProcessID
   let liveState = recordPid "live" pid defaultBusState
   current <- readHeartbeat liveState "live"
   writerCheck <-
-    checkV verbosity "a pid in pure bus state yields a live heartbeat" $
+    check "a pid in pure bus state yields a live heartbeat" $
       current == Just (Heartbeat pid (Just True))
   missing <- readHeartbeat defaultBusState "missing"
-  missingCheck <- checkV verbosity "a missing pid has no heartbeat" (missing == Nothing)
+  missingCheck <- check "a missing pid has no heartbeat" (missing == Nothing)
 
   (_, _, _, ph) <- createProcess (proc "sleep" ["0.01"])
   mpid <- getPid ph
   _ <- waitForProcess ph
   deadCheck <- case mpid of
-    Nothing -> checkV verbosity "dead-pid oracle acquired a child pid" False
+    Nothing -> check "dead-pid oracle acquired a child pid" False
     Just deadPid -> do
       gone <- readHeartbeat (recordPid "gone" deadPid liveState) "gone"
-      checkV verbosity "a dead pid yields a crashed observation" (gone == Just (Heartbeat deadPid (Just False)))
+      check "a dead pid yields a crashed observation" (gone == Just (Heartbeat deadPid (Just False)))
 
   zombieCheck <- do
     (_, _, _, zh) <- createProcess (proc "/bin/sh" ["-c", "exit 0"])
     mzpid <- getPid zh
     case mzpid of
-      Nothing -> checkV verbosity "zombie-pid oracle acquired a child pid" False
+      Nothing -> check "zombie-pid oracle acquired a child pid" False
       Just zpid -> do
         threadDelay 300_000
         (_, statText, _) <- readProcessWithExitCode "ps" ["-o", "stat=", "-p", show zpid] ""
@@ -80,7 +79,7 @@ heartbeatTopic verbosity = do
         zombieHeartbeat <- readHeartbeat (recordPid "zombie" zpid liveState) "zombie"
         _ <- waitForProcess zh
         reapedHeartbeat <- readHeartbeat (recordPid "reaped" zpid liveState) "reaped"
-        checkV verbosity "an unreaped zombie child reads as dead so immediate relaunch is not refused" $
+        check "an unreaped zombie child reads as dead so immediate relaunch is not refused" $
           isZombieStat
             && zombieHeartbeat == Just (Heartbeat zpid (Just False))
             && reapedHeartbeat == Just (Heartbeat zpid (Just False))
@@ -90,20 +89,20 @@ heartbeatTopic verbosity = do
       cleared = readRetirement (clearRetirement "live" retiredState) "live"
   stillLive <- readHeartbeat retiredState "live"
   retirementCheck <-
-    checkV verbosity "retirement is separate pure state and does not change process liveness" $
+    check "retirement is separate pure state and does not change process liveness" $
       retired && not cleared && stillLive == Just (Heartbeat pid (Just True))
 
-  when (verbosity == Axioms) $ putStrLn "heartbeat probe transition and scripted legs"
+  putStrLn "heartbeat probe transition and scripted legs"
   probeChecks <-
     sequence
-      [ checkV verbosity "pure heartbeat transition treats zombies as dead and maps missing/denied/failed" (heartbeatProbeWitness heartbeatProbeTransition),
-        checkV verbosity "scripted heartbeat legs run the same pure probe transition" $
+      [ check "pure heartbeat transition treats zombies as dead and maps missing/denied/failed" (heartbeatProbeWitness heartbeatProbeTransition),
+        check "scripted heartbeat legs run the same pure probe transition" $
           scriptedProbe SignalPresent False == Just True
             && scriptedProbe SignalPresent True == Just False
             && scriptedProbe SignalMissing True == Just False
             && scriptedProbe SignalPermissionDenied True == Just True
             && scriptedProbe SignalFailed True == Nothing,
-        checkV verbosity "named mutation: zombie read live fails the heartbeat probe witness" $
+        check "named mutation: zombie read live fails the heartbeat probe witness" $
           heartbeatProbeWitness heartbeatProbeTransition && not (heartbeatProbeWitness mutantZombieReadLive)
       ]
   removePathForcibly root

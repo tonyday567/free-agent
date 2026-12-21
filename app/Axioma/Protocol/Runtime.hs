@@ -5,15 +5,14 @@ module Axioma.Protocol.Runtime
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Post (OPost (..), Post (..), closePost, edge, nextStamp, node, post, to)
 import Control.Concurrent (newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Exception (bracket)
-import Control.Monad (when)
 import Data.Functor.Identity (Identity, runIdentity)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Map qualified as Map
@@ -22,7 +21,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), fromGregorian, getCurrentTime)
 import FreeAgent.Backend (BackendAgent, BackendEvent (..), BackendEvidence (..), BackendOutcome (..), BackendOutput (..), BackendSession (..), FailureKind (..), OutputChannel (..), SendError (..), closeSession, commandBackend, openBackend)
-import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, fromCommitted, stamperGraph, stamperPosts, deliversTo)
+import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, deliversTo, fromCommitted, stamperGraph, stamperPosts)
 import FreeAgent.Bus.File (Flow (..))
 import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
 import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
@@ -164,8 +163,8 @@ attemptTerminalKind = \case
 commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')
 commitOne root state open = runK (step (commitPost root)) (state, open)
 
-runtimeTopic :: Verbosity -> IO [Bool]
-runtimeTopic verbosity = do
+runtimeTopic :: IO [Bool]
+runtimeTopic = do
   let conversion = busConversion "seat" [0, 1, 0]
       firstPost = Post ["alice"] ["seat"] 0 [] "one" :: BusPost
       secondPost = Post ["bob", "carol"] ["seat", "alice"] 1 [0] "two" :: BusPost
@@ -189,19 +188,19 @@ runtimeTopic verbosity = do
       outcomeTopics = ["completed", "detached", "cancelled", "failed", "stale", "exhausted", "interrupted", "ceiling", "unavailable"]
       outcomePayloads = ["", "lost", "", "SpawnFailure: bad", "old", "full", "stop", "loop", "offline"]
   promptCheck <-
-    checkV verbosity "bus conversion renders the ordinary multi-post prompt" $
+    check "bus conversion renders the ordinary multi-post prompt" $
       commit conversion ((), [firstPost, secondPost])
         == "[post 0] alice: one\n\n[post 1] bob,carol: two"
   metadataCheck <-
-    checkV verbosity "entryPosts drops metadata only from the backend path" $
+    check "entryPosts drops metadata only from the backend path" $
       entryPosts ([("first metadata", firstPost), ("second metadata", secondPost)] :: [(T.Text, BusPost)]) == [firstPost, secondPost]
   outputCheck <-
-    checkV verbosity "every output channel retains its topic, native content, and stable input edges" $
+    check "every output channel retains its topic, native content, and stable input edges" $
       all
         (\(channel, topic) -> emit conversion (Output (BackendOutput channel "text")) == (Nothing, [OPost ["seat"] [topic] [0, 1] "text"]))
         (zip channels topics)
   settledCheck <-
-    checkV verbosity "terminal posts keep exact small diagnostics and discard backend evidence" $
+    check "terminal posts keep exact small diagnostics and discard backend evidence" $
       all
         (\(terminal, topic, payload) -> emit conversion (Settled terminal) == (Just terminal, [OPost ["seat"] [topic] [0, 1] payload]))
         (zip3 outcomes outcomeTopics outcomePayloads)
@@ -210,17 +209,17 @@ runtimeTopic verbosity = do
         _ -> outcome
       repeatedTerminal = concatMap (convertEvent "seat" [0, 1] . Settled) (replicate 8 hugeOutcome)
   boundedTerminalCheck <-
-    checkV verbosity "repeated completed conversion stays empty as raw evidence grows" $
+    check "repeated completed conversion stays empty as raw evidence grows" $
       length repeatedTerminal == 8
         && all (\(OPost _ eventTopics _ payload) -> eventTopics == ["completed"] && T.null payload) repeatedTerminal
         && not (T.isInfixOf rawWitness (T.concat [payload | OPost _ _ _ payload <- repeatedTerminal]))
         && not (T.isInfixOf "BackendEvidence" (T.concat [payload | OPost _ _ _ payload <- repeatedTerminal]))
         && not (T.isInfixOf "evidenceRawOutput" (T.concat [payload | OPost _ _ _ payload <- repeatedTerminal]))
   startCheck <-
-    checkV verbosity "attempt-start evidence has no invented payload and shares deduplicated input ancestry" $
+    check "attempt-start evidence has no invented payload and shares deduplicated input ancestry" $
       attemptStarted "seat" [0, 1, 0] == OPost ["seat"] ["started"] [0, 1] ""
   routingCheck <-
-    checkV verbosity "thought and usage posts are delivered only through their explicit topics" $
+    check "thought and usage posts are delivered only through their explicit topics" $
       case ( convertEvent "seat" [0] (Output (BackendOutput ThoughtOutput "note")),
              convertEvent "seat" [0] (Output (BackendOutput UsageOutput "tokens"))
            ) of
@@ -234,7 +233,7 @@ runtimeTopic verbosity = do
                 && not (deliversTo committedUsage ["thought"])
         _ -> False
   nativeTextCheck <-
-    checkV verbosity "event conversion does not trim or summarise native text" $
+    check "event conversion does not trim or summarise native text" $
       convertEvent "seat" [0] (Output (BackendOutput ThoughtOutput " \nλ\n  indented\n\n"))
         == [OPost ["seat"] ["thought"] [0] " \nλ\n  indented\n\n"]
   let native =
@@ -248,7 +247,7 @@ runtimeTopic verbosity = do
           ]
       derived = derivedReplies native
   assemblyCheck <-
-    checkV verbosity "reply assembly concatenates contiguous runs exactly, preserves native events, and addresses only the observation topic" $
+    check "reply assembly concatenates contiguous runs exactly, preserves native events, and addresses only the observation topic" $
       derived
         == [ OPost ["seat"] ["assembled"] [0, 1] "hello",
              OPost ["seat"] ["assembled"] [0, 1] "next"
@@ -270,7 +269,7 @@ runtimeTopic verbosity = do
       failedWithReplies = stamp (withReplies failedEvents)
       detached = stamp (started : convertEvent "seat" [0, 1] (Settled (Detached "lost" evidence)))
   statusCheck <-
-    checkV verbosity "status distinguishes unstarted, active, detached, completed, and failed attempts" $
+    check "status distinguishes unstarted, active, detached, completed, and failed attempts" $
       attemptStatus "seat" [0, 1] [] == AttemptUnstarted
         && attemptStatus "seat" [0, 1] (stamp [attemptStarted "seat" [0]]) == AttemptUnstarted
         && attemptStatus "seat" [0, 1] silent == AttemptActive Nothing
@@ -287,14 +286,14 @@ runtimeTopic verbosity = do
           AttemptTerminal FailedTerminal p -> to p == ["failed"]
           _ -> False
   statusProjectionCheck <-
-    checkV verbosity "attempt status ignores assembled replies and reads native input-linked outcomes" $
+    check "attempt status ignores assembled replies and reads native input-linked outcomes" $
       attemptStatus "seat" [0, 1] completedWithReplies == attemptStatus "seat" [0, 1] completed
         && attemptTerminalKind (attemptStatus "seat" [0, 1] completedWithReplies) == Just CompletedTerminal
         && attemptTerminalKind (attemptStatus "seat" [0, 1] (stamp [last native])) == Just CompletedTerminal
         && attemptStatus "seat" [0, 1] failedWithReplies == attemptStatus "seat" [0, 1] failed
         && attemptTerminalKind (attemptStatus "seat" [0, 1] (stamp [last failedEvents])) == Just FailedTerminal
   retryStatusCheck <-
-    checkV verbosity "a later accepted attempt supersedes an older terminal verdict" $
+    check "a later accepted attempt supersedes an older terminal verdict" $
       attemptStatus "seat" [0, 1] (completed <> silent) == AttemptActive Nothing
 
   let thirdPost = Post ["carol"] ["seat"] 2 [] "three"
@@ -303,11 +302,11 @@ runtimeTopic verbosity = do
       selectionState = defaultBusState
       occupiedState = defaultBusState {busCursors = Map.singleton "seat" 7}
   selectionCheck <-
-    checkV verbosity "batch selection excludes self-posts and advances past the examined tail" $
+    check "batch selection excludes self-posts and advances past the examined tail" $
       step (selectBatch "seat") (selectionState, selectionPosts)
         == (selectionState, DeliverBatch (Batch [("first", firstPost), ("third", thirdPost)] 4))
   skipCheck <-
-    checkV verbosity "batch selection skips self-only mail without rewinding an occupied cursor" $
+    check "batch selection skips self-only mail without rewinding an occupied cursor" $
       step (selectBatch "seat") (occupiedState, [("self", selfPost)] :: [(T.Text, BusPost)])
         == (occupiedState, SkipBatch 7)
 
@@ -331,7 +330,7 @@ runtimeTopic verbosity = do
         finished <- runK (emit channel) acceptedStart
         pure (acceptedStart, finished)
   pipelineCheck <-
-    checkV verbosity "a pure backend pipeline records prompts and appends ordered posts with metadata" $
+    check "a pure backend pipeline records prompts and appends ordered posts with metadata" $
       case pureResult of
         Right (Pipeline stored bus finished, Right (TurnResult observed SettlementCompleted (Just ()))) ->
           observed == outcome
@@ -346,7 +345,7 @@ runtimeTopic verbosity = do
             && readTransaction bus "seat" == Just 1
         _ -> False
   channelCheck <-
-    checkV verbosity "turn channel legs compose through their diagonal state" $
+    check "turn channel legs compose through their diagonal state" $
       case channelResult of
         Right ((accepted, Right returnedInput), ((finished, Right _), result)) ->
           returnedInput == input
@@ -354,7 +353,7 @@ runtimeTopic verbosity = do
             && Right (finished, result) == pureResult
         _ -> False
   agentEdgesCheck <-
-    checkV verbosity "turn observation and finishing agents run independently" $
+    check "turn observation and finishing agents run independently" $
       runK (step (turnObserve turnAgents)) ((), outcome) == Right ((), ())
         && runK (step (turnFinish turnAgents)) (initialPipeline, (outcome, SettlementCompleted))
           == Right (initialPipeline, (Just (), []))
@@ -372,7 +371,7 @@ runtimeTopic verbosity = do
           }
       greenResult = runPureTurn input (pureAgents "green" greenAgent) (Pipeline seedLog defaultBusState False)
   pureSmokeCheck <-
-    checkV verbosity "a const green backend produces the complete expected pure log and BusState" $
+    check "a const green backend produces the complete expected pure log and BusState" $
       case greenResult of
         Right (Pipeline stored bus emitted, Right (TurnResult observed SettlementCompleted (Just ()))) ->
           stamperPosts stored == expectedEntries
@@ -381,7 +380,7 @@ runtimeTopic verbosity = do
             && emitted
         _ -> False
   fanoutCheck <-
-    checkV verbosity "five scripted seats emitting idle replies produce only observation topics and no seat-addressed mail" $
+    check "five scripted seats emitting idle replies produce only observation topics and no seat-addressed mail" $
       let fanoutSeats = ["swarm0", "swarm1", "swarm2", "swarm3", "swarm4"]
           fanoutSeed = Post ["deep"] ("assembled" : fanoutSeats) 0 [] "findings" :: BusPost
           fanoutEntries = [("seed", fanoutSeed)] :: [(T.Text, BusPost)]
@@ -399,7 +398,7 @@ runtimeTopic verbosity = do
             && null seatAddressed
             && all (\p -> to p `elem` [["started"], ["reply"], ["completed"], ["assembled"]]) newPosts
   refusalCheck <-
-    checkV verbosity "a pure refused send leaves the batch unsettled" $
+    check "a pure refused send leaves the batch unsettled" $
       case runPureTurn input (pureAgents "generated" scriptedAgent) (Pipeline seedLog defaultBusState (ScriptedSession [] [])) of
         Right (Pipeline _ bus _, Left (TurnRefused SendClosed)) ->
           readCursorAll bus "seat" == 0
@@ -423,7 +422,7 @@ runtimeTopic verbosity = do
               && readTransaction bus "seat" == Just 1
           _ -> False
   settlementCheck <-
-    checkV verbosity "all terminal outcomes share classification and settle the batch" $
+    check "all terminal outcomes share classification and settle the batch" $
       all checkSettlement settlementCases
 
   equivalenceRoot <- tempRoot "free-agent-pipeline-equivalence"
@@ -442,7 +441,7 @@ runtimeTopic verbosity = do
     runTurn input ioAgents (Pipeline initialEquivalence defaultBusState session)
   storedEquivalence <- readLogStrict (equivalenceRoot </> "log.jsonl")
   equivalenceCheck <-
-    checkV verbosity "pure and JSONL agent interpretations observe the same canonical turn" $
+    check "pure and JSONL agent interpretations observe the same canonical turn" $
       case (pureResult, ioResult) of
         (Right (Pipeline stored pureBus pureSession, Right pureCompleted), Right ioCompleted) ->
           pureCompleted == ioCompleted
@@ -453,7 +452,7 @@ runtimeTopic verbosity = do
         _ -> False
   removePathForcibly equivalenceRoot
 
-  when (verbosity == Axioms) $ putStrLn "runtime error boundary"
+  putStrLn "runtime error boundary"
   root <- tempRoot "free-agent-runtime-error"
   let agents =
         RuntimeAgents
@@ -469,7 +468,7 @@ runtimeTopic verbosity = do
       agent = Channel (K (\_ -> pure "")) (K (const (pure (CarryOn, []))))
   (result, errorOutput) <- captureStderr root (runSeat agents (Left "bad snapshot") seat backend agent)
   verdict <-
-    checkV verbosity "a load failure is an Either with no library stderr" $
+    check "a load failure is an Either with no library stderr" $
       result == Left (RuntimeLoadError "bad snapshot") && T.null errorOutput
   removePathForcibly root
   deliveryRoot <- tempRoot "free-agent-runtime-delivery"
@@ -516,7 +515,7 @@ runtimeTopic verbosity = do
     transcriptExists <- doesFileExist (deliveryRoot </> ".transcripts" </> "seat.jsonl")
     pure (first, second, third, stored, transcriptExists, firstCursor, secondCursor, thirdCursor)
   deliveryVerdict <-
-    checkV verbosity "refreshed command seat settles consecutive turns without production transcript artifacts" $
+    check "refreshed command seat settles consecutive turns without production transcript artifacts" $
       case observed of
         Just (first, second, third, stored, transcriptExists, firstCursor, secondCursor, thirdCursor) ->
           let posts = map snd stored
@@ -576,7 +575,7 @@ runtimeTopic verbosity = do
   invoked <- doesFileExist invocationMarker
   restartState <- loadBusState restartRoot
   restartVerdict <-
-    checkV verbosity "reselecting prior activity continues in a new round and settles without refusal" $
+    check "reselecting prior activity continues in a new round and settles without refusal" $
       invoked
         && case restartState of
           Right bus ->
@@ -585,7 +584,7 @@ runtimeTopic verbosity = do
           Left _ -> False
   removePathForcibly restartRoot
 
-  when (verbosity == Axioms) $ putStrLn "runtime resource seam"
+  putStrLn "runtime resource seam"
   let closedSeat = seatChannelClosed :: SeatChannel String
       openedSeat = openSeatChannel "session-handle" closedSeat
       (closedHandle, closedSeatAgain) = closeSeatChannel openedSeat
@@ -640,37 +639,37 @@ runtimeTopic verbosity = do
       mutantSkipRetire _ state = state
   resourceChecks <-
     sequence
-      [ checkV verbosity "seat resource channel exposes Nothing -> Just handle -> Nothing" $
+      [ check "seat resource channel exposes Nothing -> Just handle -> Nothing" $
           seatChannelHandle closedSeat == Nothing
             && seatChannelHandle openedSeat == Just "session-handle"
             && closedHandle == Just "session-handle"
             && seatChannelHandle closedSeatAgain == Nothing
             && noneHandle == Nothing
             && seatChannelHandle stillClosed == Nothing,
-        checkV verbosity "scripted resource legs open and release the same seat channel transition" $
+        check "scripted resource legs open and release the same seat channel transition" $
           scriptedOpened == SeatChannel (Just "scripted-session")
             && seatChannelHandle scriptedReleased == Nothing
             && scriptedReleased == seatChannelClosed,
-        checkV verbosity "effect legs are substitutable without rewriting the resource transition" $
+        check "effect legs are substitutable without rewriting the resource transition" $
           alternateOpened == SeatChannel (Just "other-handle"),
-        checkV verbosity "accepted refresh decision carries request, note, bus, and clears refreshPending" $
+        check "accepted refresh decision carries request, note, bus, and clears refreshPending" $
           acceptedDecision == RefreshHandoff acceptedPlan
             && handoffWitness acceptedDecision
             && pendingCleared acceptedDecision
             && rejectedDecision == RefreshComplete
             && scriptedHandoff == acceptedPlan
             && handoffOrderWitness observedHandoffOrder,
-        checkV verbosity "named mutation: skipping handoff fails the accepted refresh witness" $
+        check "named mutation: skipping handoff fails the accepted refresh witness" $
           handoffWitness acceptedDecision && not (handoffWitness mutantSkipHandoff),
-        checkV verbosity "named mutation: bypassing the handoff leg fails the ordered handoff witness" $
+        check "named mutation: bypassing the handoff leg fails the ordered handoff witness" $
           handoffOrderWitness observedHandoffOrder && not (handoffOrderWitness mutantHandoffOrder),
-        checkV verbosity "named mutation: dropping refreshPending clearing fails the accepted refresh witness" $
+        check "named mutation: dropping refreshPending clearing fails the accepted refresh witness" $
           pendingCleared acceptedDecision && not (pendingCleared mutantKeepPending),
-        checkV verbosity "named mutation: archiving before an accepted request fails the no-request witness" $
+        check "named mutation: archiving before an accepted request fails the no-request witness" $
           rejectedOnly rejectedDecision && not (rejectedOnly mutantArchiveBeforeAccepted),
-        checkV verbosity "named mutation: skipping checkpoint fails the checkpoint failure witness" $
+        check "named mutation: skipping checkpoint fails the checkpoint failure witness" $
           checkpointWitness checkpointResult && not (checkpointWitness mutantSkipCheckpoint),
-        checkV verbosity "named mutation: skipping retire fails the retirement bus witness" $
+        check "named mutation: skipping retire fails the retirement bus witness" $
           retireWitness retireRuntime && not (retireWitness mutantSkipRetire)
       ]
 

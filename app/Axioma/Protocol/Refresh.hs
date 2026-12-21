@@ -5,12 +5,11 @@ module Axioma.Protocol.Refresh
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel), Step (..))
 import Circuit.Post (OPost (..))
-import Control.Monad (when)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -37,9 +36,9 @@ import FreeAgent.Protocol.Refresh
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removePathForcibly)
 import System.FilePath ((</>))
 
-refreshTopic :: Verbosity -> IO [Bool]
-refreshTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "Fused refresh Step"
+refreshTopic :: IO [Bool]
+refreshTopic = do
+  putStrLn "Fused refresh Step"
   let now = UTCTime (fromGregorian 2026 1 1) 0
       later = addUTCTime 1 now
       policy = standardCodePolicy 150000
@@ -72,33 +71,33 @@ refreshTopic verbosity = do
   let request = RefreshRequest now 150000 policy
   agentChecks <-
     sequence
-      [ checkV verbosity "below threshold preserves main output and records usage" $
+      [ check "below threshold preserves main output and records usage" $
           belowOutput == "main output"
             && belowObservation == RefreshObserved 149999
             && refreshUsage belowState == Just (Right 149999)
             && refreshPending belowState == Nothing,
-        checkV verbosity "threshold emits a typed request carrying the selected policy" $
+        check "threshold emits a typed request carrying the selected policy" $
           dueObservation == RefreshRequested request
             && refreshPending dueState == Just request,
-        checkV verbosity "pending request is stable until the protocol acknowledges it" $
+        check "pending request is stable until the protocol acknowledges it" $
           pendingObservation == RefreshRequested request
             && refreshUsage pendingState == Just (Right 150000)
             && refreshPending pendingState == Just request,
-        checkV verbosity "usage failure is a fact rather than a file or stop decision" $
+        check "usage failure is a fact rather than a file or stop decision" $
           errorObservation == RefreshUsageUnavailable "usage unavailable"
             && refreshUsage errorState == Just (Left "usage unavailable")
             && refreshPending errorState == Nothing,
-        checkV verbosity "disabled refresh does not measure usage" $
+        check "disabled refresh does not measure usage" $
           disabledOutput == "main output"
             && disabledObservation == RefreshDisabled
             && refreshUsage disabledState == Nothing,
-        checkV verbosity "DSH refresh policy defaults are soft 250k and allowed 400k" $
+        check "DSH refresh policy defaults are soft 250k and allowed 400k" $
           defaultRefreshSoftTokens == 250000
             && defaultRefreshAllowedTokens == 400000
             && policyTokens standardDshPolicy == 250000
             && policyAllowedTokens standardDshPolicy == 400000
             && policyAllowedTokens (standardCodePolicy 150000) == 400000,
-        checkV verbosity "policy with allowed ceiling below soft threshold fails closed" $
+        check "policy with allowed ceiling below soft threshold fails closed" $
           case invalidObservation of
             RefreshUsageUnavailable err ->
               "below soft tokens" `T.isInfixOf` err
@@ -107,15 +106,15 @@ refreshTopic verbosity = do
       ]
   promptChecks <-
     sequence
-      [ checkV verbosity "no reboot prompts emit no fresh-session post" $
+      [ check "no reboot prompts emit no fresh-session post" $
           rebootHandoff "seat" Nothing Nothing "archive facts" == [],
-        checkV verbosity "post-reboot prompt is addressed refresh mail" $
+        check "post-reboot prompt is addressed refresh mail" $
           rebootHandoff "seat" (Just "read the readme") Nothing "archive facts"
             == [OPost ["refresh"] ["seat"] [] "read the readme"],
-        checkV verbosity "pre-reboot note carries archive facts without post instructions" $
+        check "pre-reboot note carries archive facts without post instructions" $
           rebootHandoff "seat" Nothing (Just "remember this") "archive facts"
             == [OPost ["refresh"] ["seat"] [] "archive facts\n# note from the previous session\nremember this"],
-        checkV verbosity "both prompts compose instructions, archive facts, and note" $
+        check "both prompts compose instructions, archive facts, and note" $
           rebootHandoff "seat" (Just "you left a note") (Just "remember this") "archive facts"
             == [OPost ["refresh"] ["seat"] [] "you left a note\n\narchive facts\n# note from the previous session\nremember this"]
       ]
@@ -136,13 +135,13 @@ refreshTopic verbosity = do
   let cursor = readCursorAll bus "seat"
   preservationChecks <-
     sequence
-      [ checkV verbosity "accepted refresh archives the old sid without a request file" $
+      [ check "accepted refresh archives the old sid without a request file" $
           sessionGone && requestAbsent && "seat.sid.pre-refresh-" `T.isPrefixOf` T.pack archiveName,
-        checkV verbosity "handoff leaves no control file" handoffsAbsent,
-        checkV verbosity "archived sid preserves the old session" $ T.strip archive == "old-session",
-        checkV verbosity "archive facts carry measured tokens and old sid" $ "150000" `T.isInfixOf` archiveFacts && "old-session" `T.isInfixOf` archiveFacts,
-        checkV verbosity "refresh preserves cursor" $ cursor == 41,
-        checkV verbosity "archive facts name no objectives" $ not ("JEV" `T.isInfixOf` archiveFacts)
+        check "handoff leaves no control file" handoffsAbsent,
+        check "archived sid preserves the old session" $ T.strip archive == "old-session",
+        check "archive facts carry measured tokens and old sid" $ "150000" `T.isInfixOf` archiveFacts && "old-session" `T.isInfixOf` archiveFacts,
+        check "refresh preserves cursor" $ cursor == 41,
+        check "archive facts name no objectives" $ not ("JEV" `T.isInfixOf` archiveFacts)
       ]
   removePathForcibly root
   scriptedRoot <- tempRoot "free-agent-refresh-scripted"
@@ -170,7 +169,7 @@ refreshTopic verbosity = do
           && "bus cursor preserved at: 41" `T.isInfixOf` scriptedFacts
   scriptedChecks <-
     sequence
-      [ checkV verbosity "scripted refresh legs run the same archive transition and preserve archive facts" $
+      [ check "scripted refresh legs run the same archive transition and preserve archive facts" $
           scriptedOrderWitness && scriptedFactsWitness
       ]
   removePathForcibly scriptedRoot

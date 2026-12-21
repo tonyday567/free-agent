@@ -7,14 +7,14 @@ module Axioma.Protocol.RunnerTail
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
 import Circuit.Post (OPost (..), Post (..))
 import Control.Concurrent (forkIO, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay, throwTo)
 import Control.Exception (AsyncException (UserInterrupt))
-import Control.Monad (foldM, when)
+import Control.Monad (foldM)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Text qualified as T
 import Data.Time (UTCTime)
@@ -60,20 +60,20 @@ notificationId = node . snd . notificationEntry
 notificationBody :: RunnerNotification -> T.Text
 notificationBody = post . snd . notificationEntry
 
-runnerTailTopic :: Verbosity -> IO [Bool]
-runnerTailTopic verbosity =
+runnerTailTopic :: IO [Bool]
+runnerTailTopic =
   concat
     <$> sequence
-      [ tipWitness verbosity,
-        replayWitness verbosity,
-        failureWitness verbosity,
-        interruptWitness verbosity,
-        cliWitness verbosity
+      [ tipWitness,
+        replayWitness,
+        failureWitness,
+        interruptWitness,
+        cliWitness
       ]
 
-tipWitness :: Verbosity -> IO [Bool]
-tipWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "runner-tail committed tip and independent state"
+tipWitness :: IO [Bool]
+tipWitness = do
+  putStrLn "runner-tail committed tip and independent state"
   root <- tempRoot "free-agent-runner-tip"
   empty <- loadLog root
   (withHistory, _) <- commitOne root empty (OPost ["human"] ["runner"] [] "history")
@@ -89,20 +89,20 @@ tipWitness verbosity = do
   observed <- readIORef seen
   after <- loadBusState root
   sequence
-    [ checkV verbosity "the default cursor skips history and unaddressed posts" $
+    [ check "the default cursor skips history and unaddressed posts" $
         observed == [RunnerNotification fresh],
-      checkV verbosity "an accepted notification halts after advancing only the runner cursor" $
+      check "an accepted notification halts after advancing only the runner cursor" $
         result == Just (RunnerTail 3 Nothing (Just RunnerShutdown))
           && map notificationId observed == [2],
-      checkV verbosity "the complete committed identity, ancestry, route, and metadata reach the callback" $
+      check "the complete committed identity, ancestry, route, and metadata reach the callback" $
         map notificationEntry observed == [fresh],
-      checkV verbosity "runner observation never touches seat cursors or postal transactions" $
+      check "runner observation never touches seat cursors or postal transactions" $
         saved == Right () && after == Right before
     ]
 
-replayWitness :: Verbosity -> IO [Bool]
-replayWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "runner-tail explicit replay and committed order"
+replayWitness :: IO [Bool]
+replayWitness = do
+  putStrLn "runner-tail explicit replay and committed order"
   root <- tempRoot "free-agent-runner-replay"
   empty <- loadLog root
   (committed, entries) <-
@@ -126,21 +126,21 @@ replayWitness verbosity = do
           runRunnerTail root ["runner"] (ReplayFrom 2) committed (recorded seen decide)
       observed <- readIORef seen
       sequence
-        [ checkV verbosity "explicit replay starts at its next-post cursor" $
+        [ check "explicit replay starts at its next-post cursor" $
             RunnerNotification old `notElem` observed
               && all ((>= 2) . notificationId) observed,
-          checkV verbosity "multi-post delivery is filtered, ordered, and exact" $
+          check "multi-post delivery is filtered, ordered, and exact" $
             observed == map RunnerNotification [first, second]
               && map notificationId observed == [2, 4],
-          checkV verbosity "accepted halt leaves later committed posts unobserved" $
+          check "accepted halt leaves later committed posts unobserved" $
             RunnerNotification after `notElem` observed
               && result == Just (RunnerTail 5 Nothing (Just RunnerShutdown))
         ]
-    _ -> sequence [checkV verbosity "replay fixture commits six entries" False]
+    _ -> sequence [check "replay fixture commits six entries" False]
 
-failureWitness :: Verbosity -> IO [Bool]
-failureWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "runner-tail callback failure and resumption"
+failureWitness :: IO [Bool]
+failureWitness = do
+  putStrLn "runner-tail callback failure and resumption"
   root <- tempRoot "free-agent-runner-failure"
   empty <- loadLog root
   (committed, entries) <-
@@ -163,14 +163,14 @@ failureWitness verbosity = do
       failedSeen <- readIORef seen
       failureChecks <-
         sequence
-          [ checkV verbosity "callback rejection retains the exact pending post and does not accept later posts" $
+          [ check "callback rejection retains the exact pending post and does not accept later posts" $
               failed == Just (RunnerTail 1 (Just (RunnerNotification rejected)) (Just (RunnerFailed "scripted rejection")))
                 && failedSeen == map RunnerNotification [before, rejected],
-            checkV verbosity "the failed notification, rather than the following post, owns the resume cursor" $
+            check "the failed notification, rather than the following post, owns the resume cursor" $
               fmap runnerCursor failed == Just 1
           ]
       resumeChecks <- case failed of
-        Nothing -> sequence [checkV verbosity "the failed follower stops with resumable state" False]
+        Nothing -> sequence [check "the failed follower stops with resumable state" False]
         Just final -> do
           resumedSeen <- newIORef []
           let resume notification =
@@ -180,7 +180,7 @@ failureWitness verbosity = do
               runRunnerTail root ["runner"] (ReplayFrom (runnerCursor final)) committed (recorded resumedSeen resume)
           observed <- readIORef resumedSeen
           sequence
-            [ checkV verbosity "resumption offers the failed post once, then preserves committed order" $
+            [ check "resumption offers the failed post once, then preserves committed order" $
                 observed == map RunnerNotification [rejected, after]
                   && resumed == Just (RunnerTail 3 Nothing (Just RunnerShutdown))
             ]
@@ -192,18 +192,18 @@ failureWitness verbosity = do
             ioError (userError "scripted exception")
       thrown <- readIORef exceptionSeen
       exceptionCheck <-
-        checkV verbosity "a synchronous callback exception becomes failure with the selected post still pending" $
+        check "a synchronous callback exception becomes failure with the selected post still pending" $
           thrown == [RunnerNotification rejected]
             && case exception of
               Just (RunnerTail 1 (Just (RunnerNotification entry)) (Just (RunnerFailed why))) ->
                 entry == rejected && "scripted exception" `T.isInfixOf` why
               _ -> False
       pure (failureChecks <> resumeChecks <> [exceptionCheck])
-    _ -> sequence [checkV verbosity "failure fixture commits three entries" False]
+    _ -> sequence [check "failure fixture commits three entries" False]
 
-interruptWitness :: Verbosity -> IO [Bool]
-interruptWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "runner-tail interruption and shutdown"
+interruptWitness :: IO [Bool]
+interruptWitness = do
+  putStrLn "runner-tail interruption and shutdown"
   root <- tempRoot "free-agent-runner-interrupt"
   empty <- loadLog root
   (committed, selected) <- commitOne root empty (OPost ["alice"] ["runner"] [] "interrupt")
@@ -215,7 +215,7 @@ interruptWitness verbosity = do
   callbackSeen <- readIORef seen
   callbackChecks <-
     sequence
-      [ checkV verbosity "callback interruption exposes the unaccepted notification and its cursor" $
+      [ check "callback interruption exposes the unaccepted notification and its cursor" $
           interrupted == Just (RunnerTail 0 (Just (RunnerNotification selected)) (Just (RunnerInterrupted "scripted interrupt")))
             && callbackSeen == [RunnerNotification selected]
       ]
@@ -226,7 +226,7 @@ interruptWitness verbosity = do
         recorded resumedSeen (const (CallbackAccepted Halt))
   resumeSeen <- readIORef resumedSeen
   resumeCheck <-
-    checkV verbosity "an interrupted selected post remains deliverable after restart" $
+    check "an interrupted selected post remains deliverable after restart" $
       resumeSeen == [RunnerNotification selected]
         && resumed == Just (RunnerTail 1 Nothing (Just RunnerShutdown))
   idleSeen <- newIORef []
@@ -243,23 +243,23 @@ interruptWitness verbosity = do
     Just _ -> pure ()
   idleObserved <- readIORef idleSeen
   externalCheck <-
-    checkV verbosity "asynchronous interruption is typed while idle and invents no pending post" $
+    check "asynchronous interruption is typed while idle and invents no pending post" $
       idleObserved == []
         && case external of
           Just (RunnerTail 1 Nothing (Just (RunnerInterrupted _))) -> True
           _ -> False
   pure (callbackChecks <> [resumeCheck, externalCheck])
 
-cliWitness :: Verbosity -> IO [Bool]
-cliWitness verbosity = do
-  when (verbosity == Axioms) $ putStrLn "runner-tail CLI surface"
+cliWitness :: IO [Bool]
+cliWitness = do
+  putStrLn "runner-tail CLI surface"
   let parseFlags = execParserPure defaultPrefs (info busParser mempty)
   sequence
-    [ checkV verbosity "bus notify defaults to the committed tip" $
+    [ check "bus notify defaults to the committed tip" $
         case parseFlags ["notify", "--root", "scratch", "runner", "ops"] of
           Success (NotifyCommand "scratch" ["runner", "ops"] Nothing) -> True
           _ -> False,
-      checkV verbosity "bus notify --since is the explicit replay choice" $
+      check "bus notify --since is the explicit replay choice" $
         case parseFlags ["notify", "--root", "scratch", "runner", "--since", "0"] of
           Success (NotifyCommand "scratch" ["runner"] (Just 0)) -> True
           _ -> False

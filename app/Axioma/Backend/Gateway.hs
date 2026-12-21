@@ -6,9 +6,8 @@ module Axioma.Backend.Gateway
   )
 where
 
-import Circuit.Axioma.Test (Verbosity (..), checkV)
+import Axioma.Run (check)
 import Circuit.Parser.Json (Json (..), encodeJson)
-import Control.Monad (when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Maybe (fromMaybe)
@@ -52,15 +51,15 @@ import FreeAgent.Backend.Gateway
     sseEventLine,
   )
 
-gatewayTopic :: Verbosity -> IO [Bool]
-gatewayTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "gateway SSE frame decoding"
+gatewayTopic :: IO [Bool]
+gatewayTopic = do
+  putStrLn "gateway SSE frame decoding"
   g1 <-
-    checkV verbosity "G1 event names and JSON data are decoded with optional whitespace" $
+    check "G1 event names and JSON data are decoded with optional whitespace" $
       parseSseFrame (BSC.pack "event: assistant.delta\ndata:   {\"delta\":\"hello\"}")
         == Just ("assistant.delta", JObject [("delta", JString "hello")])
   g2 <-
-    checkV verbosity "G2 comments and incomplete frames are ignored" $
+    check "G2 comments and incomplete frames are ignored" $
       all
         (== Nothing)
         [ parseSseFrame (BSC.pack ": keep-alive"),
@@ -68,15 +67,15 @@ gatewayTopic verbosity = do
           parseSseFrame (BSC.pack "data: {}")
         ]
   g3 <-
-    checkV verbosity "G3 malformed JSON is ignored" $
+    check "G3 malformed JSON is ignored" $
       parseSseFrame (BSC.pack "event: done\ndata: {") == Nothing
 
-  when (verbosity == Axioms) $ putStrLn "gateway SSE fold and turn transitions"
-  foldChecks <- pureFoldWitnesses verbosity
-  turnChecks <- pureTurnWitnesses verbosity
-  mutationChecks <- mutationWitnesses verbosity
-  scriptedChecks <- scriptedGatewayWitnesses verbosity
-  httpChecks <- httpWitnesses verbosity
+  putStrLn "gateway SSE fold and turn transitions"
+  foldChecks <- pureFoldWitnesses
+  turnChecks <- pureTurnWitnesses
+  mutationChecks <- mutationWitnesses
+  scriptedChecks <- scriptedGatewayWitnesses
+  httpChecks <- httpWitnesses
   pure ([g1, g2, g3] <> foldChecks <> turnChecks <> mutationChecks <> scriptedChecks <> httpChecks)
 
 -- * Event helpers
@@ -105,13 +104,13 @@ emptyEvidence = BackendEvidence Nothing Nothing "" Nothing Nothing Nothing
 
 -- * Pure SseFold witnesses
 
-pureFoldWitnesses :: Verbosity -> IO [Bool]
-pureFoldWitnesses verbosity = do
+pureFoldWitnesses :: IO [Bool]
+pureFoldWitnesses = do
   let events = [sseDeltaEvent "hello", sseDeltaEvent " world", sseCompletedEvent "final", sseOtherEvent "assistant.note"]
       (fold', actions) = foldSseEvents emptySseFold events
       (singleFold, singleAction) = foldSseEvent emptySseFold (sseDeltaEvent "x")
   sequence
-    [ checkV verbosity "pure SseFold concatenates deltas, keeps last completed reply, and preserves ordered raw evidence" $
+    [ check "pure SseFold concatenates deltas, keeps last completed reply, and preserves ordered raw evidence" $
         sseDeltas fold' == "hello world"
           && sseCompleted fold' == Just "final"
           && sseRawEvents fold' == map sseEventLine events
@@ -121,7 +120,7 @@ pureFoldWitnesses verbosity = do
                  SseCompleted "final",
                  SseOther
                ],
-      checkV verbosity "SseFold event classification names delta/completed/run.failed/done/other and raw append is policy-free" $
+      check "SseFold event classification names delta/completed/run.failed/done/other and raw append is policy-free" $
         classifySseEvent (sseFailedEvent "boom") == SseRunFailed "boom"
           && classifySseEvent sseDoneEvent == SseDone
           && singleAction == SseDelta "x"
@@ -132,8 +131,8 @@ pureFoldWitnesses verbosity = do
 
 -- * Pure GatewayTurn witnesses
 
-pureTurnWitnesses :: Verbosity -> IO [Bool]
-pureTurnWitnesses verbosity = do
+pureTurnWitnesses :: IO [Bool]
+pureTurnWitnesses = do
   let events = [sseDeltaEvent "dra", sseDeltaEvent "ft", sseCompletedEvent "reply", sseDoneEvent]
       (streaming, eventEmits) = gatewayTurnEvents gatewayTurnStart events
       (doneTurn, doneEmits) = gatewayDone streaming
@@ -143,7 +142,7 @@ pureTurnWitnesses verbosity = do
       (deltaDone, deltaDoneEmits) = gatewayDone deltaStreaming
       (emptyDone, emptyEmits) = gatewayDone (fst (gatewayTurnEvents gatewayTurnStart [sseDoneEvent]))
   sequence
-    [ checkV verbosity "GatewayTurn delta/completed/done emits ordered delta then completed once, evidence raw lines, Completed stop reason" $
+    [ check "GatewayTurn delta/completed/done emits ordered delta then completed once, evidence raw lines, Completed stop reason" $
         eventEmits == [BackendOutput DeltaOutput "dra", BackendOutput DeltaOutput "ft", BackendOutput ReplyOutput "reply"]
           && doneEmits == []
           && case gatewayTerminal doneTurn of
@@ -151,7 +150,7 @@ pureTurnWitnesses verbosity = do
               evidenceRawOutput evidence == expectedRaw
                 && evidenceStopReason evidence == Just "done"
             _ -> False,
-      checkV verbosity "GatewayTurn delta-only done emits deltas live then one fallback ReplyOutput" $
+      check "GatewayTurn delta-only done emits deltas live then one fallback ReplyOutput" $
         deltaEmits == [BackendOutput DeltaOutput "a", BackendOutput DeltaOutput "b"]
           && deltaDoneEmits == [BackendOutput ReplyOutput "ab"]
           && case gatewayTerminal deltaDone of
@@ -159,7 +158,7 @@ pureTurnWitnesses verbosity = do
               evidenceRawOutput evidence == T.unlines (map sseEventLine deltaOnlyEvents)
                 && evidenceStopReason evidence == Just "done"
             _ -> False,
-      checkV verbosity "GatewayTurn empty done is EmptyReply with no fallback emit" $
+      check "GatewayTurn empty done is EmptyReply with no fallback emit" $
         emptyEmits == []
           && case gatewayTerminal emptyDone of
             Just (Failed EmptyReply reason evidence) ->
@@ -167,11 +166,11 @@ pureTurnWitnesses verbosity = do
                 && evidenceRawOutput evidence == T.unlines [sseEventLine sseDoneEvent]
                 && evidenceStopReason evidence == Nothing
             _ -> False,
-      checkV verbosity "GatewayTurn run.failed latches ProtocolFailure, keeps prior delta emit, and appends late raw only" $
+      check "GatewayTurn run.failed latches ProtocolFailure, keeps prior delta emit, and appends late raw only" $
         runFailedWitness gatewayTurnEvent,
-      checkV verbosity "GatewayTurn EOF is ProtocolFailure retaining deltas and raw events" $
+      check "GatewayTurn EOF is ProtocolFailure retaining deltas and raw events" $
         eofWitness gatewayEofOutcome,
-      checkV verbosity "GatewayTurn event order keeps delta before completed in emits and raw evidence" $
+      check "GatewayTurn event order keeps delta before completed in emits and raw evidence" $
         orderWitness gatewayTurnEvents
     ]
 
@@ -262,16 +261,16 @@ orderWitness eventsFn =
 mutantReorderDeltaCompleted :: GatewayEventsFn
 mutantReorderDeltaCompleted turn events = gatewayTurnEvents turn (reverse events)
 
-mutationWitnesses :: Verbosity -> IO [Bool]
-mutationWitnesses verbosity =
+mutationWitnesses :: IO [Bool]
+mutationWitnesses =
   sequence
-    [ checkV verbosity "named mutation: dropping run.failed terminal fails the gateway failure witness" $
+    [ check "named mutation: dropping run.failed terminal fails the gateway failure witness" $
         runFailedWitness gatewayTurnEvent && not (runFailedWitness mutantDropRunFailed),
-      checkV verbosity "named mutation: EOF as empty fails the gateway EOF ProtocolFailure witness" $
+      check "named mutation: EOF as empty fails the gateway EOF ProtocolFailure witness" $
         eofWitness gatewayEofOutcome && not (eofWitness mutantEofAsEmpty),
-      checkV verbosity "named mutation: duplicate completed reply fails the single-completed-reply witness" $
+      check "named mutation: duplicate completed reply fails the single-completed-reply witness" $
         completedReplyWitness gatewayDone && not (completedReplyWitness mutantDuplicateCompletedReply),
-      checkV verbosity "named mutation: reordering delta/completed fails the gateway event order witness" $
+      check "named mutation: reordering delta/completed fails the gateway event order witness" $
         orderWitness gatewayTurnEvents && not (orderWitness mutantReorderDeltaCompleted)
     ]
 
@@ -357,8 +356,8 @@ gatewayScriptLegsAlt =
           (Right (GatewayStream 200 "alt-stream"), state {gwScriptOpens = gwScriptOpens state + 1})
     }
 
-scriptedGatewayWitnesses :: Verbosity -> IO [Bool]
-scriptedGatewayWitnesses verbosity = do
+scriptedGatewayWitnesses :: IO [Bool]
+scriptedGatewayWitnesses = do
   let deltaChunk text = sseFrameChunk (sseDeltaEvent text)
       doneChunk = sseFrameChunk sseDoneEvent
       completedChunk text = sseFrameChunk (sseCompletedEvent text)
@@ -473,7 +472,7 @@ scriptedGatewayWitnesses verbosity = do
           && runFailedWitness gatewayTurnEvent
           && not (runFailedWitness mutantDropRunFailed)
   sequence
-    [ checkV verbosity "scripted gateway stream frames chunks, emits ordered delta/completed, closes response, and matches pure transitions" $
+    [ check "scripted gateway stream frames chunks, emits ordered delta/completed, closes response, and matches pure transitions" $
         completedOk
           && gwScriptEmits completedRecorded
             == [ BackendOutput DeltaOutput "hel",
@@ -484,7 +483,7 @@ scriptedGatewayWitnesses verbosity = do
           && gwScriptCloses completedRecorded == 1
           && gwScriptReads completedRecorded
             == [GatewayReadChunk, GatewayReadChunk, GatewayReadChunk],
-      checkV verbosity "scripted gateway delta-only done emits one fallback ReplyOutput" $
+      check "scripted gateway delta-only done emits one fallback ReplyOutput" $
         fallbackOk
           && gwScriptEmits fallbackRecorded
             == [ BackendOutput DeltaOutput "a",
@@ -492,32 +491,32 @@ scriptedGatewayWitnesses verbosity = do
                  BackendOutput ReplyOutput "ab"
                ]
           && gwScriptCloses fallbackRecorded == 1,
-      checkV verbosity "scripted gateway run.failed terminal beats following done and keeps prior emits" $
+      check "scripted gateway run.failed terminal beats following done and keeps prior emits" $
         failedOk
           && gwScriptEmits failedRecorded == [BackendOutput DeltaOutput "a"]
           && gwScriptCloses failedRecorded == 1,
-      checkV verbosity "scripted gateway EOF before done is ProtocolFailure, not empty reply" $
+      check "scripted gateway EOF before done is ProtocolFailure, not empty reply" $
         eofOk
           && gwScriptEmits eofRecorded == [BackendOutput DeltaOutput "partial"]
           && gwScriptCloses eofRecorded == 1,
-      checkV verbosity "scripted gateway empty completed reply is EmptyReply with no reply emit" $
+      check "scripted gateway empty completed reply is EmptyReply with no reply emit" $
         emptyReplyOk
           && null (gwScriptEmits emptyReplyRecorded)
           && gwScriptCloses emptyReplyRecorded == 1,
-      checkV verbosity "scripted gateway non-2xx reads error body once, emits RawOutput, and fails HttpFailure" $
+      check "scripted gateway non-2xx reads error body once, emits RawOutput, and fails HttpFailure" $
         non2xxOk
           && gwScriptEmits non2xxRecorded == [BackendOutput RawOutput "down"]
           && gwScriptReads non2xxRecorded == [GatewayReadErrorBody 4096]
           && gwScriptCloses non2xxRecorded == 1,
-      checkV verbosity "scripted gateway open errors map request errors to Unavailable and response errors to ProcessFailure" $
+      check "scripted gateway open errors map request errors to Unavailable and response errors to ProcessFailure" $
         requestErrorOutcome == gatewayOpenOutcome (GatewayRequestError "bad url")
           && responseErrorOutcome == gatewayOpenOutcome (GatewayResponseError "connect failed")
           && gwScriptCloses requestErrorRecorded == 0
           && gwScriptCloses responseErrorRecorded == 0,
-      checkV verbosity "scripted gateway read error is ProcessFailure with empty evidence and still closes" $
+      check "scripted gateway read error is ProcessFailure with empty evidence and still closes" $
         readErrorOutcome == Failed ProcessFailure "read failed" emptyEvidence
           && gwScriptCloses readErrorRecorded == 1,
-      checkV verbosity "scripted gateway legs are substitutable: alternate open leg changes status/outcome without rewriting caller" $
+      check "scripted gateway legs are substitutable: alternate open leg changes status/outcome without rewriting caller" $
         canonicalSubOk
           && altSubOk
           && gwScriptEmits altSubRecorded
@@ -525,8 +524,7 @@ scriptedGatewayWitnesses verbosity = do
                  BackendOutput ReplyOutput "a"
                ]
           && gwScriptCloses altSubRecorded == 1,
-      checkV
-        verbosity
+      check
         "wrapper refusal: pure gateway turn is the only outcome kernel; scripted runner shares it and bypass mutation fails named witness"
         wrapperOk
     ]
@@ -580,8 +578,8 @@ httpScriptLegsAlt =
           )
     }
 
-httpWitnesses :: Verbosity -> IO [Bool]
-httpWitnesses verbosity = do
+httpWitnesses :: IO [Bool]
+httpWitnesses = do
   let validText = "{\"choices\":[{\"message\":{\"content\":\"hello\"}}]}" :: Text
       emptyText = "{\"choices\":[{\"message\":{\"content\":\"\"}}]}" :: Text
       missingText = "{\"choices\":[]}" :: Text
@@ -622,16 +620,16 @@ httpWitnesses verbosity = do
           evidenceRawOutput evidence == "{\"choices\":[{\"message\":{\"content\":\"alt\"}}]}"
         _ -> False
   sequence
-    [ checkV verbosity "pure HTTP classifier: 2xx JSON reply gives Completed evidence and one ReplyOutput" $
+    [ check "pure HTTP classifier: 2xx JSON reply gives Completed evidence and one ReplyOutput" $
         httpOutcome pureValid == Completed (emptyEvidence {evidenceRawOutput = validText})
           && httpOutputs pureValid == [BackendOutput ReplyOutput "hello"]
           && httpEvidence pureValid == emptyEvidence {evidenceRawOutput = validText},
-      checkV verbosity "pure HTTP classifier: non-2xx gives HttpFailure evidence and one RawOutput" $
+      check "pure HTTP classifier: non-2xx gives HttpFailure evidence and one RawOutput" $
         httpOutcome pureFailure
           == Failed (HttpFailure 503) "HTTP 503" (emptyEvidence {evidenceRawOutput = "down"})
           && httpOutputs pureFailure == [BackendOutput RawOutput "down"]
           && httpOutcome (httpFailure 503 (BSC.pack "down")) == httpOutcome pureFailure,
-      checkV verbosity "pure HTTP classifier: invalid JSON, missing content, and empty reply keep evidence with no/empty outputs" $
+      check "pure HTTP classifier: invalid JSON, missing content, and empty reply keep evidence with no/empty outputs" $
         case (httpOutcome pureInvalid, httpOutcome pureMissing, httpOutcome pureEmpty) of
           (Failed DecodeFailure _ invalidEvidence, Failed DecodeFailure reason missingEvidence, Completed emptyEvidence') ->
             evidenceRawOutput invalidEvidence == "{"
@@ -642,7 +640,7 @@ httpWitnesses verbosity = do
               && httpOutputs pureMissing == []
               && httpOutputs pureEmpty == []
           _ -> False,
-      checkV verbosity "scripted HTTP runner shares the pure classifier for 2xx, non-2xx, decode, missing, empty, and transport failures" $
+      check "scripted HTTP runner shares the pure classifier for 2xx, non-2xx, decode, missing, empty, and transport failures" $
         validOutcome == httpOutcome pureValid
           && httpScriptEmits validRecorded == httpOutputs pureValid
           && httpScriptSends validRecorded == 1
@@ -657,12 +655,12 @@ httpWitnesses verbosity = do
           && sendErrorOutcome == httpTransportFailure "network down"
           && sendErrorOutcome == Failed ProcessFailure "network down" emptyEvidence
           && null (httpScriptEmits sendErrorRecorded),
-      checkV verbosity "scripted HTTP legs are substitutable: alternate send leg changes outcome without rewriting caller" $
+      check "scripted HTTP legs are substitutable: alternate send leg changes outcome without rewriting caller" $
         canonicalAltOutcome == httpOutcome pureFailure
           && altOk
           && httpScriptEmits altRecorded == [BackendOutput ReplyOutput "alt"]
           && httpScriptSends altRecorded == 1,
-      checkV verbosity "wrapper refusal: HTTP runner classifies only via pure classifyHttpResponse and scripted outputs match it" $
+      check "wrapper refusal: HTTP runner classifies only via pure classifyHttpResponse and scripted outputs match it" $
         httpOutcome (classifyHttpResponse 200 validBody) == httpOutcome pureValid
           && httpOutputs (classifyHttpResponse 200 validBody) == httpScriptEmits validRecorded
     ]

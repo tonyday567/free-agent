@@ -7,11 +7,10 @@ module Axioma.Backend.Cli
   )
 where
 
+import Axioma.Run (check)
 import Axioma.Test (tempRoot)
-import Circuit.Axioma.Test (Verbosity (..), checkV)
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, bracket, try)
-import Control.Monad (when)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -45,54 +44,54 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.Timeout (timeout)
 
-cliTopic :: Verbosity -> IO [Bool]
-cliTopic verbosity = do
-  when (verbosity == Axioms) $ putStrLn "interruption classification"
+cliTopic :: IO [Bool]
+cliTopic = do
+  putStrLn "interruption classification"
   z1a <-
-    checkV verbosity "Z1a exit 130 and the interruption words are both interruptions" $
+    check "Z1a exit 130 and the interruption words are both interruptions" $
       cliInterrupted (ExitFailure 130) ""
         && cliInterrupted ExitSuccess "Operation interrupted: waiting for model response (4.8s elapsed)."
   z1b <-
-    checkV verbosity "Z1b an ordinary failure is not an interruption" $
+    check "Z1b an ordinary failure is not an interruption" $
       not (cliInterrupted (ExitFailure 1) "transient backend error")
         && not (cliInterrupted (ExitFailure 143) "killed")
   z1c <-
-    checkV verbosity "Z1c only an explicit unknown gateway outcome is detached" $
+    check "Z1c only an explicit unknown gateway outcome is detached" $
       cliDetached (ExitFailure 1) "Error: Gateway disconnected; turn outcome is unknown. Do not resend the work."
         && not (cliDetached (ExitFailure 1) "Gateway disconnected before the request was sent; nothing was sent.")
         && not (cliDetached ExitSuccess "Gateway disconnected; turn outcome is unknown")
 
-  when (verbosity == Axioms) $ putStrLn "tool-iteration ceiling classification"
+  putStrLn "tool-iteration ceiling classification"
   z3a <-
-    checkV verbosity "Z3a exit 2 with a partial verdict is a ceiling" $
+    check "Z3a exit 2 with a partial verdict is a ceiling" $
       cliCeiling (ExitFailure 2) "partial work\nturn_partial:true\nturn_exit_reason:max_iterations_reached(500)"
   z3b <-
-    checkV verbosity "Z3b exit 2 without the partial verdict is an ordinary failure" $
+    check "Z3b exit 2 without the partial verdict is an ordinary failure" $
       not (cliCeiling (ExitFailure 2) "provider error\nturn_partial:false\nturn_exit_reason:provider_error")
   z3c <-
-    checkV verbosity "Z3c an interruption, a plain failure and a success are never ceilings" $
+    check "Z3c an interruption, a plain failure and a success are never ceilings" $
       not (cliCeiling (ExitFailure 130) "turn_partial:true")
         && not (cliCeiling (ExitFailure 1) "turn_partial:true")
         && not (cliCeiling ExitSuccess "turn_partial:true")
 
-  when (verbosity == Axioms) $ putStrLn "CLI process run transitions"
+  putStrLn "CLI process run transitions"
   runChecks <-
     sequence
-      [ checkV verbosity "pure CliRun/RunInput->RunResult routes stderr, builds evidence, and decides session persistence and tee" (routingBehaviour runCliResult),
-        checkV verbosity "outcome precedence cancelled > stale > ceiling > interrupted > exhausted > detached > failed > completed with report and recovery variants" (precedenceWitness runCliResult),
-        checkV verbosity "named mutation: cancelled after stale precedence fails the CLI precedence witness" (precedenceWitness runCliResult && not (precedenceWitness mutantCancelledAfterStale)),
-        checkV verbosity "named mutation: stale after ceiling precedence fails the CLI precedence witness" (precedenceWitness runCliResult && not (precedenceWitness mutantStaleAfterCeiling)),
-        checkV verbosity "pure session-write decision uses report then scraped id, never the stored old id" (persistenceBehaviour runCliResult),
-        checkV verbosity "named mutation: wrong sid persistence fails the CLI session-write witness" (persistenceBehaviour runCliResult && not (persistenceBehaviour mutantWrongSidPersistence)),
-        checkV verbosity "named mutation: dropping stderr merge/mark fails the CLI routing witness" (routingBehaviour runCliResult && not (routingBehaviour mutantDropStderrMerge)),
-        checkV verbosity "named mutation: dropping stderr tee fails the CLI routing witness" (routingBehaviour runCliResult && not (routingBehaviour mutantDropStderrTee)),
-        checkV verbosity "persistence failure folds Detached into qualified Detached and other outcomes into ProcessFailure with raw outputs" (persistenceFailureWitness runCliResult),
-        checkV verbosity "scripted CLI runner sequences spawn/write/wait/read/tee/persist/emit and records leg effects" scriptedStructureWitness,
-        checkV verbosity "scripted persistence failure uses applyCliPersistence before emitting routed outputs" scriptedPersistFailureWitness,
-        checkV verbosity "cancelled before spawn settles with no CLI legs; cancelled after spawn terminates and keeps evidence" cancelledRunWitness,
-        checkV verbosity "wrapper refusal: pure transition shared by scripted legs, bypass fails named witness, legs substitutable" wrapperRefusalWitness
+      [ check "pure CliRun/RunInput->RunResult routes stderr, builds evidence, and decides session persistence and tee" (routingBehaviour runCliResult),
+        check "outcome precedence cancelled > stale > ceiling > interrupted > exhausted > detached > failed > completed with report and recovery variants" (precedenceWitness runCliResult),
+        check "named mutation: cancelled after stale precedence fails the CLI precedence witness" (precedenceWitness runCliResult && not (precedenceWitness mutantCancelledAfterStale)),
+        check "named mutation: stale after ceiling precedence fails the CLI precedence witness" (precedenceWitness runCliResult && not (precedenceWitness mutantStaleAfterCeiling)),
+        check "pure session-write decision uses report then scraped id, never the stored old id" (persistenceBehaviour runCliResult),
+        check "named mutation: wrong sid persistence fails the CLI session-write witness" (persistenceBehaviour runCliResult && not (persistenceBehaviour mutantWrongSidPersistence)),
+        check "named mutation: dropping stderr merge/mark fails the CLI routing witness" (routingBehaviour runCliResult && not (routingBehaviour mutantDropStderrMerge)),
+        check "named mutation: dropping stderr tee fails the CLI routing witness" (routingBehaviour runCliResult && not (routingBehaviour mutantDropStderrTee)),
+        check "persistence failure folds Detached into qualified Detached and other outcomes into ProcessFailure with raw outputs" (persistenceFailureWitness runCliResult),
+        check "scripted CLI runner sequences spawn/write/wait/read/tee/persist/emit and records leg effects" scriptedStructureWitness,
+        check "scripted persistence failure uses applyCliPersistence before emitting routed outputs" scriptedPersistFailureWitness,
+        check "cancelled before spawn settles with no CLI legs; cancelled after spawn terminates and keeps evidence" cancelledRunWitness,
+        check "wrapper refusal: pure transition shared by scripted legs, bypass fails named witness, legs substitutable" wrapperRefusalWitness
       ]
-  production <- productionCliWitness verbosity
+  production <- productionCliWitness
   pure ([z1a, z1b, z1c, z3a, z3b, z3c] <> runChecks <> [production])
 
 -- * Scripted legs for the CLI run runner
@@ -622,8 +621,8 @@ liveCli root =
       cliRecoveryArgv = Nothing
     }
 
-productionCliWitness :: Verbosity -> IO Bool
-productionCliWitness verbosity = do
+productionCliWitness :: IO Bool
+productionCliWitness = do
   root <- tempRoot "free-agent-cli-run"
   result <-
     bracket
@@ -665,7 +664,7 @@ productionCliWitness verbosity = do
                 && runResultSessionWrite expected == Just "live-sid"
                 && runResultTee expected == Just (root </> "seat.stderr.log", "beta\n")
   removePathForcibly root
-  checkV verbosity "production CLI process shares the pure transition: stderr mark, stderr tee, sid persistence, reply routing" result
+  check "production CLI process shares the pure transition: stderr mark, stderr tee, sid persistence, reply routing" result
 
 drainCliEvents :: Session -> IO [BackendEvent]
 drainCliEvents session = do
