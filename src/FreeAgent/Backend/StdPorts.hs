@@ -62,10 +62,10 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel), Moore, Poles, commit, emit)
+import Circuit.Knot (FreeTrace)
 import Circuit.Syntax (Syntax (Lift))
 import Circuit.Tensor (Const (..))
-import Circuit.Trace (FreeTrace)
-import Circuit.Traced (trace)
+import Circuit.Trace (trace)
 import Control.Applicative ((<|>))
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.STM (atomically, newTBQueueIO, newTQueueIO, readTBQueue, readTQueue, tryReadTBQueue, writeTBQueue, writeTQueue)
