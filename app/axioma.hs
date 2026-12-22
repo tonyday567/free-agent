@@ -20,6 +20,7 @@ import Axioma.Protocol.RunnerTail (runnerTailTopic)
 import Axioma.Protocol.Runtime (runtimeTopic)
 import Axioma.Protocol.Stop (stopTopic)
 import Axioma.Run (Topic, runAxioma)
+import System.IO (hSetEncoding, stderr, stdout, utf8)
 
 topics :: [Topic]
 topics =
@@ -44,4 +45,9 @@ topics =
   ]
 
 main :: IO ()
-main = runAxioma "free-agent" topics
+main = do
+  -- Same reason as the CLI: a C-locale ssh makes the oracle's own output an
+  -- encoding error rather than a receipt.
+  hSetEncoding stdout utf8
+  hSetEncoding stderr utf8
+  runAxioma "free-agent" topics
