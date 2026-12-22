@@ -43,6 +43,7 @@ module FreeAgent.Cli.Bus
     busParser,
     checkEdgeId,
     depthOpt,
+    newBusRefusal,
     runBusCommand,
     runStatus,
     seatCircle,
@@ -89,7 +90,7 @@ import FreeAgent.Cli.Config (rootOpt)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)
 import Options.Applicative
 import Post (Post (..), nextStamp, unStamped)
-import System.Directory (doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.Environment (lookupEnv)
 import System.Exit (exitFailure)
 import System.FilePath ((</>))
@@ -116,6 +117,7 @@ data WatchSpec = WatchSpec
 
 data BusCommand
   = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) [Int]
+  | NewCommand FilePath (Maybe Text) [Text] (Maybe Text)
   | WatchCommand FilePath WatchSpec
   | NotifyCommand FilePath [Text] (Maybe Int)
   | ReadCommand FilePath [Text] (Maybe Since) (Maybe Int) Depth
@@ -200,6 +202,27 @@ checkEdgeId root' eid = do
         if eid `elem` ids
           then Right ()
           else Left ("no post with id " <> T.pack (show eid) <> " — edges attach to an existing post")
+
+-- | Start a bus: an empty log whose first row is the naming post.
+newCmd :: Parser BusCommand
+newCmd =
+  NewCommand
+    <$> rootOpt
+    <*> optional
+      ( option
+          (T.pack <$> str)
+          (long "from" <> metavar "NAME" <> help "Author of post 0 (default: free-agent)")
+      )
+    <*> many
+      ( option
+          recipientReader
+          (long "to" <> metavar "NAME" <> help "Audience of post 0 (repeatable; empty means unrouted)")
+      )
+    <*> optional
+      ( option
+          (T.pack <$> str)
+          (long "post" <> metavar "TEXT" <> help "Contents of post 0 (default: stdin)")
+      )
 
 postCmd :: Parser BusCommand
 postCmd =
@@ -337,7 +360,8 @@ statusCmd = StatusCommand <$> rootOpt <*> depthOpt (Depth 1)
 busParser :: Parser BusCommand
 busParser =
   subparser
-    ( command "post" (info (postCmd <**> helper) (progDesc "Post flags or JSON; --edge carries reply ancestry; the content is --post or piped on stdin"))
+    ( command "new" (info (newCmd <**> helper) (progDesc "Start a bus: create ROOT, an empty log, and post 0 — the naming post — from --post or stdin"))
+        <> command "post" (info (postCmd <**> helper) (progDesc "Post flags or JSON; --edge carries reply ancestry; the content is --post or piped on stdin"))
         <> command "watch" (info (watchCmd <**> helper) (progDesc "Observe posts addressed to NAME(s) or --to NAME; legacy positional watch registers names, --read-only writes no state"))
         <> command "notify" (info (notifyCmd <**> helper) (progDesc "Acknowledge runner notifications after printing them as JSONL; default to new posts, or replay with --since ID"))
         <> command "read" (info (readCmd <**> helper) (progDesc "Read posts addressed to NAMEs, or a thread by id"))
@@ -352,6 +376,7 @@ busParser =
 -- ---------------------------------------------------------------------------
 
 runBusCommand :: BusCommand -> IO ()
+runBusCommand (NewCommand root author tos body) = runNew root author tos body
 runBusCommand (PostCommand root mfrom mto mpost edgeIds) =
   runPost root mfrom mto mpost edgeIds
 runBusCommand (WatchCommand root spec) = runWatch root spec
@@ -362,6 +387,46 @@ runBusCommand (RetireCommand root name) = runRetire root name
 runBusCommand (CursorGetCommand root name) = runCursorGet root name
 runBusCommand (CursorSetCommand root name pid) = runCursorSet root name pid
 runBusCommand (StatusCommand root depth) = runStatus root depth
+
+-- | The refusal that keeps 'new' out of an existing history.
+--
+-- @new@ names a bus, and a name landing in the middle of someone else's log is
+-- not a name. An empty log is accepted so a retried command still works.
+newBusRefusal :: Int -> Maybe Text
+newBusRefusal rows
+  | rows <= 0 = Nothing
+  | otherwise =
+      Just
+        ( "already a bus ("
+            <> T.pack (show rows)
+            <> " rows); new writes only an empty log"
+        )
+
+-- | Create a fresh root: the directory, an empty log, and post 0.
+runNew :: FilePath -> Maybe Text -> [Text] -> Maybe Text -> IO ()
+runNew root author topics contents0 = do
+  root' <- resolveRoot root
+  let logFile = root' </> "log.jsonl"
+  exists <- doesFileExist logFile
+  rows <- if exists then length <$> loadPosts logFile else pure 0
+  forM_ (newBusRefusal rows) $ \why -> do
+    TIO.hPutStrLn stderr ("🔴 " <> T.pack root' <> ": " <> why)
+    exitFailure
+  createDirectoryIfMissing True root'
+  contents <- case contents0 of
+    Just given -> pure given
+    Nothing -> do
+      tty <- isTerminal
+      when tty (TIO.hPutStrLn stderr "post 0: ")
+      TIO.getContents
+  writeFile logFile ""
+  stored <- postChecked root' (unStamped [fromMaybe "free-agent" author] topics [] contents)
+  modifyState root' (registerNames (from (snd stored) <> to (snd stored)))
+  TIO.putStrLn (encodeRow stored)
+
+-- | Whether stdin is a terminal, which decides whether to prompt for post 0.
+isTerminal :: IO Bool
+isTerminal = hIsTerminalDevice stdin
 
 -- ---------------------------------------------------------------------------
 -- act: post
@@ -627,13 +692,15 @@ renderWirePostWith label (Depth d) stored
 
 runCursorGet :: FilePath -> Text -> IO ()
 runCursorGet root name = do
+  requireBus root
   state <- loadState root
   posts <- loadPosts (root </> "log.jsonl")
   let tip = if null posts then 0 else highestId posts + 1
   TIO.putStrLn (T.pack (show (readCursor tip state name)))
 
 runCursorSet :: FilePath -> Text -> Int -> IO ()
-runCursorSet root name pid =
+runCursorSet root name pid = do
+  requireBus root
   modifyState root (writeCursor name pid)
 
 -- ---------------------------------------------------------------------------

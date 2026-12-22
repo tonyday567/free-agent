@@ -23,7 +23,7 @@ import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
 import FreeAgent.Bus (BPost', OBusPost, Stamper, decodeRow, deliversTo, encodeRow)
 import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
 import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, saveBusState, writeCursor)
-import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), WatchSpec (..), applyEdgeFlag, busParser, checkEdgeId, runBusCommand, runStatus, seatCircle, threadComponents)
+import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), WatchSpec (..), applyEdgeFlag, busParser, checkEdgeId, newBusRefusal, runBusCommand, runStatus, seatCircle, threadComponents)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, recordPid, writeRetirement)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info, renderFailure)
@@ -66,6 +66,28 @@ cliBusTopic = do
     cliCheck <- check "a malformed row makes bus read exit non-zero" (isLeft refused)
     removePathForcibly cliRoot
     pure [cliCheck]
+
+  -------------------------------------------------------------------------
+  putStrLn "new: the first post names the bus"
+  newChecks <- do
+    newRoot <- tempRoot "free-agent-new"
+    runBusCommand (NewCommand newRoot (Just "deep") ["runner"] (Just "post 0 names this bus"))
+    written <- readLogStrict (newRoot </> "log.jsonl")
+    removePathForcibly newRoot
+    sequence
+      ( [ check "bus new writes the only row at post 0" (length written == 1),
+          check "post 0 carries the requested author, audience, stamp and body" $
+            case written of
+              [(_, p)] ->
+                from p == ["deep"]
+                  && to p == ["runner"]
+                  && node p == Just 0
+                  && post p == "post 0 names this bus"
+              _ -> False,
+          check "newBusRefusal accepts an empty log" (newBusRefusal 0 == Nothing),
+          check "newBusRefusal refuses a root that already has rows" (newBusRefusal 1 /= Nothing)
+        ]
+      )
 
   -------------------------------------------------------------------------
   putStrLn "bus heartbeat circles"
@@ -293,7 +315,7 @@ cliBusTopic = do
   putStrLn "bus watch read-only observation"
   watchChecks <- watchWitnesses
 
-  pure (concat [decodeChecks, heartbeatChecks, statusChecks, threadChecks, flagChecks, glyphChecks, watchChecks])
+  pure (concat [decodeChecks, newChecks, heartbeatChecks, statusChecks, threadChecks, flagChecks, glyphChecks, watchChecks])
 
 -- ---------------------------------------------------------------------------
 -- watch witnesses
