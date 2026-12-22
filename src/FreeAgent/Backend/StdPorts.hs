@@ -91,7 +91,7 @@ import Prelude hiding (read)
 
 -- $setup
 --
--- >>> import Circuit.Channel (scanM)
+-- >>> import Circuit.Channel (scan)
 -- >>> :set -XOverloadedStrings
 -- >>> import Circuit.Channel (commit, emit)
 -- >>> import Circuit.Tensor (Const (..))
@@ -341,7 +341,7 @@ sink q = runK (commit q) . Const
 -- the same stateless grammar.  This is the level-0 mark machine made
 -- literal; 'pumpFrames' is merely its IO interpretation at a 'Handle'.
 --
--- >>> scanM (BS.empty, []) (frameAgent lineMarks decodeUtf8) [Just "a\n", Just "b", Nothing]
+-- >>> scan (BS.empty, []) (frameAgent lineMarks decodeUtf8) [Just "a\n", Just "b", Nothing]
 -- [[],["a"],[],["b"]]
 frameAgent :: ProcMarks -> (BS.ByteString -> a) -> Moore (,) (BS.ByteString, [a]) (->) (Maybe BS.ByteString) [a]
 frameAgent marks decode = Channel step (\st -> (st, snd st))
