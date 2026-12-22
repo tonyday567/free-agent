@@ -9,5 +9,6 @@ packages:
   ../circuits-stats/circuits-stats.cabal
   ../numhask-array/numhask-array.cabal
   ../numhask/numhask.cabal
+  ../post/post.cabal
 
 write-ghc-environment-files: always
