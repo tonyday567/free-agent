@@ -21,7 +21,7 @@ module FreeAgent.Protocol.Pipeline
 where
 
 import Circuit.Category (K (..))
-import Circuit.Channel (Channel (..), Step (..), bodyAsStep, emit)
+import Circuit.Channel (Channel (..), Step (..), emit, fuse)
 import Circuit.Post (Post (..))
 import Control.Monad (foldM)
 import Data.Text (Text)
@@ -107,7 +107,7 @@ runTurn ::
   Pipeline log session ->
   m (Pipeline log session, Either TurnError (TurnResult completed))
 runTurn input agents initial = do
-  ((final, _), result) <- runK (step (bodyAsStep (turnChannel agents))) (initial, input)
+  ((final, _), result) <- runK (step (fuse (turnChannel agents))) (initial, input)
   pure (final, result)
 
 -- | Drain an existing detached attempt through a no-prompt recovery commit.
@@ -119,7 +119,7 @@ recoverTurn ::
   Pipeline log session ->
   m (Pipeline log session, Either TurnError (TurnResult completed))
 recoverTurn input agents initial = do
-  ((final, _), result) <- runK (step (bodyAsStep (turnChannelFor RecoverAttempt agents))) (initial, input)
+  ((final, _), result) <- runK (step (fuse (turnChannelFor RecoverAttempt agents))) (initial, input)
   pure (final, result)
 
 data AttemptMode = NewAttempt | RecoverAttempt

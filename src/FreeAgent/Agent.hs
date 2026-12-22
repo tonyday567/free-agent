@@ -14,7 +14,7 @@ module FreeAgent.Agent
 where
 
 import Circuit.Category (K (..))
-import Circuit.Channel (Body, Channel (Channel), Step (..), bodyAsStep)
+import Circuit.Channel (Body, Channel (Channel), Step (..), fuse)
 import Circuit.Post
 import Data.Text (Text)
 import FreeAgent.Bus (BusPost, OBusPost, deliversTo)
@@ -58,7 +58,7 @@ circuitAgent name action =
 
 -- | Run one commit/emit step.
 runAgent :: Agent (K IO) s i o -> (s, i) -> IO (s, o)
-runAgent agent = runK (step (bodyAsStep agent))
+runAgent agent = runK (step (fuse agent))
 
 -- | Run one body step per input and assign consecutive stamps after the newest
 -- input. An empty input batch has no output.
@@ -105,7 +105,7 @@ meeting roster seed = seed <> drain (initialStates seed) (nextInputStamp seed)
     meetingRound states next outputs ((name, agent) : rest) =
       case lookup name states of
         Just (MeetingState {meetingHistory = history, meetingInbox = input : inbox}) ->
-          let (history', open) = step (bodyAsStep agent) (history, input)
+          let (history', open) = step (fuse agent) (history, input)
               emitted = zipWith closePost [next ..] open
               next' = next + fromIntegral (length open)
               states' = foldl' deliver (replaceState name (MeetingState history' inbox) states) emitted
