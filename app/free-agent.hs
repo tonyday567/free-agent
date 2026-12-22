@@ -72,7 +72,7 @@ import System.Directory (createDirectoryIfMissing, getHomeDirectory, makeAbsolut
 import System.Environment (lookupEnv)
 import System.Exit (exitFailure)
 import System.FilePath (takeDirectory, (</>))
-import System.IO (stderr)
+import System.IO (hSetEncoding, stderr, stdout, utf8)
 import System.Posix.Process (createProcessGroupFor)
 
 -- ---------------------------------------------------------------------------
@@ -239,6 +239,11 @@ versionOption =
 
 main :: IO ()
 main = do
+  -- A cold ssh often lands with an ASCII locale, and every glyph this tool
+  -- prints (🔴, 🟣, ⟜) is then an encoding error rather than output. The wire
+  -- is UTF-8, so the handles say so regardless of what the shell inherited.
+  hSetEncoding stdout utf8
+  hSetEncoding stderr utf8
   cmd <- execParser opts
   case cmd of
     AgentCmd backend -> seatMain (runBackend backend)
