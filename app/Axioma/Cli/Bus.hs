@@ -30,7 +30,7 @@ import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, inf
 import Post (Post (..), stamp, unStamped)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
-import System.IO (IOMode (WriteMode), hClose, hFlush, openFile, stdout, withFile)
+import System.IO (IOMode (WriteMode), hClose, hFlush, hSetEncoding, openFile, stdout, utf8, withFile)
 import System.Posix.Process (getProcessID)
 import System.Process (createProcess, getPid, proc, waitForProcess)
 import System.Timeout (timeout)
@@ -46,6 +46,9 @@ captureStatus root depth = do
   hFlush stdout
   bracket (hDuplicate stdout) restore $ \_ -> do
     withFile (root </> "status.out") WriteMode $ \h -> do
+      -- The capture file is the same wire as stdout: UTF-8, whatever the shell
+      -- inherited. A locale-default handle turns the circles into exceptions.
+      hSetEncoding h utf8
       hDuplicateTo h stdout
       runStatus root depth
       hFlush stdout
@@ -352,6 +355,7 @@ captureWatch scratch cmd during = do
   hFlush stdout
   saved <- hDuplicate stdout
   h <- openFile outPath WriteMode
+  hSetEncoding h utf8
   hDuplicateTo h stdout
   -- Closing the original handle releases GHC's in-process file lock while the
   -- duplicated stdout descriptor keeps writing to the same file.

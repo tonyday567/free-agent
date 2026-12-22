@@ -79,7 +79,7 @@ import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Post (Post (..), nextStamp, stamp, unStamped)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
-import System.IO (IOMode (WriteMode), hClose, hFlush, stderr, withFile)
+import System.IO (IOMode (WriteMode), hClose, hFlush, hSetEncoding, stderr, utf8, withFile)
 import System.Timeout (timeout)
 
 data ScriptedSession = ScriptedSession
@@ -680,6 +680,7 @@ captureStderr root action = do
   hFlush stderr
   bracket (hDuplicate stderr) restore $ \_ -> do
     result <- withFile (root </> "stderr.out") WriteMode $ \handle -> do
+      hSetEncoding handle utf8
       hDuplicateTo handle stderr
       result <- action
       hFlush stderr
