@@ -9,7 +9,6 @@ import Axioma.Run (check)
 import Axioma.Test (tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
-import Circuit.Post (OPost (..), Post (..), closePost, edge, nextStamp, node, post, to)
 import Control.Concurrent (newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Exception (bracket)
@@ -77,6 +76,7 @@ import FreeAgent.Protocol.Runtime
     seatChannelClosed,
   )
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
+import Post (Post (..), nextStamp, stamp, unStamped)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, hFlush, stderr, withFile)
@@ -166,8 +166,8 @@ commitOne root state open = runK (step (commitPost root)) (state, open)
 runtimeTopic :: IO [Bool]
 runtimeTopic = do
   let conversion = busConversion "seat" [0, 1, 0]
-      firstPost = Post ["alice"] ["seat"] 0 [] "one" :: BusPost
-      secondPost = Post ["bob", "carol"] ["seat", "alice"] 1 [0] "two" :: BusPost
+      firstPost = Post ["alice"] ["seat"] (Just 0) [] "one" :: BusPost
+      secondPost = Post ["bob", "carol"] ["seat", "alice"] (Just 1) [0] "two" :: BusPost
       channels = [ReplyOutput, ThoughtOutput, ToolOutput, DeltaOutput, UsageOutput, StdoutOutput, StderrOutput, RawOutput]
       topics = ["reply", "thought", "tool", "delta", "usage", "stdout", "stderr", "raw"]
       evidence = BackendEvidence Nothing Nothing "" Nothing Nothing Nothing
@@ -197,12 +197,12 @@ runtimeTopic = do
   outputCheck <-
     check "every output channel retains its topic, native content, and stable input edges" $
       all
-        (\(channel, topic) -> emit conversion (Output (BackendOutput channel "text")) == (Nothing, [OPost ["seat"] [topic] [0, 1] "text"]))
+        (\(channel, topic) -> emit conversion (Output (BackendOutput channel "text")) == (Nothing, [unStamped ["seat"] [topic] [0, 1] "text"]))
         (zip channels topics)
   settledCheck <-
     check "terminal posts keep exact small diagnostics and discard backend evidence" $
       all
-        (\(terminal, topic, payload) -> emit conversion (Settled terminal) == (Just terminal, [OPost ["seat"] [topic] [0, 1] payload]))
+        (\(terminal, topic, payload) -> emit conversion (Settled terminal) == (Just terminal, [unStamped ["seat"] [topic] [0, 1] payload]))
         (zip3 outcomes outcomeTopics outcomePayloads)
   let hugeOutcome = case rawOutcome of
         Completed rawEvidence -> Completed (rawEvidence {evidenceRawOutput = T.replicate 100000 rawWitness})
@@ -211,21 +211,21 @@ runtimeTopic = do
   boundedTerminalCheck <-
     check "repeated completed conversion stays empty as raw evidence grows" $
       length repeatedTerminal == 8
-        && all (\(OPost _ eventTopics _ payload) -> eventTopics == ["completed"] && T.null payload) repeatedTerminal
-        && not (T.isInfixOf rawWitness (T.concat [payload | OPost _ _ _ payload <- repeatedTerminal]))
-        && not (T.isInfixOf "BackendEvidence" (T.concat [payload | OPost _ _ _ payload <- repeatedTerminal]))
-        && not (T.isInfixOf "evidenceRawOutput" (T.concat [payload | OPost _ _ _ payload <- repeatedTerminal]))
+        && all (\(Post _ eventTopics _ _ payload) -> eventTopics == ["completed"] && T.null payload) repeatedTerminal
+        && not (T.isInfixOf rawWitness (T.concat [payload | Post _ _ _ _ payload <- repeatedTerminal]))
+        && not (T.isInfixOf "BackendEvidence" (T.concat [payload | Post _ _ _ _ payload <- repeatedTerminal]))
+        && not (T.isInfixOf "evidenceRawOutput" (T.concat [payload | Post _ _ _ _ payload <- repeatedTerminal]))
   startCheck <-
     check "attempt-start evidence has no invented payload and shares deduplicated input ancestry" $
-      attemptStarted "seat" [0, 1, 0] == OPost ["seat"] ["started"] [0, 1] ""
+      attemptStarted "seat" [0, 1, 0] == unStamped ["seat"] ["started"] [0, 1] ""
   routingCheck <-
     check "thought and usage posts are delivered only through their explicit topics" $
       case ( convertEvent "seat" [0] (Output (BackendOutput ThoughtOutput "note")),
              convertEvent "seat" [0] (Output (BackendOutput UsageOutput "tokens"))
            ) of
         ([thought], [usage]) ->
-          let committedThought = closePost 8 thought
-              committedUsage = closePost 9 usage
+          let committedThought = stamp 8 thought
+              committedUsage = stamp 9 usage
            in deliversTo committedThought ["thought"]
                 && not (deliversTo committedThought ["seat"])
                 && not (deliversTo committedThought ["usage"])
@@ -235,7 +235,7 @@ runtimeTopic = do
   nativeTextCheck <-
     check "event conversion does not trim or summarise native text" $
       convertEvent "seat" [0] (Output (BackendOutput ThoughtOutput " \nλ\n  indented\n\n"))
-        == [OPost ["seat"] ["thought"] [0] " \nλ\n  indented\n\n"]
+        == [unStamped ["seat"] ["thought"] [0] " \nλ\n  indented\n\n"]
   let native =
         concatMap
           (convertEvent "seat" [0, 1, 0])
@@ -249,29 +249,29 @@ runtimeTopic = do
   assemblyCheck <-
     check "reply assembly concatenates contiguous runs exactly, preserves native events, and addresses only the observation topic" $
       derived
-        == [ OPost ["seat"] ["assembled"] [0, 1] "hello",
-             OPost ["seat"] ["assembled"] [0, 1] "next"
+        == [ unStamped ["seat"] ["assembled"] [0, 1] "hello",
+             unStamped ["seat"] ["assembled"] [0, 1] "next"
            ]
-        && all (\(OPost _ dests _ _) -> dests == ["assembled"]) derived
+        && all (\(Post _ dests _ _ _) -> dests == ["assembled"]) derived
         && withReplies native == native <> derived
-  let stamp = zipWith closePost [20 ..]
+  let placed = zipWith stamp [20 ..]
       started = attemptStarted "seat" [0, 1, 0]
-      silent = stamp [started]
-      active = stamp [started, OPost ["seat"] ["thought"] [0, 1] "note"]
-      completed = stamp (started : native)
-      completedWithReplies = stamp (withReplies (started : native))
+      silent = placed [started]
+      active = placed [started, unStamped ["seat"] ["thought"] [0, 1] "note"]
+      completed = placed (started : native)
+      completedWithReplies = placed (withReplies (started : native))
       failedEvents =
         started
           : concatMap
             (convertEvent "seat" [0, 1])
             [Output (BackendOutput ReplyOutput "partial"), Settled (Failed ProcessFailure "bad" evidence)]
-      failed = stamp failedEvents
-      failedWithReplies = stamp (withReplies failedEvents)
-      detached = stamp (started : convertEvent "seat" [0, 1] (Settled (Detached "lost" evidence)))
+      failed = placed failedEvents
+      failedWithReplies = placed (withReplies failedEvents)
+      detached = placed (started : convertEvent "seat" [0, 1] (Settled (Detached "lost" evidence)))
   statusCheck <-
     check "status distinguishes unstarted, active, detached, completed, and failed attempts" $
       attemptStatus "seat" [0, 1] [] == AttemptUnstarted
-        && attemptStatus "seat" [0, 1] (stamp [attemptStarted "seat" [0]]) == AttemptUnstarted
+        && attemptStatus "seat" [0, 1] (placed [attemptStarted "seat" [0]]) == AttemptUnstarted
         && attemptStatus "seat" [0, 1] silent == AttemptActive Nothing
         && case attemptStatus "seat" [0, 1] detached of
           AttemptDetached p -> to p == ["detached"] && post p == "lost"
@@ -289,15 +289,15 @@ runtimeTopic = do
     check "attempt status ignores assembled replies and reads native input-linked outcomes" $
       attemptStatus "seat" [0, 1] completedWithReplies == attemptStatus "seat" [0, 1] completed
         && attemptTerminalKind (attemptStatus "seat" [0, 1] completedWithReplies) == Just CompletedTerminal
-        && attemptTerminalKind (attemptStatus "seat" [0, 1] (stamp [last native])) == Just CompletedTerminal
+        && attemptTerminalKind (attemptStatus "seat" [0, 1] (placed [last native])) == Just CompletedTerminal
         && attemptStatus "seat" [0, 1] failedWithReplies == attemptStatus "seat" [0, 1] failed
-        && attemptTerminalKind (attemptStatus "seat" [0, 1] (stamp [last failedEvents])) == Just FailedTerminal
+        && attemptTerminalKind (attemptStatus "seat" [0, 1] (placed [last failedEvents])) == Just FailedTerminal
   retryStatusCheck <-
     check "a later accepted attempt supersedes an older terminal verdict" $
       attemptStatus "seat" [0, 1] (completed <> silent) == AttemptActive Nothing
 
-  let thirdPost = Post ["carol"] ["seat"] 2 [] "three"
-      selfPost = Post ["seat"] ["seat"] 3 [] "self"
+  let thirdPost = Post ["carol"] ["seat"] (Just 2) [] "three"
+      selfPost = Post ["seat"] ["seat"] (Just 3) [] "self"
       selectionPosts = [("first", firstPost), ("third", thirdPost), ("self", selfPost)] :: [(T.Text, BusPost)]
       selectionState = defaultBusState
       occupiedState = defaultBusState {busCursors = Map.singleton "seat" 7}
@@ -310,7 +310,7 @@ runtimeTopic = do
       step (selectBatch "seat") (occupiedState, [("self", selfPost)] :: [(T.Text, BusPost)])
         == (occupiedState, SkipBatch 7)
 
-  let seedPost = Post ["probe"] ["seat"] 0 [] "question" :: BusPost
+  let seedPost = Post ["probe"] ["seat"] (Just 0) [] "question" :: BusPost
       seedEntries = [("seed", seedPost)] :: [(T.Text, BusPost)]
       seedLog = either (error . show) id (fromCommitted seedEntries)
       session =
@@ -320,7 +320,7 @@ runtimeTopic = do
             Output (BackendOutput ThoughtOutput "note"),
             Settled outcome
           ]
-      input = TurnInput "seat" [node seedPost] 1 (commit conversion ((), entryPosts seedEntries)) AutomaticSession
+      input = TurnInput "seat" [maybe 0 id (node seedPost)] 1 (commit conversion ((), entryPosts seedEntries)) AutomaticSession
       turnAgents = pureAgents "generated" scriptedAgent
       initialPipeline = Pipeline seedLog defaultBusState session
       pureResult = runPureTurn input turnAgents initialPipeline
@@ -334,7 +334,7 @@ runtimeTopic = do
       case pureResult of
         Right (Pipeline stored bus finished, Right (TurnResult observed SettlementCompleted (Just ()))) ->
           observed == outcome
-            && map (node . snd) (stamperPosts stored) == [0, 1, 2, 3, 4, 5]
+            && map (node . snd) (stamperPosts stored) == map Just [0, 1, 2, 3, 4, 5]
             && map (post . snd) (stamperPosts stored) == ["question", "", "answer", "note", "", "answer"]
             && map (to . snd) (stamperPosts stored) == [["seat"], ["started"], ["reply"], ["thought"], ["completed"], ["assembled"]]
             && map (edge . snd) (drop 1 (stamperPosts stored)) == replicate 5 [0]
@@ -359,10 +359,10 @@ runtimeTopic = do
           == Right (initialPipeline, (Just (), []))
   let expectedEntries =
         [ ("seed", seedPost),
-          ("green", Post ["seat"] ["started"] 1 [0] ""),
-          ("green", Post ["seat"] ["reply"] 2 [0] "🟢"),
-          ("green", Post ["seat"] ["completed"] 3 [0] ""),
-          ("green", Post ["seat"] ["assembled"] 4 [0] "🟢")
+          ("green", Post ["seat"] ["started"] (Just 1) [0] ""),
+          ("green", Post ["seat"] ["reply"] (Just 2) [0] "🟢"),
+          ("green", Post ["seat"] ["completed"] (Just 3) [0] ""),
+          ("green", Post ["seat"] ["assembled"] (Just 4) [0] "🟢")
         ]
       expectedBus =
         defaultBusState
@@ -382,7 +382,7 @@ runtimeTopic = do
   fanoutCheck <-
     check "five scripted seats emitting idle replies produce only observation topics and no seat-addressed mail" $
       let fanoutSeats = ["swarm0", "swarm1", "swarm2", "swarm3", "swarm4"]
-          fanoutSeed = Post ["deep"] ("assembled" : fanoutSeats) 0 [] "findings" :: BusPost
+          fanoutSeed = Post ["deep"] ("assembled" : fanoutSeats) (Just 0) [] "findings" :: BusPost
           fanoutEntries = [("seed", fanoutSeed)] :: [(T.Text, BusPost)]
           fanoutLog = either (error . show) id (fromCommitted fanoutEntries)
           idleRun name (logState, count) =
@@ -428,7 +428,7 @@ runtimeTopic = do
   equivalenceRoot <- tempRoot "free-agent-pipeline-equivalence"
   TIO.writeFile (equivalenceRoot </> "log.jsonl") ""
   emptyEquivalence <- loadLog equivalenceRoot
-  (initialEquivalence, _) <- commitOne equivalenceRoot emptyEquivalence (OPost ["probe"] ["seat"] [] "question")
+  (initialEquivalence, _) <- commitOne equivalenceRoot emptyEquivalence (unStamped ["probe"] ["seat"] [] "question")
   let ioAgents =
         TurnAgents
           { turnBackend = scriptedAgentIO,
@@ -502,11 +502,11 @@ runtimeTopic = do
     link running
     _ <- awaitCursor 0
     initialDelivery <- loadLog deliveryRoot
-    (nextDelivery, (_, firstInput)) <- commitOne deliveryRoot initialDelivery (OPost ["probe"] ["seat"] [] "one")
-    let firstCursor = node firstInput + 1
+    (nextDelivery, (_, firstInput)) <- commitOne deliveryRoot initialDelivery (unStamped ["probe"] ["seat"] [] "one")
+    let firstCursor = maybe 0 succ (node firstInput)
     first <- awaitCursor firstCursor
-    (secondDelivery, (_, secondInput)) <- commitOne deliveryRoot nextDelivery (OPost ["probe"] ["seat"] [] "two")
-    let secondCursor = node secondInput + 1
+    (secondDelivery, (_, secondInput)) <- commitOne deliveryRoot nextDelivery (unStamped ["probe"] ["seat"] [] "two")
+    let secondCursor = maybe 0 succ (node secondInput)
     second <- awaitCursor secondCursor
     (handoffLog, ()) <- runK (step (commitPosts deliveryRoot)) (secondDelivery, rebootHandoff "seat" (Just "resume") Nothing "archive facts")
     let thirdCursor = nextStamp (stamperGraph handoffLog)
@@ -548,10 +548,10 @@ runtimeTopic = do
   restartRoot <- tempRoot "free-agent-runtime-restart"
   TIO.writeFile (restartRoot </> "log.jsonl") ""
   initialRestart <- loadLog restartRoot
-  (restartNext, (_, restartInput)) <- commitOne restartRoot initialRestart (OPost ["probe"] ["seat"] [] "already answered")
-  (restartStarted, _) <- commitOne restartRoot restartNext (attemptStarted "seat" [node restartInput])
-  (restartCompleted, _) <- commitOne restartRoot restartStarted (OPost ["seat"] ["completed"] [node restartInput] "")
-  _ <- commitOne restartRoot restartCompleted (OPost ["seat"] [] [node restartInput] "malformed derived addressing")
+  (restartNext, (_, restartInput)) <- commitOne restartRoot initialRestart (unStamped ["probe"] ["seat"] [] "already answered")
+  (restartStarted, _) <- commitOne restartRoot restartNext (attemptStarted "seat" [maybe 0 id (node restartInput)])
+  (restartCompleted, _) <- commitOne restartRoot restartStarted (unStamped ["seat"] ["completed"] [maybe 0 id (node restartInput)] "")
+  _ <- commitOne restartRoot restartCompleted (unStamped ["seat"] [] [maybe 0 id (node restartInput)] "malformed derived addressing")
   let restartAgents =
         RuntimeAgents
           { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> saveBusState restartRoot bus)),

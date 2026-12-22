@@ -13,7 +13,7 @@
 -- Logs are oldest first. Decoding ignores blank rows and rejects the first
 -- malformed row with its one-based row number, zero-based character offset,
 -- and reason. A malformed row is never silently dropped. Duplicate identities
--- are accepted by the per-row codec and rejected when the id-keyed graph is
+-- are accepted by the per-row codec and rejected when the dense store is
 -- built.
 module FreeAgent.Bus
   ( Name,
@@ -47,8 +47,6 @@ where
 
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Circuit.Parser.Json.Lexer qualified as Lexer
-import Circuit.Post (OPost (..), Post (..), PostGraph, closePost, fromPosts, insertPost, nextStamp)
-import Control.Monad (foldM)
 import Data.Bifunctor (first)
 import Data.ByteString qualified as BS
 import Data.Maybe (catMaybes)
@@ -58,13 +56,18 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime, defaultTimeLocale, formatTime, parseTimeM)
 import Data.Vector qualified as V
-import Numeric.Natural (Natural)
+import Post (Post (..), Store, StoreError, emptyStore, insertMany, insertPost, nextStamp, stamp, unStamped)
+import Post qualified as Post
 
 type Name = Text
 
-type BusPost = Post Natural [] Name Text
+-- | A stored post: the stamp is an index, so it is always present.
+type BusPost = Post Int [] Name Text
 
-type OBusPost = OPost Natural [] Name Text
+-- | An open post awaiting its stamp: @node@ is 'Nothing' until 'stamp'
+-- places it. The same type as 'BusPost', so the open and stored cases are one
+-- representation rather than two.
+type OBusPost = Post Int [] Name Text
 
 type BPost meta = (meta, BusPost)
 
@@ -92,9 +95,12 @@ decodeUTCTime (JString value) =
     (parseTimeM False defaultTimeLocale "%Y-%m-%dT%H:%M:%S" (T.unpack value))
 decodeUTCTime _ = Left "ts: expected string"
 
+-- | The stored fields of a row, in @id@, @from@, @to@, @edge@, @post@ order.
+-- Placement precedes encoding, so a stored row always carries its stamp; an
+-- unplaced post would encode as id zero, which no write path produces.
 postFields :: BusPost -> [(Text, Json)]
 postFields p =
-  [ ("id", identityNumber (node p)),
+  [ ("id", identityNumber (maybe 0 id (node p))),
     ("from", JArray (V.fromList (JString <$> from p))),
     ("to", JArray (V.fromList (JString <$> to p))),
     ("edge", JArray (V.fromList (identityNumber <$> edge p))),
@@ -105,7 +111,7 @@ decodePostFields :: [(Text, Json)] -> Either Text BusPost
 decodePostFields fields = do
   i <- required "id" fields >>= postIdentity
   open <- decodeOPostFields fields
-  pure (closePost i open)
+  pure (stamp i open)
 
 decodeOPostFields :: [(Text, Json)] -> Either Text OBusPost
 decodeOPostFields fields = do
@@ -113,7 +119,7 @@ decodeOPostFields fields = do
   audience <- arrayField "to" (text "to") fields
   provenance <- edgeField fields
   content <- required "post" fields >>= text "post"
-  pure (OPost authors audience provenance content)
+  pure (unStamped authors audience provenance content)
 
 data RowError = RowError
   { rowNumber :: Int,
@@ -191,19 +197,19 @@ authorsField fields =
     value@(JString _) -> pure <$> text "from" value
     _ -> Left "from: expected string or array"
 
-edgeField :: [(Text, Json)] -> Either Text [Natural]
+edgeField :: [(Text, Json)] -> Either Text [Int]
 edgeField = arrayField "edge" postIdentity
 
-postIdentity :: Json -> Either Text Natural
+postIdentity :: Json -> Either Text Int
 postIdentity (JNumber value) =
-  maybe (Left "id/edge: expected nonnegative integer") Right (naturalNumber value)
+  maybe (Left "id/edge: expected nonnegative integer") Right (wholeNumber value)
 postIdentity _ = Left "id/edge: expected number"
 
-identityNumber :: Natural -> Json
+identityNumber :: Int -> Json
 identityNumber i = JNumber (fromIntegral i)
 
-naturalNumber :: Scientific -> Maybe Natural
-naturalNumber value
+wholeNumber :: Scientific -> Maybe Int
+wholeNumber value
   | c < 0 = Nothing
   | e >= 0 = Just (fromInteger (c * 10 ^ e))
   | r == 0 = Just (fromInteger q)
@@ -215,11 +221,13 @@ naturalNumber value
 
 data StamperError
   = BadLog RowError
-  | DuplicateStamp Natural
-  | InvalidCommit Natural
+  | DuplicateStamp Int
+  | InvalidCommit Int
   deriving (Eq, Show)
 
-type WireGraph meta = PostGraph Natural Text (meta, Text)
+-- | The stored graph is the dense store: position @i@ holds the post stamped
+-- @i@, and placement is append-only.
+type WireGraph meta = Store Name (meta, Text)
 
 data Stamper meta = Stamper
   { stamperGraph :: WireGraph meta,
@@ -229,9 +237,17 @@ data Stamper meta = Stamper
   }
   deriving (Eq, Show)
 
+-- | A store refusal read as a stamper error: a taken stamp stays a duplicate,
+-- while a gap or an unplaced post is an invalid commit.
+commitError :: WireGraph meta -> StoreError -> StamperError
+commitError graph = \case
+  Post.DuplicateStamp i -> DuplicateStamp i
+  Post.GapStamp i -> InvalidCommit i
+  Post.Unstamped -> InvalidCommit (nextStamp graph)
+
 fromCommitted :: [BPost meta] -> Either StamperError (Stamper meta)
 fromCommitted entries = do
-  graph <- first DuplicateStamp (fromPosts [fmap (meta,) p | (meta, p) <- entries])
+  graph <- first (commitError emptyStore) (insertMany [fmap (meta,) p | (meta, p) <- entries] emptyStore)
   pure (Stamper graph 0 (reverse entries))
 
 loadStamper :: BS.ByteString -> Either StamperError (Stamper UTCTime)
@@ -244,11 +260,10 @@ syncStamper :: BS.ByteString -> Stamper UTCTime -> Either StamperError (Stamper 
 syncStamper bytes state = do
   stored <- decodeBytes bytes
   graph <-
-    first DuplicateStamp $
-      foldM
-        (\current (ts, p) -> insertPost (fmap (ts,) p) current)
+    first (commitError (stamperGraph state)) $
+      insertMany
+        [fmap (ts,) p | (ts, p) <- stored]
         (stamperGraph state)
-        stored
   pure
     Stamper
       { stamperGraph = graph,
@@ -259,12 +274,12 @@ syncStamper bytes state = do
 commitStamper :: meta -> (Stamper meta, OBusPost) -> Either StamperError (Stamper meta, BPost meta)
 commitStamper metadata (state, open) = do
   let identity = nextStamp (stamperGraph state)
-      p = closePost identity open
+      p = stamp identity open
       stored = (metadata, p)
   if all (< identity) (edge p)
     then Right ()
     else Left (InvalidCommit identity)
-  graph <- first DuplicateStamp (insertPost (fmap (metadata,) p) (stamperGraph state))
+  graph <- first (commitError (stamperGraph state)) (insertPost (fmap (metadata,) p) (stamperGraph state))
   pure
     ( Stamper
         { stamperGraph = graph,
@@ -291,9 +306,11 @@ decodeLogStrict = decodeLog
 deliversTo :: (Eq name, Foldable f) => Post stamp f name post -> [name] -> Bool
 deliversTo p subs = any (`elem` to p) subs
 
-readSince :: Stamper meta -> [Text] -> Natural -> [BPost meta]
+readSince :: Stamper meta -> [Text] -> Int -> [BPost meta]
 readSince state names since =
   [ stored
-  | stored <- reverse (takeWhile ((>= since) . node . snd) (stamperEntries state)),
+  | stored <- reverse (takeWhile atOrAfter (stamperEntries state)),
     deliversTo (snd stored) names
   ]
+  where
+    atOrAfter entry = maybe False (>= since) (node (snd entry))

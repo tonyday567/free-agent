@@ -10,7 +10,6 @@ import Axioma.Run (check)
 import Axioma.Test (tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
-import Circuit.Post (OPost (..), Post (..), closePost)
 import Control.Concurrent (forkIO, killThread, newEmptyMVar, takeMVar, threadDelay, tryPutMVar)
 import Control.Exception (SomeException, bracket, displayException, try)
 import Data.ByteString qualified as BS
@@ -28,6 +27,7 @@ import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (.
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, recordPid, writeRetirement)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info, renderFailure)
+import Post (Post (..), stamp, unStamped)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, hFlush, openFile, stdout, withFile)
@@ -92,10 +92,10 @@ cliBusTopic = do
       runK
         (step (commitPosts root))
         ( initial,
-          [ OPost ["retired"] [] [] "retired historical evidence",
-            OPost ["participant"] [] [] "participant historical evidence",
-            OPost ["alice"] ["busy"] [] "old mail",
-            OPost ["alice"] ["busy"] [] "new mail"
+          [ unStamped ["retired"] [] [] "retired historical evidence",
+            unStamped ["participant"] [] [] "participant historical evidence",
+            unStamped ["alice"] ["busy"] [] "old mail",
+            unStamped ["alice"] ["busy"] [] "new mail"
           ]
         )
     pid <- getProcessID
@@ -165,7 +165,7 @@ cliBusTopic = do
   putStrLn "bus thread components"
   threadChecks <- do
     let stored i ancestors = case parseTimeText "2026-10-28T00:00:00" of
-          Just ts -> (ts, Post ["moka"] [] i ancestors "cycle fixture")
+          Just ts -> (ts, Post ["moka"] [] (Just i) ancestors "cycle fixture")
           Nothing -> error "bad thread-cycle fixture timestamp"
         cyclePosts =
           [ stored 1 [2],
@@ -177,8 +177,8 @@ cliBusTopic = do
           ]
         unresolvedPosts = [stored 101 [91], stored 113 [91]]
         componentIds posts pid =
-          maybe [] (map (node . snd)) $
-            listToMaybe [vs | vs <- threadComponents posts, any ((== pid) . node . snd) vs]
+          maybe [] (mapMaybe (node . snd)) $
+            listToMaybe [vs | vs <- threadComponents posts, any ((== Just pid) . node . snd) vs]
         cycleIds = componentIds cyclePosts
     sequence
       [ check "a two-post ancestry cycle keeps its child in one component" (cycleIds 1 == [3, 2, 1]),
@@ -192,7 +192,7 @@ cliBusTopic = do
   flagChecks <- do
     root <- tempRoot "free-agent-post-flags"
     initial <- loadLog root
-    _ <- commitOne root initial (OPost ["human"] ["seat"] [] "parent")
+    _ <- commitOne root initial (unStamped ["human"] ["seat"] [] "parent")
     let parseFlags = execParserPure defaultPrefs (info (busParser) mempty)
     parseChecks <-
       sequence
@@ -265,8 +265,8 @@ cliBusTopic = do
     validationCheck <-
       check "the shared --edge rule accepts an existing id and refuses a typo" $
         present == Right () && case missing of Left _ -> True; Right _ -> False
-    let jsonPost = OPost ["a"] ["old"] [] "content" :: OBusPost
-        updated = closePost 0 (applyEdgeFlag [4, 5] jsonPost)
+    let jsonPost = unStamped ["a"] ["old"] [] "content" :: OBusPost
+        updated = stamp 0 (applyEdgeFlag [4, 5] jsonPost)
     untouchedCheck <-
       check "no edge flag leaves a JSON post untouched" $
         applyEdgeFlag [] jsonPost == jsonPost
@@ -280,7 +280,7 @@ cliBusTopic = do
   glyphChecks <- do
     root <- tempRoot "free-agent-glyph-text"
     initial <- loadLog root
-    _ <- commitOne root initial (OPost ["runner"] ["seat"] [] "🛑")
+    _ <- commitOne root initial (unStamped ["runner"] ["seat"] [] "🛑")
     stored <- readLogStrict (root </> "log.jsonl")
     glyphCheck <- case map snd stored of
       [p] ->
@@ -391,8 +391,8 @@ watchReadOnlyWitness = do
   root <- tempRoot "free-agent-watch-readonly"
   TIO.writeFile (root </> "log.jsonl") ""
   initial <- loadLog root
-  (h1, _) <- commitOne root initial (OPost ["deep"] ["hermes-tui"] [] "old deep match")
-  (h2, _) <- commitOne root h1 (OPost ["other"] ["hermes-tui"] [] "old other match")
+  (h1, _) <- commitOne root initial (unStamped ["deep"] ["hermes-tui"] [] "old deep match")
+  (h2, _) <- commitOne root h1 (unStamped ["other"] ["hermes-tui"] [] "old other match")
   let seeded = writeCursor "spectator" 7 defaultBusState
   saved <- saveBusState root seeded
   beforeBytes <- BS.readFile (root </> "state.json")
@@ -401,14 +401,14 @@ watchReadOnlyWitness = do
   (mid, outcome, content) <-
     captureWatch root (WatchCommand root spec) $ do
       threadDelay 400_000
-      (n1, _) <- commitOne root h2 (OPost ["deep"] ["hermes-tui"] [] "new deep match")
+      (n1, _) <- commitOne root h2 (unStamped ["deep"] ["hermes-tui"] [] "new deep match")
       afterFirst <- pollWatchLines out (\ls -> length ls >= 1)
-      (n2, _) <- commitOne root n1 (OPost ["deep"] ["other"] [] "wrong audience")
-      (n3, _) <- commitOne root n2 (OPost ["other"] ["hermes-tui"] [] "wrong author")
-      (n4, _) <- commitOne root n3 (OPost ["alice", "bob"] ["hermes-tui"] [] "both wrong")
+      (n2, _) <- commitOne root n1 (unStamped ["deep"] ["other"] [] "wrong audience")
+      (n3, _) <- commitOne root n2 (unStamped ["other"] ["hermes-tui"] [] "wrong author")
+      (n4, _) <- commitOne root n3 (unStamped ["alice", "bob"] ["hermes-tui"] [] "both wrong")
       threadDelay 300_000
       quiet <- watchLines out
-      (n5, _) <- commitOne root n4 (OPost ["deep"] ["hermes-tui"] [] "second deep match")
+      (n5, _) <- commitOne root n4 (unStamped ["deep"] ["hermes-tui"] [] "second deep match")
       _ <- pollWatchLines out (\ls -> length ls >= 2)
       threadDelay 100_000
       finalOut <- watchLines out
@@ -451,11 +451,11 @@ watchReplayWitness = do
   root <- tempRoot "free-agent-watch-replay"
   TIO.writeFile (root </> "log.jsonl") ""
   s0 <- loadLog root
-  (s1, _) <- commitOne root s0 (OPost ["deep"] ["hermes-tui"] [] "zero")
-  (s2, _) <- commitOne root s1 (OPost ["deep"] ["hermes-tui"] [] "one")
-  (s3, _) <- commitOne root s2 (OPost ["deep"] ["hermes-tui"] [] "two")
-  (s4, _) <- commitOne root s3 (OPost ["other"] ["hermes-tui"] [] "skip author")
-  _ <- commitOne root s4 (OPost ["deep"] ["other"] [] "skip audience")
+  (s1, _) <- commitOne root s0 (unStamped ["deep"] ["hermes-tui"] [] "zero")
+  (s2, _) <- commitOne root s1 (unStamped ["deep"] ["hermes-tui"] [] "one")
+  (s3, _) <- commitOne root s2 (unStamped ["deep"] ["hermes-tui"] [] "two")
+  (s4, _) <- commitOne root s3 (unStamped ["other"] ["hermes-tui"] [] "skip author")
+  _ <- commitOne root s4 (unStamped ["deep"] ["other"] [] "skip audience")
   let out = root </> "watch.out"
   (_, outcome1, content1) <-
     captureWatch root (WatchCommand root (WatchSpec [] ["hermes-tui"] ["deep"] True (Just 1))) $ do
@@ -471,7 +471,7 @@ watchReplayWitness = do
   stateAfter0 <- doesFileExist (root </> "state.json")
   stored <- readLogStrict (root </> "log.jsonl")
   let bodies raw = map (post . snd) <$> decodeWatchLines raw
-      expectedRemaining = [s | s <- stored, node (snd s) >= 1 && node (snd s) <= 2]
+      expectedRemaining = [s | s <- stored, maybe False (\i -> i >= 1 && i <= 2) (node (snd s))]
   checks <-
     sequence
       [ check "explicit --since replay starts at its next-post cursor and keeps committed order" $
@@ -537,7 +537,7 @@ watchLegacyWitness = do
       awaitRegistered (500 :: Int)
       threadDelay 300_000
       current <- loadLog root
-      _ <- commitOne root current (OPost ["sender"] ["listener"] [] "legacy note")
+      _ <- commitOne root current (unStamped ["sender"] ["listener"] [] "legacy note")
       _ <- pollWatchLines out (\ls -> length ls >= 1)
       threadDelay 100_000
       pure ()

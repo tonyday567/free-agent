@@ -68,11 +68,10 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel, commit, emit), Step (..))
-import Circuit.Post (OPost (..), Post (..), nextStamp)
 import Control.Exception (bracket)
 import Control.Monad (void)
 import Data.Foldable (traverse_)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -123,7 +122,7 @@ import FreeAgent.Protocol.Refresh
     refresh,
   )
 import GHC.Generics (Generic)
-import Numeric.Natural (Natural)
+import Post (Post (..), nextStamp, unStamped)
 import System.Directory (doesFileExist, makeAbsolute)
 import System.Environment (setEnv)
 import System.FilePath ((</>))
@@ -232,7 +231,7 @@ data StartupInput = StartupInput
     startupRoot :: FilePath,
     startupPid :: CPid,
     startupLog :: Stamper UTCTime,
-    startupTip :: Natural,
+    startupTip :: Int,
     startupSession :: Session,
     startupRefreshState :: Maybe RefreshState
   }
@@ -392,7 +391,7 @@ runSession context session initialBus = do
       (retired, ()) <- runK (step (checkpoint (contextLegs context))) (retireRuntime (contextSeat context) final, ())
       pure (seatResult retired)
 
-initialiseRuntime :: RuntimeContext -> Session -> BusState -> IO (Natural, RuntimeState)
+initialiseRuntime :: RuntimeContext -> Session -> BusState -> IO (Int, RuntimeState)
 initialiseRuntime context session initialBus = do
   let legs = contextLegs context
   pid <- runtimeLegPid legs
@@ -412,7 +411,7 @@ initialiseRuntime context session initialBus = do
   traverse_ (report context) events
   pure (cursor, initial)
 
-startup :: Step (,) (,) BusState RuntimeState (->) StartupInput (Natural, [RuntimeEvent])
+startup :: Step (,) (,) BusState RuntimeState (->) StartupInput (Int, [RuntimeEvent])
 startup = Step $ \(initialBus, input) ->
   let seat = startupSeat input
       agentName = seatName seat
@@ -427,7 +426,7 @@ recoverBus agentName initialBus =
   maybe initialBus (\recoveredCursor -> writeCursor agentName recoveredCursor initialBus) $
     recoverTransaction (readTransaction initialBus agentName) (readCursorMaybe initialBus agentName)
 
-startupBus :: Text -> [Text] -> CPid -> Natural -> BusState -> BusState
+startupBus :: Text -> [Text] -> CPid -> Int -> BusState -> BusState
 startupBus agentName names pid cursor =
   clearRetirement agentName
     . recordPid agentName pid
@@ -466,7 +465,7 @@ setRuntimeSession :: Session -> RuntimeState -> RuntimeState
 setRuntimeSession session current =
   current {runtimePipeline = (runtimePipeline current) {pipelineSession = session}}
 
-startupEvents :: FilePath -> [Text] -> CPid -> Natural -> [RuntimeEvent]
+startupEvents :: FilePath -> [Text] -> CPid -> Int -> [RuntimeEvent]
 startupEvents root names pid cursor =
   [ RuntimeInfo $ "🟢 free-agent seat starting: " <> T.intercalate "," names <> " (pid=" <> T.pack (show pid) <> ")",
     RuntimeInfo ("   root: " <> T.pack root),
@@ -527,8 +526,8 @@ deliverBatch :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) 
 deliverBatch context = Step $ K $ \(state, batch) ->
   runK (step (attemptDelivery context)) (state, (batch, AutomaticSession, True))
 
-batchIds :: Batch meta -> [Natural]
-batchIds = map (node . snd) . batchPosts
+batchIds :: Batch meta -> [Int]
+batchIds = mapMaybe (node . snd) . batchPosts
 
 batchIdText :: Batch meta -> Text
 batchIdText = T.intercalate "," . map (T.pack . show) . batchIds
@@ -557,7 +556,7 @@ applyRefreshObservation agentName completed@(after, posts) = \case
     )
     where
       refreshNotice =
-        OPost [agentName] [] [] $
+        unStamped [agentName] [] [] $
           "🔵 automatic refresh at " <> T.pack (show (requestTokens request)) <> " prompt tokens"
 
 data RuntimeCompletion = RuntimeCompletion AfterTurn (Maybe RefreshState)
@@ -615,7 +614,7 @@ attemptDelivery context = Step $ K $ \(current, (batch, sessionChoice, allowCont
       SettlementUnavailable _ -> pure next {runtimeFlow = Continue}
   pure (final, ())
 
-settleRuntimeBatch :: Text -> Natural -> RuntimeState -> RuntimeState
+settleRuntimeBatch :: Text -> Int -> RuntimeState -> RuntimeState
 settleRuntimeBatch agentName cursor =
   overRuntimeBus (writeTransaction agentName cursor . writeCursor agentName cursor)
 
@@ -780,10 +779,11 @@ runRefreshedSeatWithMeter meter agents loaded rebootConfig seat backend agent = 
               _ <- applyRefreshHandoff legs root (seatName seat) (rebootSessionFile rebootConfig) plan
               supervise root (refreshHandoffBus plan) (refreshHandoffState plan)
 
-readBatchFootprint :: Stamper UTCTime -> Text -> [Natural] -> [Natural]
+readBatchFootprint :: Stamper UTCTime -> Text -> [Int] -> [Int]
 readBatchFootprint committed agentName ids =
-  [ node (snd stored)
+  [ identity
   | stored <- stamperPosts committed,
+    Just identity <- [node (snd stored)],
     let post = snd stored,
     agentName `elem` from post,
     any (`elem` ids) (edge post)

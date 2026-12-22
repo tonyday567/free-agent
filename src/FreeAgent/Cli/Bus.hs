@@ -53,12 +53,11 @@ where
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Parser.Json (decodeJson)
-import Circuit.Post (OPost (..), Post (..), nextStamp)
 import Control.Monad (forM_, unless, when)
 import Data.Foldable (traverse_)
 import Data.List (minimumBy, nub, sortOn)
 import Data.Map qualified as Map
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Ord (Down (..), comparing)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -88,8 +87,8 @@ import FreeAgent.Bus.State
   )
 import FreeAgent.Cli.Config (rootOpt)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)
-import Numeric.Natural (Natural)
 import Options.Applicative
+import Post (Post (..), nextStamp, unStamped)
 import System.Directory (doesFileExist)
 import System.Environment (lookupEnv)
 import System.Exit (exitFailure)
@@ -103,7 +102,7 @@ wirePost = snd
 newtype Depth = Depth Int
   deriving (Eq, Show)
 
-data Since = SinceId Natural | SinceCursor Text
+data Since = SinceId Int | SinceCursor Text
   deriving (Show)
 
 data WatchSpec = WatchSpec
@@ -111,19 +110,19 @@ data WatchSpec = WatchSpec
     watchTo :: [Text],
     watchFrom :: [Text],
     watchReadOnly :: Bool,
-    watchSince :: Maybe Natural
+    watchSince :: Maybe Int
   }
   deriving (Eq, Show)
 
 data BusCommand
-  = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) [Natural]
+  = PostCommand FilePath (Maybe Text) [Text] (Maybe Text) [Int]
   | WatchCommand FilePath WatchSpec
-  | NotifyCommand FilePath [Text] (Maybe Natural)
-  | ReadCommand FilePath [Text] (Maybe Since) (Maybe Natural) Depth
+  | NotifyCommand FilePath [Text] (Maybe Int)
+  | ReadCommand FilePath [Text] (Maybe Since) (Maybe Int) Depth
   | InboxCommand FilePath Text Bool Depth
   | RetireCommand FilePath Text
   | CursorGetCommand FilePath Text
-  | CursorSetCommand FilePath Text Natural
+  | CursorSetCommand FilePath Text Int
   | StatusCommand FilePath Depth
   deriving (Show)
 
@@ -160,7 +159,7 @@ depthOpt dflt =
       [(n, "")] | n >= (0 :: Int) && n <= 2 -> Right (Depth n)
       _ -> Left ("expected 0, 1 or 2, got: " ++ s)
 
-edgeOpt :: Parser (Maybe Natural)
+edgeOpt :: Parser (Maybe Int)
 edgeOpt =
   optional
     ( option
@@ -171,7 +170,7 @@ edgeOpt =
         )
     )
 
-edgesOpt :: Parser [Natural]
+edgesOpt :: Parser [Int]
 edgesOpt =
   many
     ( option
@@ -184,18 +183,19 @@ edgesOpt =
 
 -- | A non-empty @--edge@ list overrides JSON ancestry. Each named parent must
 -- exist; raw JSON without a flag keeps its caller-stated ancestry unchanged.
-applyEdgeFlag :: [Natural] -> OPost Natural [] Text a -> OPost Natural [] Text a
-applyEdgeFlag edgeIds (OPost authors routes provenance content) =
-  OPost authors routes (if null edgeIds then provenance else edgeIds) content
+applyEdgeFlag :: [Int] -> Post Int [] Text a -> Post Int [] Text a
+applyEdgeFlag edgeIds p
+  | null edgeIds = p
+  | otherwise = p {edge = edgeIds}
 
-checkEdgeId :: FilePath -> Natural -> IO (Either Text ())
+checkEdgeId :: FilePath -> Int -> IO (Either Text ())
 checkEdgeId root' eid = do
   exists <- doesFileExist (root' </> "log.jsonl")
   if not exists
     then pure (Right ())
     else do
       posts <- loadPosts (root' </> "log.jsonl")
-      let ids = map (node . snd) posts
+      let ids = mapMaybe (node . snd) posts
       pure $
         if eid `elem` ids
           then Right ()
@@ -408,7 +408,7 @@ modifyState root transition =
 
 -- | One command on the act path: content as an option or on stdin, sender and
 -- recipients defaulted, edges optional.
-runPost :: FilePath -> Maybe Text -> [Text] -> Maybe Text -> [Natural] -> IO ()
+runPost :: FilePath -> Maybe Text -> [Text] -> Maybe Text -> [Int] -> IO ()
 runPost root mfrom mto mpost edgeIds = do
   root' <- resolveRoot root
   built <- case mfrom of
@@ -422,7 +422,7 @@ runPost root mfrom mto mpost edgeIds = do
               TIO.hPutStrLn stderr "🔴 post: nothing to post — pass --post TEXT or pipe the post content on stdin"
               exitFailure
             else TIO.getContents
-      pure (OPost [fromName] mto [] postText)
+      pure (unStamped [fromName] mto [] postText)
     Nothing -> case mpost of
       Just _ -> do
         TIO.putStrLn "🔴 post requires either --from (with --post or piped content) or JSON on stdin"
@@ -486,7 +486,7 @@ runWatch root spec = do
 -- | Print runner notifications and acknowledge each only after stdout accepts
 -- the complete row. This is the stdout adapter; harness adapters use the same
 -- 'runRunnerTail' callback boundary.
-runNotify :: FilePath -> [Text] -> Maybe Natural -> IO ()
+runNotify :: FilePath -> [Text] -> Maybe Int -> IO ()
 runNotify root names since = do
   root' <- resolveRoot root
   requireBus root'
@@ -518,7 +518,7 @@ loadPosts = readLogStrict
 -- | Read a thread (all posts sharing a root id with the given post), or
 -- posts addressed to NAMEs. A thread view ignores NAMEs. A path that is not
 -- a bus is refused like every other command refuses it.
-runRead :: FilePath -> [Text] -> Maybe Since -> Maybe Natural -> Depth -> IO ()
+runRead :: FilePath -> [Text] -> Maybe Since -> Maybe Int -> Depth -> IO ()
 runRead root names since mThread depth = do
   root' <- resolveRoot root
   requireBus root'
@@ -550,8 +550,8 @@ runInbox root name markRead depth = do
     modifyState root' (writeCursor name (highestId shown + 1))
 
 -- | The highest id in a non-empty set of stored posts.
-highestId :: [BPost'] -> Natural
-highestId = maximum . map (node . snd)
+highestId :: [BPost'] -> Int
+highestId = maximum . mapMaybe (node . snd)
 
 -- | Record retirement independently of process liveness in this command's
 -- state. No process is signalled.
@@ -562,7 +562,7 @@ runRetire root name = do
   modifyState root' (writeRetirement name)
   TIO.putStrLn ("⚫ " <> name <> " retired on " <> T.pack root')
 
-data ThreadRoot = ResolvedRoot Natural | UnresolvedParent Natural
+data ThreadRoot = ResolvedRoot (Maybe Int) | UnresolvedParent (Maybe Int)
   deriving (Eq, Ord)
 
 -- | Group posts by the existing least-resolved-parent thread rule.
@@ -581,15 +581,15 @@ threadComponents posts = Map.elems groups
               ResolvedRoot (minimum (frameId p : map frameId (takeWhile (/= p) seen)))
           | otherwise = case edge (snd p) of
               [] -> ResolvedRoot (frameId p)
-              citations -> case [parent | cited <- citations, Just parent <- [uniqueParent cited]] of
-                [] -> UnresolvedParent (minimum citations)
+              citations -> case [parent | cited <- citations, Just parent <- [uniqueParent (Just cited)]] of
+                [] -> UnresolvedParent (Just (minimum citations))
                 parents -> go (p : seen) (minimumBy (comparing frameId) parents)
     groups = Map.fromListWith (++) [(rootOf p, [p]) | p <- posts]
 
 -- | Print the group selected by the least-resolved-parent thread rule.
-runThreadView :: [BPost'] -> Natural -> Depth -> IO ()
+runThreadView :: [BPost'] -> Int -> Depth -> IO ()
 runThreadView posts tid depth =
-  case [vs | vs <- threadComponents posts, any ((== tid) . node . snd) vs] of
+  case [vs | vs <- threadComponents posts, any ((== Just tid) . node . snd) vs] of
     (vs : _) -> traverse_ (TIO.putStrLn . renderWirePost depth) (sortOn (node . snd) vs)
     [] -> do
       TIO.putStrLn ("🔴 no post with id " <> T.pack (show tid))
@@ -614,7 +614,7 @@ renderWirePostWith label (Depth d) stored
   where
     p = wirePost stored
     headLine = pid <> " " <> T.intercalate "," (map mark (from p)) <> "→" <> route
-    pid = T.pack (show (node (snd stored)))
+    pid = maybe "?" (T.pack . show) (node (snd stored))
     route = case to p of
       [] -> "public"
       ns -> T.intercalate "," (map mark ns)
@@ -632,7 +632,7 @@ runCursorGet root name = do
   let tip = if null posts then 0 else highestId posts + 1
   TIO.putStrLn (T.pack (show (readCursor tip state name)))
 
-runCursorSet :: FilePath -> Text -> Natural -> IO ()
+runCursorSet :: FilePath -> Text -> Int -> IO ()
 runCursorSet root name pid =
   modifyState root (writeCursor name pid)
 
@@ -664,7 +664,7 @@ data StatusRow = StatusRow
   { statusName :: Text,
     statusCircle :: SeatCircle,
     statusUnread :: Int,
-    statusCursor :: Maybe Natural,
+    statusCursor :: Maybe Int,
     statusHeartbeat :: Maybe Heartbeat,
     statusRetired :: Bool,
     statusLast :: Maybe BPost'
@@ -700,7 +700,7 @@ readStatus root state = do
           retired = readRetirement state n
       mhb <- readHeartbeat state n
       let mailCursor = fromMaybe 0 mcursor
-          unread = length [() | s <- posts, node (snd s) >= mailCursor, deliversTo (snd s) [n]]
+          unread = length [() | s <- posts, maybe False (>= mailCursor) (node (snd s)), deliversTo (snd s) [n]]
       pure
         StatusRow
           { statusName = n,
@@ -744,7 +744,7 @@ statusHeader mlast rows =
       ]
     lastText = case mlast of
       Nothing -> "last —"
-      Just s -> "last [#" <> T.pack (show (node (snd s))) <> "]"
+      Just s -> "last [#" <> maybe "?" (T.pack . show) (node (snd s)) <> "]"
 
 renderStatusRow :: Int -> StatusRow -> [Text]
 renderStatusRow d row =
@@ -756,7 +756,7 @@ statusLine row =
     <> " ("
     <> T.pack (show (statusUnread row))
     <> ") "
-    <> maybe "no posts" (\s -> "post [#" <> T.pack (show (node (snd s))) <> "]") (statusLast row)
+    <> maybe "no posts" (\s -> "post [#" <> maybe "?" (T.pack . show) (node (snd s)) <> "]") (statusLast row)
 
 statusEvidence :: StatusRow -> [Text]
 statusEvidence row =

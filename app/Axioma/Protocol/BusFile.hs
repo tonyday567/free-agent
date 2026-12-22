@@ -10,7 +10,6 @@ import Axioma.Run (check)
 import Axioma.Test (tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
-import Circuit.Post (OPost (..), Post (..))
 import Control.Concurrent (forkIO, killThread, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, threadDelay)
 import Control.Concurrent.Async (forConcurrently)
 import Control.Monad (forM, replicateM)
@@ -46,6 +45,7 @@ import FreeAgent.Bus.State
     writeTransaction,
   )
 import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
+import Post (Post (..), unStamped)
 import System.Directory (listDirectory, removePathForcibly)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
 import System.FilePath ((<.>))
@@ -94,16 +94,16 @@ busFileTopic = do
         if wanted `elem` bodies batches
           then pure True
           else threadDelay 10_000 >> await wanted
-  (seeded, _) <- commitOne root initial (OPost ["human"] ["test"] [] "one")
+  (seeded, _) <- commitOne root initial (unStamped ["human"] ["test"] [] "one")
   done <- newEmptyMVar
   tid <- forkIO $ tailLog root ["test"] 0 batchAgent ((0 :: Int, []), seeded) >>= putMVar done
   observed <- timeout 5_000_000 $ do
     firstSeen <- await "one"
     external <- loadLog root
-    _ <- commitOne root external (OPost ["human"] ["test"] [] "two")
+    _ <- commitOne root external (unStamped ["human"] ["test"] [] "two")
     secondSeen <- await "two"
     latest <- loadLog root
-    _ <- commitOne root latest (OPost ["human"] ["test"] [] "halt")
+    _ <- commitOne root latest (unStamped ["human"] ["test"] [] "halt")
     finalState <- takeMVar done
     pure (firstSeen, secondSeen, finalState)
   case observed of
@@ -111,7 +111,7 @@ busFileTopic = do
     Just _ -> pure ()
   finalBatches <- reverse <$> readMVar collected
   latest <- loadLog root
-  (completed, _) <- commitOne root latest (OPost ["human"] ["test"] [] "four")
+  (completed, _) <- commitOne root latest (unStamped ["human"] ["test"] [] "four")
   let allPosts = stamperPosts completed
   followChecks <- case observed of
     Nothing -> sequence [check "explicit-log follower completes" False]
@@ -173,7 +173,7 @@ busFileTopic = do
   idleOuts <- replicateM 3 startIdle
   threadDelay 1_500_000
   externalIdle <- loadLog idleRoot
-  _ <- commitOne idleRoot externalIdle (OPost ["human"] ["test"] [] "wake")
+  _ <- commitOne idleRoot externalIdle (unStamped ["human"] ["test"] [] "wake")
   idleResults <- forM idleOuts $ \out -> timeout 5_000_000 (takeMVar out)
   idleChecks <-
     sequence

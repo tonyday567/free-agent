@@ -10,7 +10,6 @@ import Axioma.Run (check)
 import Axioma.Test (tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
-import Circuit.Post (OPost (..), Post (..), edge, from, node, post, to)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (forConcurrently)
 import Control.Exception (IOException, try)
@@ -29,6 +28,7 @@ import FreeAgent.Bus.State (BusState (..), acquireSeat, defaultBusState, loadBus
 import FreeAgent.Cli.Stop
 import FreeAgent.Protocol.Heartbeat
 import FreeAgent.Protocol.Runtime (AfterTurn (..), RuntimeAgents (..), RuntimeError (..), Seat (..), runSeat)
+import Post (Post (..), unStamped)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.Posix.Signals (nullSignal, signalProcess)
@@ -64,9 +64,9 @@ fixedStopClock = UTCTime (fromGregorian 2026 12 20) 0
 
 stopTestPosts :: [BusPost]
 stopTestPosts =
-  [ Post ["probe"] ["active"] 0 [] "in-flight",
-    Post ["other"] ["other"] 1 [] "peer",
-    Post ["active"] ["active"] 2 [] "self"
+  [ Post ["probe"] ["active"] (Just 0) [] "in-flight",
+    Post ["other"] ["other"] (Just 1) [] "peer",
+    Post ["active"] ["active"] (Just 2) [] "self"
   ]
 
 stopTestBus :: BusState
@@ -147,7 +147,7 @@ stopTestLegs =
                   swOps = "commit" : swOps w
                 }
             )
-          Left _ -> ((st, (fixedStopClock, Post [] [] 0 [] "invalid")), w),
+          Left _ -> ((st, (fixedStopClock, Post [] [] (Just 0) [] "invalid")), w),
       stopUpdateState = \_root transition -> Script $ \w ->
         case swUpdateFail w of
           Just err -> (Left err, w {swOps = "updateFail" : swOps w})
@@ -197,7 +197,7 @@ stopTransitionWitness planTransition =
       evidenced = Set.fromList (map fst (stopCancelEvidence transition))
    in stopStoppedSeats transition == stopped
         && stopInFlights transition == Map.fromList [("active", [0]), ("idle", [])]
-        && stopCancelEvidence transition == [("active", OPost ["active"] ["cancelled"] [0] "")]
+        && stopCancelEvidence transition == [("active", unStamped ["active"] ["cancelled"] [0] "")]
         && stopNextCursors transition == Map.fromList [("active", 1)]
         && stopRetireSeats transition == stopped
         && advanced == evidenced
@@ -287,7 +287,7 @@ stopScriptedWitness =
             ]
           evidenceOk = case swCommitted final of
             [stored] ->
-              node (snd stored) == 3
+              node (snd stored) == Just 3
                 && from (snd stored) == ["active"]
                 && to (snd stored) == ["cancelled"]
                 && edge (snd stored) == [0]
@@ -384,7 +384,7 @@ stopTopic = do
   root <- tempRoot "free-agent-stop"
   TIO.writeFile (root </> "log.jsonl") ""
   initial <- loadLog root
-  (committed, (_, input)) <- commitOne root initial (OPost ["probe"] ["seat"] [] "question")
+  (committed, (_, input)) <- commitOne root initial (unStamped ["probe"] ["seat"] [] "question")
   let sessionFile = root </> "seat.sid"
       cardFile = root </> "card.md"
   TIO.writeFile sessionFile "session-1\n"
@@ -418,7 +418,7 @@ stopTopic = do
             && Set.member "seat" (busRetirements state)
         Left _ -> False
       evidenceOk = case cancelled of
-        [p] -> from p == ["seat"] && edge p == [node input]
+        [p] -> from p == ["seat"] && edge p == maybe [] pure (node input)
         _ -> False
   stopCheck <-
     check "stop kills the seat process group, cancels its batch, writes the marker and advances the cursor" $
@@ -447,7 +447,7 @@ stopTopic = do
     check "stop --resume clears the marker" $
       resumed == Right () && not markerGone
   committedAfter <- loadLog root
-  _ <- commitOne root committedAfter (OPost ["probe"] ["other"] [] "peer backlog")
+  _ <- commitOne root committedAfter (unStamped ["probe"] ["other"] [] "peer backlog")
   let restartBackend = commandBackend "/bin/sh" ["-c", "printf invoked > '" <> root </> "restart-invoked'"]
   restarted <- timeout 800_000 (runSeat (runtimeAgents root) stoppedAt (Seat "seat" ["seat"] root) restartBackend unitPromptAgent)
   restartInvoked <- doesFileExist (root </> "restart-invoked")
@@ -498,7 +498,7 @@ stopTopic = do
   settledRoot <- tempRoot "free-agent-stop-settled"
   TIO.writeFile (settledRoot </> "log.jsonl") ""
   settledLog <- loadLog settledRoot
-  _ <- commitOne settledRoot settledLog (OPost ["probe"] ["seat"] [] "question")
+  _ <- commitOne settledRoot settledLog (unStamped ["probe"] ["seat"] [] "question")
   (settledHandle, settledPid, _) <- spawnSleeping (settledRoot </> "pid") (settledRoot </> "childpid")
   let settledState =
         (recordPid "seat" settledPid defaultBusState)

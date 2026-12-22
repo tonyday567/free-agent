@@ -24,7 +24,6 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
-import Circuit.Post (OPost (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -32,6 +31,7 @@ import Data.Time (UTCTime, defaultTimeLocale, formatTime)
 import FreeAgent.Agent (Agent, runAgent)
 import FreeAgent.Bus (OBusPost)
 import FreeAgent.Bus.State (BusState, RefreshPolicy (..), readCursorAll)
+import Post (unStamped)
 import System.Directory (renameFile)
 
 data RefreshRequest = RefreshRequest
@@ -102,7 +102,7 @@ refresh measure mainAgent =
 -- are not an implicit prompt when both optional prompts are absent.
 rebootHandoff :: Text -> Maybe Text -> Maybe Text -> Text -> [OBusPost]
 rebootHandoff name postPrompt note archive =
-  [OPost ["refresh"] [name] [] body | Just body <- [content]]
+  [unStamped ["refresh"] [name] [] body | Just body <- [content]]
   where
     content = case (postPrompt, note) of
       (Nothing, Nothing) -> Nothing

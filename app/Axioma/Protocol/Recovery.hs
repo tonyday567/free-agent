@@ -10,7 +10,6 @@ import Axioma.Run (check)
 import Axioma.Test (tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
-import Circuit.Post (OPost (..), Post (..), edge, node, post, to)
 import Control.Concurrent (Chan, newChan, readChan, writeChan)
 import Control.Concurrent.Async (link, wait, withAsync)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
@@ -24,7 +23,7 @@ import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
 import FreeAgent.Bus.State (BusState, defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
 import FreeAgent.Protocol.Refresh (RefreshPolicy (..), RefreshRequest (..))
 import FreeAgent.Protocol.Runtime (AfterTurn (..), RuntimeAgents (..), Seat (..), SeatAgent, runSeat)
-import Numeric.Natural (Natural)
+import Post (Post (..), unStamped)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((-<.>), (</>))
 import System.Timeout (timeout)
@@ -45,7 +44,7 @@ recoveryTopic = do
     link running
     awaitCursor checkpoints 0
     initial <- loadLog root
-    _ <- commitOne root initial (OPost ["probe"] ["seat"] [] "original")
+    _ <- commitOne root initial (unStamped ["probe"] ["seat"] [] "original")
     wait running
   finalState <- loadBusState root
   stored <- readLogStrict (root </> "log.jsonl")
@@ -93,12 +92,12 @@ recoveryTopic = do
     link running
     awaitCursor contCheckpoints 0
     initial <- loadLog contRoot
-    _ <- commitOne contRoot initial (OPost ["probe"] ["seat"] [] "original")
+    _ <- commitOne contRoot initial (unStamped ["probe"] ["seat"] [] "original")
     awaitCursor contCheckpoints 1
     next <- loadLog contRoot
-    (_, (_, secondInput)) <- commitOne contRoot next (OPost ["probe"] ["seat"] [] "second")
+    (_, (_, secondInput)) <- commitOne contRoot next (unStamped ["probe"] ["seat"] [] "second")
     result <- wait running
-    pure (result, node secondInput + 1)
+    pure (result, maybe 0 succ (node secondInput))
   contState <- loadBusState contRoot
   contStored <- readLogStrict (contRoot </> "log.jsonl")
   contCalls <- readCalls contRoot
@@ -202,7 +201,7 @@ runtimeAgents root checkpoints =
           (K (\() -> pure ((), ())))
     }
 
-awaitCursor :: Chan BusState -> Natural -> IO ()
+awaitCursor :: Chan BusState -> Int -> IO ()
 awaitCursor checkpoints wanted = do
   bus <- readChan checkpoints
   if readCursorAll bus "seat" == wanted then pure () else awaitCursor checkpoints wanted

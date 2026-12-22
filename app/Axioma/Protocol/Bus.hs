@@ -12,7 +12,6 @@ import Axioma.Run (check)
 import Axioma.Test (tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
-import Circuit.Post (OPost (..), Post (..))
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, displayException, try)
 import Control.Monad (foldM)
@@ -31,6 +30,7 @@ import Data.Word (Word64)
 import FreeAgent.Bus
 import FreeAgent.Bus.Log
 import FreeAgent.Bus.State
+import Post (Post (..), unStamped)
 import System.Directory (removePathForcibly)
 import System.FileLock (SharedExclusive (..))
 import System.FilePath ((</>))
@@ -221,8 +221,8 @@ logOffsetWitness plan =
   case loadStamper BS.empty of
     Left _ -> False
     Right initial ->
-      let open1 = OPost ["alice"] ["seat"] [] "one"
-          open2 = OPost ["bob"] ["seat"] [] "two"
+      let open1 = unStamped ["alice"] ["seat"] [] "one"
+          open2 = unStamped ["bob"] ["seat"] [] "two"
        in case plan fixedClock initial BS.empty open1 of
             Left _ -> False
             Right first ->
@@ -230,7 +230,7 @@ logOffsetWitness plan =
                   s1 = logCommittedStamper first
                   ok1 =
                     stamperOffset s1 == fromIntegral (BS.length bytes1)
-                      && node (snd (logCommittedPost first)) == 0
+                      && node (snd (logCommittedPost first)) == Just 0
                       && decodeRow (TE.decodeUtf8 bytes1) == Right (logCommittedPost first)
                in case plan fixedClock s1 BS.empty open2 of
                     Left _ -> False
@@ -239,7 +239,7 @@ logOffsetWitness plan =
                           s2 = logCommittedStamper second
                        in ok1
                             && stamperOffset s2 == fromIntegral (BS.length (bytes1 <> bytes2))
-                            && node (snd (logCommittedPost second)) == 1
+                            && node (snd (logCommittedPost second)) == Just 1
                             && decodeRow (TE.decodeUtf8 bytes2) == Right (logCommittedPost second)
 
 mutantAppendWithoutOffset :: UTCTime -> Stamper UTCTime -> BS.ByteString -> OBusPost -> Either StamperError LogCommit
@@ -297,10 +297,10 @@ logScriptedCommitWitness =
           path = logPath root
           world = LogTestWorld Map.empty [] Nothing [] 0 1_000 [] fixedClock
           action = do
-            first <- commitFileWith logTestLegs root (initial, OPost ["alice"] ["seat"] [] "one")
+            first <- commitFileWith logTestLegs root (initial, unStamped ["alice"] ["seat"] [] "one")
             case first of
               Right (Right (s1, p1)) -> do
-                second <- commitFileWith logTestLegs root (s1, OPost ["bob"] ["seat"] [] "two")
+                second <- commitFileWith logTestLegs root (s1, unStamped ["bob"] ["seat"] [] "two")
                 pure $ case second of
                   Right (Right (s2, p2)) -> Just (s1, p1, s2, p2)
                   _ -> Nothing
@@ -511,20 +511,20 @@ busTopic = do
   incrementalChecks <- do
     root <- tempRoot "free-agent-incremental-stamper"
     initial <- loadLog root
-    (seeded, _) <- commitOne root initial (OPost ["seed"] ["seat"] [] "seed")
-    (committed, _) <- commitOne root seeded (OPost ["alice"] ["seat"] [] "one")
+    (seeded, _) <- commitOne root initial (unStamped ["seed"] ["seat"] [] "seed")
+    (committed, _) <- commitOne root seeded (unStamped ["alice"] ["seat"] [] "one")
     commitCheck <-
       check "explicit commits extend the committed entries and graph index" $
-        map (node . snd) (stamperPosts committed) == [0, 1]
+        map (node . snd) (stamperPosts committed) == map Just [0, 1]
           && map (post . snd) (stamperPosts committed) == ["seed", "one"]
     external <- loadLog root
-    _ <- commitOne root external (OPost ["external"] ["seat"] [] "external")
+    _ <- commitOne root external (unStamped ["external"] ["seat"] [] "external")
     refreshed <- syncLog root committed
     emitCheck <-
       check "sync reconciles an external append into the same committed log" $
-        map (node . snd) (stamperPosts refreshed) == [0, 1, 2]
+        map (node . snd) (stamperPosts refreshed) == map Just [0, 1, 2]
           && map (post . snd) (stamperPosts refreshed) == ["seed", "one", "external"]
-    (final, _) <- commitOne root refreshed (OPost ["bob"] ["seat"] [] "two")
+    (final, _) <- commitOne root refreshed (unStamped ["bob"] ["seat"] [] "two")
     disk <- readLogStrict (root </> "log.jsonl")
     logCheck <-
       check "the in-memory log and complete JSONL log agree" $
@@ -538,37 +538,37 @@ busTopic = do
     (final, ()) <-
       runK
         (step (commitPosts root))
-        (initial, [OPost ["event"] ["seat"] [] (T.pack (show i)) | i <- [1 .. 925 :: Int]])
+        (initial, [unStamped ["event"] ["seat"] [] (T.pack (show i)) | i <- [1 .. 925 :: Int]])
     disk <- readLogStrict (root </> "log.jsonl")
     streamCheck <-
       check "one loaded log commits a Gateway-sized event stream in order" $
-        map (node . snd) (stamperPosts final) == [0 .. 924]
+        map (node . snd) (stamperPosts final) == map Just [0 .. 924]
           && stamperPosts final == disk
           && length (readSince final ["seat"] 900) == 25
     removePathForcibly root
     pure [streamCheck]
 
   putStrLn "canonical stamping"
-  let seed = Post ["seed"] ["seat"] 0 [] "seed" :: BusPost
+  let seed = Post ["seed"] ["seat"] (Just 0) [] "seed" :: BusPost
       initial = fromCommitted ([("seed", seed)] :: [(T.Text, BusPost)])
       duplicate = fromCommitted ([("first", seed), ("second", seed)] :: [(T.Text, BusPost)]) == Left (DuplicateStamp 0)
       invalid = case initial of
-        Right state -> commitStamper "next" (state, OPost ["alice"] ["seat"] [1] "bad") == Left (InvalidCommit 1)
+        Right state -> commitStamper "next" (state, unStamped ["alice"] ["seat"] [1] "bad") == Left (InvalidCommit 1)
         Left _ -> False
       valid = case initial of
-        Right state -> case commitStamper "next" (state, OPost ["alice"] ["seat"] [0] "good") of
-          Right (_, stored) -> fst stored == "next" && node (snd stored) == 1
+        Right state -> case commitStamper "next" (state, unStamped ["alice"] ["seat"] [0] "good") of
+          Right (_, stored) -> fst stored == "next" && node (snd stored) == Just 1
           Left _ -> False
         Left _ -> False
       constantAppend = case initial of
-        Right state -> case commitStamper "next" (state {stamperEntries = error "previous entries evaluated"}, OPost ["alice"] ["seat"] [0] "good") of
+        Right state -> case commitStamper "next" (state {stamperEntries = error "previous entries evaluated"}, unStamped ["alice"] ["seat"] [0] "good") of
           Right (next, stored) -> case stamperEntries next of
             latest : _ -> latest == stored
             [] -> False
           Left _ -> False
         Left _ -> False
       boundedRead = case initial of
-        Right state -> case commitStamper "next" (state, OPost ["alice"] ["seat"] [0] "good") of
+        Right state -> case commitStamper "next" (state, unStamped ["alice"] ["seat"] [0] "good") of
           Right (next, stored) ->
             let bounded = next {stamperEntries = take 2 (stamperEntries next) <> [error "history before the cursor evaluated"]}
              in readSince bounded ["seat"] 1 == [stored]
@@ -604,13 +604,13 @@ busTopic = do
   handleChecks <- do
     root <- tempRoot "free-agent-handle-exclusion"
     seedLog <- loadLog root
-    _ <- commitOne root seedLog (OPost ["seed"] ["seat"] [] "seed")
+    _ <- commitOne root seedLog (unStamped ["seed"] ["seat"] [] "seed")
     started <- newEmptyMVar
     result <- newEmptyMVar
     early <- withBusLock root $ do
       _ <- forkIO $ do
         putMVar started ()
-        r <- try @SomeException (loadLog root >>= \state -> commitOne root state (OPost ["writer"] ["seat"] [] "held"))
+        r <- try @SomeException (loadLog root >>= \state -> commitOne root state (unStamped ["writer"] ["seat"] [] "held"))
         putMVar result r
       takeMVar started
       threadDelay 50_000
@@ -652,8 +652,8 @@ busTopic = do
               (_, ids) <-
                 foldM
                   ( \(state, ids) i -> do
-                      (next, stored) <- commitOne root state (OPost ["w" <> T.pack (show w)] ["seat"] [] (T.pack (show (w, i))))
-                      pure (next, node (snd stored) : ids)
+                      (next, stored) <- commitOne root state (unStamped ["w" <> T.pack (show w)] ["seat"] [] (T.pack (show (w, i))))
+                      pure (next, maybe ids (: ids) (node (snd stored)))
                   )
                   (writerInitial, [])
                   [1 .. iterations]
@@ -670,7 +670,7 @@ busTopic = do
         (posts :: [BPost']) <- readLogStrict (root </> "log.jsonl")
         postsCheck <-
           check "the file contains every locked append exactly once" $
-            sort (map (node . snd) posts) == [0 .. total - 1]
+            sort (map (node . snd) posts) == map Just [0 .. total - 1]
         pure [idsCheck, postsCheck]
     removePathForcibly root
     pure checks

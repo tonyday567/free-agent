@@ -22,7 +22,6 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..), emit, fuse)
-import Circuit.Post (Post (..))
 import Control.Monad (foldM)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -30,7 +29,7 @@ import FreeAgent.Backend (BackendAgent, BackendOutcome (..), BackendSession (..)
 import FreeAgent.Bus (BPost, OBusPost, Stamper, StamperError, commitStamper)
 import FreeAgent.Bus.State (BusState, readCursorAll, writeCursor, writeTransaction)
 import FreeAgent.Protocol.Conversion (attemptStarted, busConversion, derivedReplies)
-import Numeric.Natural (Natural)
+import Post (Post (..))
 
 -- | Storage, durable bus state, and the backend session used to interpret them.
 data Pipeline log session = Pipeline
@@ -44,24 +43,25 @@ type PurePipeline meta session = Pipeline (Stamper meta) session
 
 data Batch meta = Batch
   { batchPosts :: [BPost meta],
-    batchCursor :: Natural
+    batchCursor :: Int
   }
   deriving (Eq, Show)
 
-data BatchSelection meta = SkipBatch Natural | DeliverBatch (Batch meta)
+data BatchSelection meta = SkipBatch Int | DeliverBatch (Batch meta)
   deriving (Eq, Show)
 
 selectBatch :: Text -> Step (,) (,) BusState BusState (->) [BPost meta] (BatchSelection meta)
 selectBatch agentName = Step $ \(bus, ordinary) ->
-  let deliverable = filter (notElem agentName . from . snd) ordinary
-      cursor = max (readCursorAll bus agentName) (node (snd (last ordinary)) + 1)
+  let lastPost = snd (last ordinary)
+      deliverable = filter (notElem agentName . from . snd) ordinary
+      cursor = max (readCursorAll bus agentName) (maybe 0 succ (node lastPost))
       selection = if null deliverable then SkipBatch cursor else DeliverBatch (Batch deliverable cursor)
    in (bus, selection)
 
 data TurnInput = TurnInput
   { inputName :: Text,
-    inputIds :: [Natural],
-    inputCursor :: Natural,
+    inputIds :: [Int],
+    inputCursor :: Int,
     inputPrompt :: Text,
     inputSession :: BackendSession
   }
@@ -199,7 +199,7 @@ turnChannelFor mode agents = Channel (K start) (K emitTurn)
 
 -- | Every observed outcome settles the batch's cursor and transaction. There
 -- is no retained claim or manual reconciliation state.
-settleBatch :: Text -> Natural -> BusState -> BusState
+settleBatch :: Text -> Int -> BusState -> BusState
 settleBatch agentName cursor =
   writeTransaction agentName cursor
     . writeCursor agentName cursor

@@ -7,7 +7,6 @@ module FreeAgent.Bus.File
 where
 
 import Circuit.Category (K)
-import Circuit.Post (nextStamp)
 import Control.Concurrent.STM
   ( atomically,
     newEmptyTMVarIO,
@@ -19,7 +18,7 @@ import Data.Time (UTCTime)
 import FreeAgent.Agent (Agent, runAgent)
 import FreeAgent.Bus (BPost', Stamper, readSince, stamperGraph)
 import FreeAgent.Bus.Log (logPath, syncLogPoll)
-import Numeric.Natural (Natural)
+import Post (nextStamp)
 import System.FSNotify (Event (..), watchDir, withManager)
 import System.FilePath (takeDirectory, takeFileName)
 import System.Timeout (timeout)
@@ -30,7 +29,7 @@ data Flow = Continue | Halt
 tailLog ::
   FilePath ->
   [Text] ->
-  Natural ->
+  Int ->
   Agent (K IO) (s, Stamper UTCTime) [BPost'] Flow ->
   (s, Stamper UTCTime) ->
   IO (s, Stamper UTCTime)

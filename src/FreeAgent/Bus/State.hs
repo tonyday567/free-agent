@@ -72,7 +72,6 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Vector qualified as V
-import Numeric.Natural (Natural)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FileLock (FileLock, SharedExclusive (Exclusive, Shared), tryLockFile, unlockFile)
 import System.FilePath ((<.>), (</>))
@@ -93,8 +92,8 @@ data RefreshPolicy = RefreshPolicy
 data BusState = BusState
   { busNames :: Set Text,
     busAgents :: Map Text (Set Text),
-    busCursors :: Map Text Natural,
-    busTransactions :: Map Text Natural,
+    busCursors :: Map Text Int,
+    busTransactions :: Map Text Int,
     busPids :: Map Text CPid,
     busRetirements :: Set Text,
     busRefreshDefault :: Maybe RefreshPolicy,
@@ -126,25 +125,25 @@ writeRefreshOverride name policy state = state {busRefreshOverrides = Map.insert
 clearRefreshOverride :: Text -> BusState -> BusState
 clearRefreshOverride name state = state {busRefreshOverrides = Map.delete name (busRefreshOverrides state)}
 
-readCursor :: Natural -> BusState -> Text -> Natural
+readCursor :: Int -> BusState -> Text -> Int
 readCursor tip state name = fromMaybe tip (readCursorMaybe state name)
 
-readCursorAll :: BusState -> Text -> Natural
+readCursorAll :: BusState -> Text -> Int
 readCursorAll state = fromMaybe 0 . readCursorMaybe state
 
-readCursorMaybe :: BusState -> Text -> Maybe Natural
+readCursorMaybe :: BusState -> Text -> Maybe Int
 readCursorMaybe state name = Map.lookup name (busCursors state)
 
-writeCursor :: Text -> Natural -> BusState -> BusState
+writeCursor :: Text -> Int -> BusState -> BusState
 writeCursor name pid state = state {busCursors = Map.insert name pid (busCursors state)}
 
-readTransaction :: BusState -> Text -> Maybe Natural
+readTransaction :: BusState -> Text -> Maybe Int
 readTransaction state name = Map.lookup name (busTransactions state)
 
-writeTransaction :: Text -> Natural -> BusState -> BusState
+writeTransaction :: Text -> Int -> BusState -> BusState
 writeTransaction name pid state = state {busTransactions = Map.insert name pid (busTransactions state)}
 
-recoverTransaction :: Maybe Natural -> Maybe Natural -> Maybe Natural
+recoverTransaction :: Maybe Int -> Maybe Int -> Maybe Int
 recoverTransaction completed current = do
   pid <- completed
   case current of
@@ -493,7 +492,7 @@ encodeNullableText = maybe JNull JString
 encodeTexts :: [Text] -> Json
 encodeTexts values = JArray (V.fromList (JString <$> values))
 
-encodeNaturals :: Map Text Natural -> Json
+encodeNaturals :: Map Text Int -> Json
 encodeNaturals values = JObject [(name, JNumber (fromIntegral value)) | (name, value) <- Map.toList values]
 
 decodeBusState :: Text -> Either Text BusState
@@ -548,12 +547,12 @@ decodeNullableText :: Json -> Either Text (Maybe Text)
 decodeNullableText JNull = Right Nothing
 decodeNullableText value = Just <$> textValue value
 
-decodeNaturals :: Json -> Either Text (Map Text Natural)
+decodeNaturals :: Json -> Either Text (Map Text Int)
 decodeNaturals json = do
   fields <- object "natural map" json
   Map.fromList <$> traverse (\(name, value) -> (,) name <$> natural value) fields
 
-natural :: Json -> Either Text Natural
+natural :: Json -> Either Text Int
 natural (JNumber value) = case floatingOrInteger @Double @Integer value of
   Right integer | integer >= 0 -> Right (fromIntegral integer)
   _ -> Left "expected a non-negative integer"

@@ -17,7 +17,6 @@ import Axioma.Test (tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Parser.Json (Json (..), decodeJson)
-import Circuit.Post (OPost (..), Post (..), edge, from, post, to)
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, SomeException, bracket, finally, try)
 import Data.IORef (atomicModifyIORef', newIORef)
@@ -56,7 +55,7 @@ import FreeAgent.Protocol.Runtime
     runRefreshedSeatWithMeter,
     runSeat,
   )
-import Numeric.Natural (Natural)
+import Post (Post (..), unStamped)
 import System.Directory (createDirectoryIfMissing, doesFileExist, removePathForcibly)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>))
@@ -520,7 +519,7 @@ prepareSeatRoot :: FilePath -> Text -> IO BusState
 prepareSeatRoot root promptText = do
   TIO.writeFile (root </> "log.jsonl") ""
   initial <- loadLog root
-  _ <- commitOne root initial (OPost ["probe"] ["seat"] [] promptText)
+  _ <- commitOne root initial (unStamped ["probe"] ["seat"] [] promptText)
   pure (writeCursor "seat" 0 defaultBusState)
 
 runSeatOnce :: FilePath -> Backend -> Text -> IO (Either RuntimeError (), [BPost'], Either Text BusState)
@@ -1051,7 +1050,7 @@ runRefreshSeat :: FilePath -> Backend -> IO (Either Text Int) -> FilePath -> Tex
 runRefreshSeat root backend meter sessionFile promptText = do
   TIO.writeFile (root </> "log.jsonl") ""
   initialLog <- loadLog root
-  _ <- commitOne root initialLog (OPost ["probe"] ["seat"] [] promptText)
+  _ <- commitOne root initialLog (unStamped ["probe"] ["seat"] [] promptText)
   checks <- newIORef (0 :: Int)
   let policy = RefreshPolicy 150000 400000 (Just "PRE") (Just "POST")
       initialBus = writeCursor "seat" 0 (writeRefreshPolicy (Just policy) defaultBusState)
@@ -1148,7 +1147,7 @@ scenarioExactRefresh = do
 data PostView = PostView
   { pvFrom :: [Text],
     pvTo :: [Text],
-    pvEdge :: [Natural],
+    pvEdge :: [Int],
     pvBody :: Text
   }
   deriving (Eq, Show)
@@ -1160,7 +1159,7 @@ viewPosts posts =
     from (snd p) == ["seat"]
   ]
 
-publicationAgree :: [PostView] -> [PostView] -> Maybe Natural -> Maybe Natural -> Maybe Natural -> Maybe Natural -> Bool
+publicationAgree :: [PostView] -> [PostView] -> Maybe Int -> Maybe Int -> Maybe Int -> Maybe Int -> Bool
 publicationAgree hPosts dPosts hCursor hTxn dCursor dTxn =
   hCursor == Just 1
     && hTxn == Just 1

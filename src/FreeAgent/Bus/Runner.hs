@@ -19,7 +19,6 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..))
-import Circuit.Post (Post (..), nextStamp)
 import Control.Exception (SomeAsyncException, SomeException, displayException, fromException, throwIO, try)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Text (Text)
@@ -28,11 +27,11 @@ import Data.Time (UTCTime)
 import FreeAgent.Agent (Agent)
 import FreeAgent.Bus (BPost', Stamper, stamperGraph)
 import FreeAgent.Bus.File (Flow (..), tailLog)
-import Numeric.Natural (Natural)
+import Post (Post (..), nextStamp)
 
 -- | The first observation is the supplied committed tip unless replay is
 -- explicitly requested from a next-post cursor.
-data RunnerStart = RunnerTip | ReplayFrom Natural
+data RunnerStart = RunnerTip | ReplayFrom Int
   deriving (Eq, Show)
 
 -- | The complete committed entry, retaining identity, ancestry, sender,
@@ -59,7 +58,7 @@ data RunnerStop
 -- | Independent runner observation state. A pending value is the first
 -- selected post that must be offered again after an unacknowledged stop.
 data RunnerTail = RunnerTail
-  { runnerCursor :: Natural,
+  { runnerCursor :: Int,
     runnerPending :: Maybe RunnerNotification,
     runnerStop :: Maybe RunnerStop
   }
@@ -135,7 +134,7 @@ deliver observe callback current (entry : rest) = do
   let notification = RunnerNotification entry
       attempted =
         current
-          { runnerCursor = node (snd entry),
+          { runnerCursor = maybe (runnerCursor current) id (node (snd entry)),
             runnerPending = Just notification
           }
   observe attempted
@@ -144,7 +143,7 @@ deliver observe callback current (entry : rest) = do
     CallbackAccepted flow ->
       pure
         attempted
-          { runnerCursor = succ (node (snd entry)),
+          { runnerCursor = maybe (runnerCursor current) succ (node (snd entry)),
             runnerPending = Nothing,
             runnerStop = case flow of
               Continue -> Nothing

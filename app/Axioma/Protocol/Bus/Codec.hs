@@ -8,13 +8,13 @@ where
 
 import Axioma.Run (check)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
-import Circuit.Post (Post (..), closePost)
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
 import Data.Vector qualified as V
 import FreeAgent.Bus
+import Post (Post (..), stamp)
 
 codecTopic :: IO [Bool]
 codecTopic = traverse (\(name, verdict) -> check name verdict) codecCases
@@ -31,37 +31,37 @@ stored :: BPost'
 stored =
   (,)
     codecTime
-    (Post ["kimi"] ["yin", "stack-org"] 42 [3, 5] "hello \nworld ♪")
+    (Post ["kimi"] ["yin", "stack-org"] (Just 42) [3, 5] "hello \nworld ♪")
 
 plainWirePost :: BPost'
 plainWirePost =
   (,)
     codecTime
-    (Post ["a"] ["b"] 7 [2] "body")
+    (Post ["a"] ["b"] (Just 7) [2] "body")
 
 discardWirePost :: BPost'
 discardWirePost =
   (,)
     codecTime
-    (Post ["a"] [] 7 [2] "body")
+    (Post ["a"] [] (Just 7) [2] "body")
 
 anonymousWirePost :: BPost'
 anonymousWirePost =
   (,)
     codecTime
-    (Post [] ["b"] 7 [2] "body")
+    (Post [] ["b"] (Just 7) [2] "body")
 
 emptyNameWirePost :: BPost'
 emptyNameWirePost =
   (,)
     codecTime
-    (Post [""] [""] 7 [2] "body")
+    (Post [""] [""] (Just 7) [2] "body")
 
 secondWirePost :: BPost'
 secondWirePost =
   (,)
     codecTime
-    (Post ["yin"] ["kimi"] 43 [] "next")
+    (Post ["yin"] ["kimi"] (Just 43) [] "next")
 
 -- | The August fleet log's single malformed row, verbatim
 -- (@~/.config/free-agent-bus/log.jsonl@, line 269): a null id and a
@@ -122,7 +122,7 @@ rejectRow name expected input =
 codecCases :: [(String, Bool)]
 codecCases =
   [ codecCheck "bus post roundtrip" (Right (snd stored)) (decodePost (encodePost (snd stored))),
-    codecCheck "bus open post roundtrip" (Right (snd stored)) (fmap (closePost 42) (decodeOPost (encodePost (snd stored)))),
+    codecCheck "bus open post roundtrip" (Right (snd stored)) (fmap (stamp 42) (decodeOPost (encodePost (snd stored)))),
     codecCheck "bus timestamp roundtrip" (Right codecTime) (decodeUTCTime (encodeUTCTime codecTime)),
     codecCheck "bus row roundtrip" (Right stored) (decodeRow (encodeRow stored)),
     codecCheck "bus plain roundtrip" (Right plainWirePost) (decodeRow (encodeRow plainWirePost)),

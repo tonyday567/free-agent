@@ -9,7 +9,6 @@ import Axioma.Run (check)
 import Axioma.Test (tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel), Step (..))
-import Circuit.Post (OPost (..))
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -33,6 +32,7 @@ import FreeAgent.Protocol.Refresh
     standardCodePolicyWith,
     standardDshPolicy,
   )
+import Post (unStamped)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removePathForcibly)
 import System.FilePath ((</>))
 
@@ -110,13 +110,13 @@ refreshTopic = do
           rebootHandoff "seat" Nothing Nothing "archive facts" == [],
         check "post-reboot prompt is addressed refresh mail" $
           rebootHandoff "seat" (Just "read the readme") Nothing "archive facts"
-            == [OPost ["refresh"] ["seat"] [] "read the readme"],
+            == [unStamped ["refresh"] ["seat"] [] "read the readme"],
         check "pre-reboot note carries archive facts without post instructions" $
           rebootHandoff "seat" Nothing (Just "remember this") "archive facts"
-            == [OPost ["refresh"] ["seat"] [] "archive facts\n# note from the previous session\nremember this"],
+            == [unStamped ["refresh"] ["seat"] [] "archive facts\n# note from the previous session\nremember this"],
         check "both prompts compose instructions, archive facts, and note" $
           rebootHandoff "seat" (Just "you left a note") (Just "remember this") "archive facts"
-            == [OPost ["refresh"] ["seat"] [] "you left a note\n\narchive facts\n# note from the previous session\nremember this"]
+            == [unStamped ["refresh"] ["seat"] [] "you left a note\n\narchive facts\n# note from the previous session\nremember this"]
       ]
   root <- tempRoot "free-agent-refresh"
   let sessionFile = root </> ".sessions" </> "seat.sid"

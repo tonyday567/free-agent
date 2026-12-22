@@ -11,7 +11,6 @@ import Axioma.Run (check)
 import Axioma.Test (tempRoot)
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
-import Circuit.Post (OPost (..), Post (..))
 import Control.Concurrent (forkIO, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay, throwTo)
 import Control.Exception (AsyncException (UserInterrupt))
 import Control.Monad (foldM)
@@ -31,8 +30,8 @@ import FreeAgent.Bus.Runner
   )
 import FreeAgent.Bus.State (defaultBusState, loadBusState, saveBusState, writeCursor, writeTransaction)
 import FreeAgent.Cli.Bus (BusCommand (..), busParser)
-import Numeric.Natural (Natural)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info)
+import Post (Post (..), unStamped)
 import System.Timeout (timeout)
 
 commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')
@@ -54,8 +53,8 @@ recorded seen decide notification = do
   modifyIORef' seen (<> [notification])
   pure (decide notification)
 
-notificationId :: RunnerNotification -> Natural
-notificationId = node . snd . notificationEntry
+notificationId :: RunnerNotification -> Int
+notificationId = maybe 0 id . node . snd . notificationEntry
 
 notificationBody :: RunnerNotification -> T.Text
 notificationBody = post . snd . notificationEntry
@@ -76,9 +75,9 @@ tipWitness = do
   putStrLn "runner-tail committed tip and independent state"
   root <- tempRoot "free-agent-runner-tip"
   empty <- loadLog root
-  (withHistory, _) <- commitOne root empty (OPost ["human"] ["runner"] [] "history")
-  (withOther, _) <- commitOne root withHistory (OPost ["human"] ["other"] [] "unaddressed")
-  (_, fresh) <- commitOne root withOther (OPost ["alice"] ["runner", "audit"] [0] "fresh")
+  (withHistory, _) <- commitOne root empty (unStamped ["human"] ["runner"] [] "history")
+  (withOther, _) <- commitOne root withHistory (unStamped ["human"] ["other"] [] "unaddressed")
+  (_, fresh) <- commitOne root withOther (unStamped ["alice"] ["runner", "audit"] [0] "fresh")
   let before = writeTransaction "runner" 41 (writeCursor "runner" 0 defaultBusState)
   saved <- saveBusState root before
   seen <- newIORef []
@@ -109,12 +108,12 @@ replayWitness = do
     commitAll
       root
       empty
-      [ OPost ["human"] ["runner"] [] "old",
-        OPost ["human"] ["other"] [] "skip one",
-        OPost ["alice"] ["runner"] [0] "first",
-        OPost ["human"] ["other"] [] "skip two",
-        OPost ["bob"] ["runner", "audit"] [2, 0] "second",
-        OPost ["carol"] ["runner"] [4] "after halt"
+      [ unStamped ["human"] ["runner"] [] "old",
+        unStamped ["human"] ["other"] [] "skip one",
+        unStamped ["alice"] ["runner"] [0] "first",
+        unStamped ["human"] ["other"] [] "skip two",
+        unStamped ["bob"] ["runner", "audit"] [2, 0] "second",
+        unStamped ["carol"] ["runner"] [4] "after halt"
       ]
   case entries of
     [old, _, first, _, second, after] -> do
@@ -147,9 +146,9 @@ failureWitness = do
     commitAll
       root
       empty
-      [ OPost ["alice"] ["runner"] [] "before",
-        OPost ["bob"] ["runner"] [0] "reject",
-        OPost ["carol"] ["runner"] [1] "after"
+      [ unStamped ["alice"] ["runner"] [] "before",
+        unStamped ["bob"] ["runner"] [0] "reject",
+        unStamped ["carol"] ["runner"] [1] "after"
       ]
   case entries of
     [before, rejected, after] -> do
@@ -206,7 +205,7 @@ interruptWitness = do
   putStrLn "runner-tail interruption and shutdown"
   root <- tempRoot "free-agent-runner-interrupt"
   empty <- loadLog root
-  (committed, selected) <- commitOne root empty (OPost ["alice"] ["runner"] [] "interrupt")
+  (committed, selected) <- commitOne root empty (unStamped ["alice"] ["runner"] [] "interrupt")
   seen <- newIORef []
   interrupted <-
     timeout 5_000_000 $

@@ -44,7 +44,6 @@ where
 
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
-import Circuit.Post (OPost (..), Post (..), from, node, to)
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, try)
 import Control.Monad (mapM_)
@@ -67,7 +66,7 @@ import FreeAgent.Bus.State
     writeTransaction,
   )
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)
-import Numeric.Natural (Natural)
+import Post (Post (..), unStamped)
 import System.Directory (doesFileExist, makeAbsolute, removeFile)
 import System.FilePath ((</>))
 import System.IO.Error (isDoesNotExistError, isPermissionError)
@@ -77,7 +76,7 @@ import System.Timeout (timeout)
 
 data StopReport = StopReport
   { stoppedSeats :: [Text],
-    cancelledPosts :: [Natural],
+    cancelledPosts :: [Int],
     stopMarker :: FilePath
   }
   deriving (Eq, Show)
@@ -97,9 +96,9 @@ data StopPlan = StopPlan
 -- contains seats with a non-empty in-flight batch.
 data StopTransition = StopTransition
   { stopStoppedSeats :: [Text],
-    stopInFlights :: Map Text [Natural],
+    stopInFlights :: Map Text [Int],
     stopCancelEvidence :: [(Text, OBusPost)],
-    stopNextCursors :: Map Text Natural,
+    stopNextCursors :: Map Text Int,
     stopRetireSeats :: [Text]
   }
   deriving (Eq, Show)
@@ -120,7 +119,7 @@ data StopState = StopState
     stopPlan :: StopPlan,
     stopProbes :: Map Text (Maybe Heartbeat),
     stopTransitionPlan :: Maybe StopTransition,
-    stopEvidenceIds :: [Natural]
+    stopEvidenceIds :: [Int]
   }
   deriving (Eq, Show)
 
@@ -181,11 +180,12 @@ planStop target bus =
         ]
    in StopPlan candidates probes
 
-stopInFlightIds :: BusState -> [BusPost] -> Text -> [Natural]
+stopInFlightIds :: BusState -> [BusPost] -> Text -> [Int]
 stopInFlightIds bus posts name =
-  [ node p
+  [ cursor'
   | p <- posts,
-    node p >= cursor,
+    Just cursor' <- [node p],
+    cursor' >= cursor,
     name `notElem` from p,
     any (`elem` Set.toList subscriptions) (to p)
   ]
@@ -215,7 +215,7 @@ planStopTransition bus stopped posts =
   where
     inFlights = Map.fromList [(name, stopInFlightIds bus posts name) | name <- stopped]
     evidence =
-      [ (name, OPost [name] ["cancelled"] (dedupe ids) "")
+      [ (name, unStamped [name] ["cancelled"] (dedupe ids) "")
       | name <- stopped,
         let ids = Map.findWithDefault [] name inFlights,
         not (null ids)
@@ -268,7 +268,7 @@ stopMarkTerminated state = state {stopPhase = StopTerminated}
 stopRecordTransition :: StopTransition -> StopState -> StopState
 stopRecordTransition transition state = state {stopTransitionPlan = Just transition}
 
-stopRecordEvidence :: [Natural] -> StopState -> StopState
+stopRecordEvidence :: [Int] -> StopState -> StopState
 stopRecordEvidence ids state =
   state {stopPhase = StopEvidenceCommitted, stopEvidenceIds = ids}
 
@@ -308,12 +308,12 @@ commitStopEvidence ::
   FilePath ->
   Stamper UTCTime ->
   [(Text, OBusPost)] ->
-  m (Stamper UTCTime, [Natural])
+  m (Stamper UTCTime, [Int])
 commitStopEvidence _ _ logState [] = pure (logState, [])
 commitStopEvidence legs root logState ((_, open) : rest) = do
   (next, stored) <- stopCommit legs root logState open
   (final, ids) <- commitStopEvidence legs root next rest
-  pure (final, node (snd stored) : ids)
+  pure (final, maybe ids (: ids) (node (snd stored)))
 
 -- | Write the marker, terminate the selected seats and their process groups
 -- (TERM then KILL), publish a cancelled event for each in-flight batch, advance
@@ -375,7 +375,7 @@ resumeBus root = do
         Left err -> Left ("could not remove " <> T.pack marker <> ": " <> T.pack (show err))
         Right () -> Right ()
 
-dedupe :: [Natural] -> [Natural]
+dedupe :: [Int] -> [Int]
 dedupe = foldr (\x acc -> if x `elem` acc then acc else x : acc) []
 
 readStateNoLock :: FilePath -> IO (Either Text BusState)

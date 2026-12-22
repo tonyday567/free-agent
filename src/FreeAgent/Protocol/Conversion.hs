@@ -21,7 +21,6 @@ module FreeAgent.Protocol.Conversion
 where
 
 import Circuit.Channel (Channel (..))
-import Circuit.Post (OPost (..), Post (..))
 import Data.List (nub)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (isJust)
@@ -29,7 +28,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import FreeAgent.Backend (BackendEvent (..), BackendOutcome (..), BackendOutput (..), OutputChannel (..))
 import FreeAgent.Bus (BPost, BusPost, OBusPost)
-import Numeric.Natural (Natural)
+import Post (Post (..), unStamped)
 
 -- | Postal prompt encoding and total backend-event conversion.
 type BusConversion =
@@ -45,7 +44,7 @@ type BusConversion =
     [OBusPost]
 
 -- | Convert posts and events for one seat and its delivered input ancestry.
-busConversion :: Text -> [Natural] -> BusConversion
+busConversion :: Text -> [Int] -> BusConversion
 busConversion agentName inputs =
   Channel
     (\((), posts) -> renderMail posts)
@@ -61,18 +60,18 @@ entryPosts :: [BPost meta] -> [BusPost]
 entryPosts = fmap snd
 
 -- | Durable evidence that the backend accepted an attempt for these inputs.
-attemptStarted :: Text -> [Natural] -> OBusPost
-attemptStarted agentName inputs = OPost [agentName] ["started"] (nub inputs) ""
+attemptStarted :: Text -> [Int] -> OBusPost
+attemptStarted agentName inputs = unStamped [agentName] ["started"] (nub inputs) ""
 
 -- | Preserve an event's authorship, topic, native text, and input ancestry.
-convertEvent :: Text -> [Natural] -> BackendEvent -> [OBusPost]
+convertEvent :: Text -> [Int] -> BackendEvent -> [OBusPost]
 convertEvent agentName inputs event =
-  [OPost [agentName] [eventTopic event] (nub inputs) (eventText event)]
+  [unStamped [agentName] [eventTopic event] (nub inputs) (eventText event)]
 
-convertOutput :: Text -> [Natural] -> BackendOutput -> [OBusPost]
+convertOutput :: Text -> [Int] -> BackendOutput -> [OBusPost]
 convertOutput agentName inputs = convertEvent agentName inputs . Output
 
-convertOutcome :: Text -> [Natural] -> BackendOutcome -> [OBusPost]
+convertOutcome :: Text -> [Int] -> BackendOutcome -> [OBusPost]
 convertOutcome agentName inputs = convertEvent agentName inputs . Settled
 
 eventTopic :: BackendEvent -> Text
@@ -155,7 +154,7 @@ data AttemptStatus
   deriving (Eq, Show)
 
 -- | Read the latest attempt event without inspecting payload prose or replies.
-attemptStatus :: Text -> [Natural] -> [BusPost] -> AttemptStatus
+attemptStatus :: Text -> [Int] -> [BusPost] -> AttemptStatus
 attemptStatus agentName inputs = foldl advance AttemptUnstarted . filter relevant
   where
     relevant p =
@@ -202,8 +201,8 @@ withReplies posts = posts <> derivedReplies posts
 derivedReplies :: [OBusPost] -> [OBusPost]
 derivedReplies = fmap assemble . replyRuns
   where
-    assemble (OPost authors _ edges text :| rest) =
-      OPost authors ["assembled"] edges (T.concat (text : [chunk | OPost _ _ _ chunk <- rest]))
+    assemble (Post authors _ _ edges text :| rest) =
+      unStamped authors ["assembled"] edges (T.concat (text : [chunk | Post _ _ _ _ chunk <- rest]))
 
 replyRuns :: [OBusPost] -> [NonEmpty OBusPost]
 replyRuns [] = []
@@ -214,7 +213,7 @@ replyRuns (p : rest)
   | otherwise = replyRuns rest
 
 isReply :: OBusPost -> Bool
-isReply (OPost _ ["reply"] _ _) = True
+isReply (Post _ ["reply"] _ _ _) = True
 isReply _ = False
 
 -- | The default Hermes seat's complete prompt framing.
@@ -234,8 +233,10 @@ kimiPrompt posts = "\n\nUser messages:\n" <> renderMail posts
 renderMail :: [BusPost] -> Text
 renderMail = T.intercalate "\n\n" . map (post . decoratePost)
 
+-- | Prefix a stored post's body with its stamp and authors for a prompt. The
+-- post is stamped, so the node is rendered as its bare number.
 decoratePost :: BusPost -> BusPost
 decoratePost (Post authors routes identity edges content) =
   Post authors routes identity edges decorated
   where
-    decorated = "[post " <> T.pack (show identity) <> "] " <> T.intercalate "," authors <> ": " <> content
+    decorated = "[post " <> maybe "?" (T.pack . show) identity <> "] " <> T.intercalate "," authors <> ": " <> content
