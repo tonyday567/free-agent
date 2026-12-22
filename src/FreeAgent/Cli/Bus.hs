@@ -65,7 +65,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
-import FreeAgent.Bus (BPost', BusPost, OBusPost, decodeOPost, encodeRow, readSince, stamperGraph, stamperPosts, deliversTo)
+import FreeAgent.Bus (BPost', BusPost, OBusPost, decodeOPost, deliversTo, encodeRow, readSince, stamperGraph, stamperPosts)
 import FreeAgent.Bus.File (Flow (Continue), tailLog)
 import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
 import FreeAgent.Bus.Runner

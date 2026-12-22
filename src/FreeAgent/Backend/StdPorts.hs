@@ -344,7 +344,7 @@ sink q = runK (commit q) . Const
 -- >>> scanM (BS.empty, []) (frameAgent lineMarks decodeUtf8) [Just "a\n", Just "b", Nothing]
 -- [[],["a"],[],["b"]]
 frameAgent :: ProcMarks -> (BS.ByteString -> a) -> Moore (,) (BS.ByteString, [a]) (->) (Maybe BS.ByteString) [a]
-frameAgent marks decode = Channel step (\st -> ((), snd st))
+frameAgent marks decode = Channel step (\st -> (st, snd st))
   where
     step ((buf, _), i) = case i of
       Just chunk ->
