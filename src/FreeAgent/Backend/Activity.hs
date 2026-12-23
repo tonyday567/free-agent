@@ -35,6 +35,7 @@ import FreeAgent.Backend.Acp (AcpEmission (..), Update (..), frameUpdate)
 import GHC.Clock (getMonotonicTimeNSec)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath (takeDirectory)
+import System.IO (IOMode (AppendMode), hSetEncoding, utf8, withFile)
 
 -- | Cumulative estimated tokens emitted by thought and reply chunks.
 newtype TokenCount = TokenCount {unTokenCount :: Int}
@@ -128,7 +129,11 @@ withActivitySampler observer interval sink action =
 appendActivitySample :: FilePath -> ActivitySample -> IO ()
 appendActivitySample path sample = do
   createDirectoryIfMissing True (takeDirectory path)
-  TIO.appendFile path (render sample <> "\n")
+  -- UTF-8 whatever the shell's locale says: an activity sample carries tool
+  -- text, and a locale-default handle makes a glyph an exception.
+  withFile path AppendMode $ \h -> do
+    hSetEncoding h utf8
+    TIO.hPutStr h (render sample <> "\n")
   where
     render (ActivitySample (TimeStamp time) (TokenCount tokens) instant averaged) =
       "{\"ts\":"

@@ -75,6 +75,7 @@ import Data.Vector qualified as V
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FileLock (FileLock, SharedExclusive (Exclusive, Shared), tryLockFile, unlockFile)
 import System.FilePath ((<.>), (</>))
+import System.IO (IOMode (WriteMode), hSetEncoding, utf8, withFile)
 import System.Posix.Types (CPid)
 
 data RefreshPolicy = RefreshPolicy
@@ -269,7 +270,12 @@ ioStateLegs =
       stateDelayMicros = threadDelay,
       stateFileExists = doesFileExist,
       stateReadFile = TIO.readFile,
-      stateWriteFile = \path content -> TIO.writeFile path content
+      stateWriteFile = \path content ->
+        -- state.json can carry operator prose (refresh prompts), so write it
+        -- UTF-8 rather than in whatever encoding the shell offered.
+        withFile path WriteMode $ \h -> do
+          hSetEncoding h utf8
+          TIO.hPutStr h content
     }
 
 acquireStateLockLegs :: (Monad m) => StateLegs m h -> FilePath -> SharedExclusive -> m (Either FilePath (StateLockChannel h))

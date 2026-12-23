@@ -153,6 +153,7 @@ import FreeAgent.Backend.StdPorts qualified as Ports
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getEnvironment)
 import System.FilePath (takeDirectory)
+import System.IO (IOMode (AppendMode, WriteMode), hSetEncoding, utf8, withFile)
 import System.Timeout (timeout)
 import Prelude hiding (read)
 
@@ -509,7 +510,13 @@ logFrame c dir raw =
   forM_ (acpTranscript (acpConfig c)) $ \fp -> do
     now <- getCurrentTime
     let line = decodeUtf8 (encodeJson (JObject [("ts", JString (T.pack (show now))), ("dir", JString dir), ("raw", JString raw)]))
-    TIO.appendFile fp (line <> "\n")
+    -- The transcript is a wire like the seat's own stdout: UTF-8, whatever
+    -- locale the shell inherited. A locale-default handle turns any non-ASCII
+    -- byte in a raw frame — a circle, an arrow, an em dash — into an
+    -- IOException that kills the seat mid-turn.
+    withFile fp AppendMode $ \h -> do
+      hSetEncoding h utf8
+      TIO.hPutStr h (line <> "\n")
 
 -- ---------------------------------------------------------------------------
 -- JSON plumbing
@@ -761,7 +768,12 @@ acpAnswerWithLog logLine c rid method params =
     AcpReverseWriteFile p content -> do
       r <-
         try @SomeException
-          (createDirectoryIfMissing True (takeDirectory p) >> TIO.writeFile p content)
+          ( do
+              createDirectoryIfMissing True (takeDirectory p)
+              withFile p WriteMode $ \h -> do
+                hSetEncoding h utf8
+                TIO.hPutStr h content
+          )
       case r of
         Right () -> sendResultWithLog logLine c rid (JObject [])
         Left e -> sendErrorWithLog logLine c rid (-32000) (T.pack (show e))
