@@ -13,7 +13,7 @@ import Data.List (sort)
 import Data.Maybe (mapMaybe)
 import qualified Data.Text.Encoding as TE
 import FreeAgent.Bus (decodeLogStrict, encodeLog, loadStamper, stamperGraph)
-import Post (nextStamp, node)
+import Bus.Post (nextStamp, node)
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 

@@ -76,7 +76,7 @@ import FreeAgent.Protocol.Runtime
     seatChannelClosed,
   )
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
-import Post (Post (..), nextStamp, stamp, unStamped)
+import Bus.Post (Post (..), nextStamp, stamp, unStamped)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, hFlush, hSetEncoding, stderr, utf8, withFile)

@@ -56,8 +56,8 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime, defaultTimeLocale, formatTime, parseTimeM)
 import Data.Vector qualified as V
-import Post (Post (..), Store, StoreError, emptyStore, insertMany, insertPost, nextStamp, stamp, unStamped)
-import Post qualified as Post
+import Bus.Post (Post (..), Store, StoreError, emptyStore, insertMany, insertPost, nextStamp, stamp, unStamped)
+import Bus.Post qualified as Post
 
 type Name = Text
 

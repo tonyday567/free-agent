@@ -30,7 +30,7 @@ import Data.Word (Word64)
 import FreeAgent.Bus
 import FreeAgent.Bus.Log
 import FreeAgent.Bus.State
-import Post (Post (..), unStamped)
+import Bus.Post (Post (..), unStamped)
 import System.Directory (removePathForcibly)
 import System.FileLock (SharedExclusive (..))
 import System.FilePath ((</>))

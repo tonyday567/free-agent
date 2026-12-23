@@ -27,7 +27,7 @@ import Data.Time (UTCTime)
 import FreeAgent.Agent (Agent)
 import FreeAgent.Bus (BPost', Stamper, stamperGraph)
 import FreeAgent.Bus.File (Flow (..), tailLog)
-import Post (Post (..), nextStamp)
+import Bus.Post (Post (..), nextStamp)
 
 -- | The first observation is the supplied committed tip unless replay is
 -- explicitly requested from a next-post cursor.

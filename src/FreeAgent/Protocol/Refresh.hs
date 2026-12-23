@@ -31,7 +31,7 @@ import Data.Time (UTCTime, defaultTimeLocale, formatTime)
 import FreeAgent.Agent (Agent, runAgent)
 import FreeAgent.Bus (OBusPost)
 import FreeAgent.Bus.State (BusState, RefreshPolicy (..), readCursorAll)
-import Post (unStamped)
+import Bus.Post (unStamped)
 import System.Directory (renameFile)
 
 data RefreshRequest = RefreshRequest

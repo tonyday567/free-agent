@@ -13,7 +13,7 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Text qualified as T
 import FreeAgent.Agent (PostAgent, circuitAgent, meeting, runPosts, tape)
 import FreeAgent.Bus (BusPost)
-import Post (Post (..), replyAll, stamp, unStamped)
+import Bus.Post (Post (..), replyAll, stamp, unStamped)
 
 agentTopic :: IO [Bool]
 agentTopic = do

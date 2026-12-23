@@ -31,7 +31,7 @@ import FreeAgent.Bus.Runner
 import FreeAgent.Bus.State (defaultBusState, loadBusState, saveBusState, writeCursor, writeTransaction)
 import FreeAgent.Cli.Bus (BusCommand (..), busParser)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info)
-import Post (Post (..), unStamped)
+import Bus.Post (Post (..), unStamped)
 import System.Timeout (timeout)
 
 commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')

@@ -28,7 +28,7 @@ import FreeAgent.Bus.State (BusState (..), acquireSeat, defaultBusState, loadBus
 import FreeAgent.Cli.Stop
 import FreeAgent.Protocol.Heartbeat
 import FreeAgent.Protocol.Runtime (AfterTurn (..), RuntimeAgents (..), RuntimeError (..), Seat (..), runSeat)
-import Post (Post (..), unStamped)
+import Bus.Post (Post (..), unStamped)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.Posix.Signals (nullSignal, signalProcess)

@@ -55,7 +55,7 @@ import FreeAgent.Protocol.Runtime
     runRefreshedSeatWithMeter,
     runSeat,
   )
-import Post (Post (..), unStamped)
+import Bus.Post (Post (..), unStamped)
 import System.Directory (createDirectoryIfMissing, doesFileExist, removePathForcibly)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>))
