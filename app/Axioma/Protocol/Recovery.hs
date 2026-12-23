@@ -8,6 +8,9 @@ where
 
 import Axioma.Run (check)
 import Axioma.Test (tempRoot)
+import Bus.Log (BPost', OBusPost, Stamper, loadLog, readLogStrict)
+import Bus.Post (Post (..), unStamped)
+import Bus.State (BoardState, defaultBoardState, loadBoardState, readCursorAll, readTransaction, saveBoardState)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Control.Concurrent (Chan, newChan, readChan, writeChan)
@@ -18,12 +21,10 @@ import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import FreeAgent.Backend (Backend, processBackend)
 import FreeAgent.Backend.Cli (Cli (..), StderrPolicy (..))
-import FreeAgent.Bus (BPost', OBusPost, Stamper)
-import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
-import FreeAgent.Bus.State (BusState, defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
+import FreeAgent.Bus.Log (commitPost)
 import FreeAgent.Protocol.Refresh (RefreshPolicy (..), RefreshRequest (..))
 import FreeAgent.Protocol.Runtime (AfterTurn (..), RuntimeAgents (..), Seat (..), SeatAgent, runSeat)
-import Bus.Post (Post (..), unStamped)
+import FreeAgent.SeatState (defaultSeatState)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((-<.>), (</>))
 import System.Timeout (timeout)
@@ -37,16 +38,16 @@ recoveryTopic = do
       usageFile = sessionFile -<.> "usage.json"
       script = root </> "fake-hermes.sh"
       backend = fakeBackend script sessionFile usageFile (Just (\sid -> [script, "recover", T.unpack sid, usageFile]))
-      seat = Seat "seat" ["seat"] root
+      seat = Seat "seat" ["seat"] root root
   TIO.writeFile script fakeCli
   checkpoints <- newChan
-  outcome <- timeout 10_000_000 $ withAsync (runSeat (runtimeAgents root checkpoints) (Right defaultBusState) seat backend stopAgent) $ \running -> do
+  outcome <- timeout 10_000_000 $ withAsync (runSeat (runtimeAgents root checkpoints) (Right (defaultBoardState, defaultSeatState)) seat backend stopAgent) $ \running -> do
     link running
     awaitCursor checkpoints 0
     initial <- loadLog root
     _ <- commitOne root initial (unStamped ["probe"] ["seat"] [] "original")
     wait running
-  finalState <- loadBusState root
+  finalState <- loadBoardState root
   stored <- readLogStrict (root </> "log.jsonl")
   calls <- readCalls root
   sessionExists <- doesFileExist sessionFile
@@ -84,11 +85,11 @@ recoveryTopic = do
       contUsage = contSessionFile -<.> "usage.json"
       contScript = contRoot </> "fake-hermes.sh"
       contBackend = fakeBackend contScript contSessionFile contUsage Nothing
-      contSeat = Seat "seat" ["seat"] contRoot
+      contSeat = Seat "seat" ["seat"] contRoot contRoot
   TIO.writeFile contScript fakeCli
   contCheckpoints <- newChan
   completedCount <- newIORef 0
-  contResult <- timeout 10_000_000 $ withAsync (runSeat (runtimeAgents contRoot contCheckpoints) (Right defaultBusState) contSeat contBackend (stopAfterTwo completedCount)) $ \running -> do
+  contResult <- timeout 10_000_000 $ withAsync (runSeat (runtimeAgents contRoot contCheckpoints) (Right (defaultBoardState, defaultSeatState)) contSeat contBackend (stopAfterTwo completedCount)) $ \running -> do
     link running
     awaitCursor contCheckpoints 0
     initial <- loadLog contRoot
@@ -98,7 +99,7 @@ recoveryTopic = do
     (_, (_, secondInput)) <- commitOne contRoot next (unStamped ["probe"] ["seat"] [] "second")
     result <- wait running
     pure (result, maybe 0 succ (node secondInput))
-  contState <- loadBusState contRoot
+  contState <- loadBoardState contRoot
   contStored <- readLogStrict (contRoot </> "log.jsonl")
   contCalls <- readCalls contRoot
   let contPosts = map snd contStored
@@ -185,13 +186,13 @@ fakeCli =
       "esac"
     ]
 
-runtimeAgents :: FilePath -> Chan BusState -> RuntimeAgents
+runtimeAgents :: FilePath -> Chan BoardState -> RuntimeAgents
 runtimeAgents root checkpoints =
   RuntimeAgents
     { runtimeCheckpoint =
         Step
           ( K $ \((), bus) -> do
-              saved <- saveBusState root bus
+              saved <- saveBoardState root bus
               writeChan checkpoints bus
               pure ((), saved)
           ),
@@ -201,7 +202,7 @@ runtimeAgents root checkpoints =
           (K (\() -> pure ((), ())))
     }
 
-awaitCursor :: Chan BusState -> Int -> IO ()
+awaitCursor :: Chan BoardState -> Int -> IO ()
 awaitCursor checkpoints wanted = do
   bus <- readChan checkpoints
   if readCursorAll bus "seat" == wanted then pure () else awaitCursor checkpoints wanted

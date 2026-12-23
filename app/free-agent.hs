@@ -18,6 +18,9 @@
 -- one-generation forwarding alias to it.
 module Main (main) where
 
+import Bus.Cli (depthOpt)
+import Bus.Log (BusPost, OBusPost)
+import Bus.State (BoardState, checkpointBoardState, loadBoardState)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Control.Exception (IOException, try)
@@ -31,9 +34,7 @@ import FreeAgent.Backend (Backend, BareConfig (..), acpBackend, commandBackend, 
 import FreeAgent.Backend.Acp (AcpConfig (..), AcpSelection (..), defaultAcpConfig)
 import FreeAgent.Backend.Gateway (GatewayConfig (..), defaultGatewayConfig)
 import FreeAgent.Backend.Usage (readDshSessionUsage, readHermesUsage, readUsageIdentity, renderUsageIdentity)
-import FreeAgent.Bus (BusPost, OBusPost)
-import FreeAgent.Bus.State (checkpointBusState, loadBusState)
-import FreeAgent.Cli.Bus (busForward)
+import FreeAgent.Cli.Bus (Depth (..), busForward, runRetire, runStatus)
 import FreeAgent.Cli.Config
   ( AcpCliConfig (..),
     BackendConfig (..),
@@ -52,6 +53,9 @@ import FreeAgent.Cli.Config
     parseDshConfig,
     parseHermesConfig,
     parseLlmConfig,
+    resolveBusRoot,
+    resolveSeatRoots,
+    rootOpt,
     swallowedSeatOption,
   )
 import FreeAgent.Cli.Stop (StopReport (..), resumeBus, stopBus)
@@ -69,6 +73,7 @@ import FreeAgent.Protocol.Runtime
     runRefreshedSeatWithMeter,
     runSeat,
   )
+import FreeAgent.SeatState (SeatState, loadSeatState)
 import Options.Applicative
 import Paths_free_agent (version)
 import System.Directory (createDirectoryIfMissing, getHomeDirectory, makeAbsolute)
@@ -88,6 +93,8 @@ data Command
   | UsageCmd HermesUsageSource
   | RefreshCmd HermesConfig
   | StopCmd FilePath (Maybe Text) Bool
+  | RetireCmd FilePath Text
+  | StatusCmd FilePath Depth
   | BusForwardCmd
   deriving (Show)
 
@@ -174,7 +181,19 @@ commandParser =
           "refresh"
           ( info
               (RefreshCmd <$> parseHermesConfig <**> helper)
-              (progDesc "Run a Hermes seat with BusState refresh policy")
+              (progDesc "Run a Hermes seat with SeatState refresh policy")
+          )
+        <> command
+          "retire"
+          ( info
+              (RetireCmd <$> rootOpt <*> argument (T.pack <$> str) (metavar "NAME") <**> helper)
+              (progDesc "Retire a seat in FREE_AGENT_PATH without signalling its process")
+          )
+        <> command
+          "status"
+          ( info
+              (StatusCmd <$> rootOpt <*> depthOpt (Depth 1) <**> helper)
+              (progDesc "Seat census from FREE_AGENT_PATH with mail evidence from BUS_PATH")
           )
         <> command
           "stop"
@@ -193,17 +212,6 @@ commandParser =
           )
     )
     <|> defaultAgentParser
-  where
-    rootOpt =
-      option
-        str
-        ( long "root"
-            <> short 'r'
-            <> metavar "ROOT"
-            <> value "bus/"
-            <> showDefault
-            <> help "Bus root directory"
-        )
 
 hermesUsageSourceParser :: Parser HermesUsageSource
 hermesUsageSourceParser =
@@ -275,14 +283,18 @@ dispatch = \case
         Left err -> TIO.putStrLn ("🔴 " <> err) >> exitFailure
         Right identity -> TIO.putStr (renderUsageIdentity identity)
   RefreshCmd cfg -> seatMain (runHermesRefresh cfg)
+  RetireCmd root name -> runRetire root name
+  StatusCmd root depth -> runStatus root depth
   StopCmd root mname resumeFlag
     | resumeFlag -> do
-        result <- resumeBus root
+        boardRoot <- resolveBusRoot root
+        result <- resumeBus boardRoot
         case result of
           Left err -> TIO.hPutStrLn stderr ("🔴 " <> err) >> exitFailure
-          Right () -> TIO.putStrLn ("🟢 " <> T.pack root <> " resumed")
+          Right () -> TIO.putStrLn ("🟢 " <> T.pack boardRoot <> " resumed")
     | otherwise -> do
-        result <- stopBus root mname
+        (boardRoot, seatRoot) <- resolveSeatRoots root
+        result <- stopBus boardRoot seatRoot mname
         case result of
           Left err -> TIO.hPutStrLn stderr ("🔴 " <> err) >> exitFailure
           Right report -> do
@@ -317,7 +329,7 @@ runBackend (BackendGateway cfg) = runGateway cfg
 cliRuntimeAgents :: FilePath -> Seat -> RuntimeAgents
 cliRuntimeAgents root seat =
   RuntimeAgents
-    { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> checkpointBusState root (seatName seat) bus)),
+    { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> checkpointBoardState root (seatName seat) bus)),
       runtimeReport =
         Channel
           ( K $ \((), event) -> case event of
@@ -329,18 +341,24 @@ cliRuntimeAgents root seat =
 
 runCliSeat :: FilePath -> Seat -> Backend -> SeatAgent -> IO ()
 runCliSeat root seat backend agent = do
-  loaded <- loadBusState root
+  loaded <- loadRuntimeState root (seatAgentRoot seat)
   runSeat (cliRuntimeAgents root seat) loaded seat backend agent >>= finishRuntime
 
 runCliRefreshedSeat :: FilePath -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO ()
 runCliRefreshedSeat root rebootConfig seat backend agent = do
-  loaded <- loadBusState root
+  loaded <- loadRuntimeState root (seatAgentRoot seat)
   runRefreshedSeat (cliRuntimeAgents root seat) loaded rebootConfig seat backend agent >>= finishRuntime
 
 runCliRefreshedSeatWith :: IO (Either Text Int) -> FilePath -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO ()
 runCliRefreshedSeatWith meter root rebootConfig seat backend agent = do
-  loaded <- loadBusState root
+  loaded <- loadRuntimeState root (seatAgentRoot seat)
   runRefreshedSeatWithMeter meter (cliRuntimeAgents root seat) loaded rebootConfig seat backend agent >>= finishRuntime
+
+loadRuntimeState :: FilePath -> FilePath -> IO (Either Text (BoardState, SeatState))
+loadRuntimeState boardRoot seatRoot = do
+  board <- loadBoardState boardRoot
+  seats <- loadSeatState seatRoot
+  pure ((,) <$> board <*> seats)
 
 finishRuntime :: Either RuntimeError () -> IO ()
 finishRuntime = \case
@@ -366,54 +384,58 @@ runHermes = runHermesRefresh
 runHermesRefresh :: HermesConfig -> IO ()
 runHermesRefresh cfg = do
   (seat, backend, agent, sessionFile) <- hermesSeat cfg
-  runCliRefreshedSeat (hcRoot cfg) (RebootConfig sessionFile) seat backend agent
+  runCliRefreshedSeat (seatRoot seat) (RebootConfig sessionFile) seat backend agent
 
 hermesSeat :: HermesConfig -> IO (Seat, Backend, SeatAgent, FilePath)
 hermesSeat cfg = do
+  (boardRoot, agentRoot) <- resolveSeatRoots (hcRoot cfg)
   let names = hcNames cfg
       agentName = agentNameOf names
-      root = hcRoot cfg
-      sessionFile = fromMaybe (defaultSessionFile root names) (hcSessionFile cfg)
+      sessionFile = fromMaybe (defaultSessionFile agentRoot names) (hcSessionFile cfg)
       backend = hermesBackend (hcModel cfg) (hcProvider cfg) (hcReasoning cfg) (hcYolo cfg) sessionFile
       promptFor ((), storedBatch) =
         pure (hermesPrompt agentName storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  pure (Seat agentName names root, backend, Channel (K promptFor) carryOnEmit, sessionFile)
+  pure (Seat agentName names boardRoot agentRoot, backend, Channel (K promptFor) carryOnEmit, sessionFile)
 
 runKimi :: KimiConfig -> IO ()
 runKimi cfg = do
+  (boardRoot, agentRoot) <- resolveSeatRoots (kcRoot cfg)
   let names = kcNames cfg
       agentName = agentNameOf names
-      sessionFile = fromMaybe (defaultSessionFile (kcRoot cfg) names) (kcSessionFile cfg)
+      sessionFile = fromMaybe (defaultSessionFile agentRoot names) (kcSessionFile cfg)
       backend = kimiBackend (kcModel cfg) (kcProvider cfg) sessionFile
       promptFor ((), storedBatch) = pure (kimiPrompt storedBatch)
   createDirectoryIfMissing True (takeDirectory sessionFile)
   TIO.putStrLn $ "   session: " <> T.pack sessionFile
-  runCliSeat (kcRoot cfg) (Seat agentName names (kcRoot cfg)) backend (Channel (K promptFor) carryOnEmit)
+  runCliSeat boardRoot (Seat agentName names boardRoot agentRoot) backend (Channel (K promptFor) carryOnEmit)
 
 runDsh :: DshConfig -> IO ()
 runDsh cfg = do
+  (boardRoot, agentRoot) <- resolveSeatRoots (dcRoot cfg)
   let names = dcNames cfg
       agentName = agentNameOf names
-      sessionPath = dcRoot cfg </> ".transcripts" </> T.unpack agentName <> ".sid"
+      sessionPath = agentRoot </> ".transcripts" </> T.unpack agentName <> ".sid"
       backend = dshBackend Nothing (dcDshPatch cfg) (dcDshModelPatch cfg) sessionPath
   createDirectoryIfMissing True (takeDirectory sessionPath)
   TIO.putStrLn $ "   patch: " <> T.pack (dcDshPatch cfg)
   forM_ (dcDshModelPatch cfg) $ \path ->
     TIO.putStrLn $ "   model patch: " <> T.pack path
-  runCliSeat (dcRoot cfg) (Seat agentName names (dcRoot cfg)) backend (Channel (mailCommit agentName) carryOnEmit)
+  runCliSeat boardRoot (Seat agentName names boardRoot agentRoot) backend (Channel (mailCommit agentName) carryOnEmit)
 
 runDshAcp :: DshAcpConfig -> IO ()
 runDshAcp cfg = do
-  root <- makeAbsolute (dacRoot cfg)
+  (boardRoot, configuredAgentRoot) <- resolveSeatRoots (dacRoot cfg)
+  root <- makeAbsolute boardRoot
+  agentRoot <- makeAbsolute configuredAgentRoot
   workspace <- makeAbsolute (dacWorkspace cfg)
   dshHome <- makeAbsolute (dacDshHome cfg)
   basePatch <- makeAbsolute (dacDshPatch cfg)
   modelPatch <- traverse makeAbsolute (dacDshModelPatch cfg)
   let names = dacNames cfg
       agentName = agentNameOf names
-      sessionPath = defaultSessionFile root names
+      sessionPath = defaultSessionFile agentRoot names
       framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       selection = AcpSelection (dacProvider cfg) (dacModel cfg) (dacReasoning cfg)
       backend =
@@ -441,23 +463,24 @@ runDshAcp cfg = do
     TIO.putStrLn $ "   model: " <> model
   forM_ (dacReasoning cfg) $ \effort ->
     TIO.putStrLn $ "   reasoning: " <> effort
-  runCliRefreshedSeatWith meter root (RebootConfig sessionPath) (Seat agentName names root) backend (Channel (mailCommit agentName) carryOnEmit)
+  runCliRefreshedSeatWith meter root (RebootConfig sessionPath) (Seat agentName names root agentRoot) backend (Channel (mailCommit agentName) carryOnEmit)
 
 acpTurnMicros :: Int
 acpTurnMicros = 600_000_000
 
 runAcp :: AcpCliConfig -> IO ()
 runAcp cfg = do
+  (boardRoot, agentRoot) <- resolveSeatRoots (acRoot cfg)
   let names = acNames cfg
       agentName = agentNameOf names
       framedPrompt = "Your name on the free-agent bus is " <> agentName <> ".\n\n"
       backend =
         acpBackend
-          defaultAcpConfig {acpCommand = acAcpCommand cfg, acpWorkDir = acRoot cfg}
+          defaultAcpConfig {acpCommand = acAcpCommand cfg, acpWorkDir = agentRoot}
           acpTurnMicros
           framedPrompt
   TIO.putStrLn $ "   protocol: acp (" <> T.pack (acAcpCommand cfg) <> ")"
-  runCliSeat (acRoot cfg) (Seat agentName names (acRoot cfg)) backend (Channel (mailCommit agentName) carryOnEmit)
+  runCliSeat boardRoot (Seat agentName names boardRoot agentRoot) backend (Channel (mailCommit agentName) carryOnEmit)
 
 runLlm :: LlmConfig -> IO ()
 runLlm cfg = do
@@ -467,6 +490,7 @@ runLlm cfg = do
       TIO.hPutStrLn stderr ("🔴 " <> T.pack (lcKeyEnv cfg) <> " environment variable not set")
       exitFailure
     Just k -> do
+      (boardRoot, agentRoot) <- resolveSeatRoots (lcRoot cfg)
       let names = lcNames cfg
           agentName = agentNameOf names
           bareCfg =
@@ -479,10 +503,11 @@ runLlm cfg = do
           backend = directHttpBackend bareCfg ""
       TIO.putStrLn $ "   base: " <> baseUrl bareCfg
       TIO.putStrLn $ "   model: " <> model bareCfg
-      runCliSeat (lcRoot cfg) (Seat agentName names (lcRoot cfg)) backend (Channel (mailCommit agentName) carryOnEmit)
+      runCliSeat boardRoot (Seat agentName names boardRoot agentRoot) backend (Channel (mailCommit agentName) carryOnEmit)
 
 runGateway :: GatewayCliConfig -> IO ()
 runGateway cfg = do
+  (boardRoot, agentRoot) <- resolveSeatRoots (gcwRoot cfg)
   home <- getHomeDirectory
   let names = gcwNames cfg
       agentName = agentNameOf names
@@ -490,10 +515,11 @@ runGateway cfg = do
       gwCfg = defaultGatewayConfig {gwBaseUrl = gcwBaseUrl cfg, gwKeyEnv = gcwKeyEnv cfg, gwCwd = home </> "pit"}
       backend = gatewayBackend gwCfg framedPrompt
   TIO.putStrLn $ "   gateway: " <> gwBaseUrl gwCfg
-  runCliSeat (gcwRoot cfg) (Seat agentName names (gcwRoot cfg)) backend (Channel (mailCommit agentName) carryOnEmit)
+  runCliSeat boardRoot (Seat agentName names boardRoot agentRoot) backend (Channel (mailCommit agentName) carryOnEmit)
 
 runCommand :: CommandConfig -> IO ()
 runCommand cfg = do
+  (boardRoot, agentRoot) <- resolveSeatRoots (ccRoot cfg)
   let names = ccNames cfg
       agentName = agentNameOf names
       backend = commandBackend (ccCmd cfg) (ccArgs cfg)
@@ -507,4 +533,4 @@ runCommand cfg = do
           <> " came after `--`, so it is the command's argv and the seat never saw "
           <> (if length shadowed == 1 then "it." else "them.")
           <> " Put the seat's own flags before --cmd: `--root bus/ --cmd /bin/sh -- -c ...`"
-  runCliSeat (ccRoot cfg) (Seat agentName names (ccRoot cfg)) backend (Channel (mailCommit agentName) carryOnEmit)
+  runCliSeat boardRoot (Seat agentName names boardRoot agentRoot) backend (Channel (mailCommit agentName) carryOnEmit)

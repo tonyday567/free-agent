@@ -11,8 +11,8 @@ import Axioma.Test (tempRoot)
 import Control.Concurrent (threadDelay)
 import Data.Functor.Identity (Identity, runIdentity)
 import Data.Text qualified as T
-import FreeAgent.Bus.State (defaultBusState)
 import FreeAgent.Protocol.Heartbeat
+import FreeAgent.SeatState (defaultSeatState)
 import System.Directory (removePathForcibly)
 import System.Posix.Process (getProcessID)
 import System.Process (createProcess, getPid, proc, readProcessWithExitCode, waitForProcess)
@@ -50,12 +50,12 @@ heartbeatTopic = do
   putStrLn "pid-backed heartbeats"
   root <- tempRoot "free-agent-heartbeat"
   pid <- getProcessID
-  let liveState = recordPid "live" pid defaultBusState
+  let liveState = recordPid "live" pid defaultSeatState
   current <- readHeartbeat liveState "live"
   writerCheck <-
     check "a pid in pure bus state yields a live heartbeat" $
       current == Just (Heartbeat pid (Just True))
-  missing <- readHeartbeat defaultBusState "missing"
+  missing <- readHeartbeat defaultSeatState "missing"
   missingCheck <- check "a missing pid has no heartbeat" (missing == Nothing)
 
   (_, _, _, ph) <- createProcess (proc "sleep" ["0.01"])

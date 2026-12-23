@@ -4,7 +4,7 @@
 -- | The live seat runtime over one Backend session, decomposed into protocol
 -- machines and the runners that supply their effects.
 --
--- @RuntimeState@ combines the canonical @Pipeline@ of durable @BusState@,
+-- @RuntimeState@ combines the canonical @Pipeline@ of durable @BoardState@,
 -- explicit committed-log state, and open backend session with optional
 -- @RefreshState@ and delivery and reboot control. @RuntimeContext@ is immutable
 -- runner environment: seat configuration, caller agents, the postal channel,
@@ -66,6 +66,18 @@ module FreeAgent.Protocol.Runtime
   )
 where
 
+import Bus.Log (BPost', BusPost, OBusPost, Stamper, commitStamper, loadLog, stamperGraph, stamperPosts)
+import Bus.Post (Post (..), nextStamp, unStamped)
+import Bus.State
+  ( BoardState,
+    readCursor,
+    readCursorMaybe,
+    readTransaction,
+    recoverTransaction,
+    registerAgent,
+    writeCursor,
+    writeTransaction,
+  )
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel, commit, emit), Step (..))
 import Control.Exception (bracket)
@@ -79,25 +91,10 @@ import Data.Time.Clock (UTCTime, getCurrentTime)
 import FreeAgent.Agent (Agent, actionAgent, runAgent)
 import FreeAgent.Backend
 import FreeAgent.Backend.Usage (readHermesUsage)
-import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, stamperGraph, stamperPosts)
 import FreeAgent.Bus.File (Flow (..), tailLog)
-import FreeAgent.Bus.Log (commitPosts, loadLog)
-import FreeAgent.Bus.State
-  ( BusState,
-    acquireSeat,
-    modifyBusState,
-    readCursor,
-    readCursorMaybe,
-    readRefreshPolicy,
-    readTransaction,
-    recoverTransaction,
-    registerAgent,
-    releaseSeat,
-    writeCursor,
-    writeTransaction,
-  )
+import FreeAgent.Bus.Log (commitPosts)
 import FreeAgent.Protocol.Conversion (attemptStarted, convertEvent, entryPosts)
-import FreeAgent.Protocol.Heartbeat (clearRetirement, probePid, recordPid, writeRetirement)
+import FreeAgent.Protocol.Heartbeat (clearRetirement, probePid, writeRetirement)
 import FreeAgent.Protocol.Pipeline
   ( Batch (..),
     BatchSelection (..),
@@ -121,8 +118,15 @@ import FreeAgent.Protocol.Refresh
     rebootHandoff,
     refresh,
   )
+import FreeAgent.SeatState
+  ( SeatState,
+    acquireSeat,
+    modifySeatState,
+    readRefreshPolicy,
+    releaseSeat,
+    saveSeatState,
+  )
 import GHC.Generics (Generic)
-import Bus.Post (Post (..), nextStamp, unStamped)
 import System.Directory (doesFileExist, makeAbsolute)
 import System.Environment (setEnv)
 import System.FilePath ((</>))
@@ -134,7 +138,8 @@ type SeatAgent = Channel (,) (,) () Text () AfterTurn (K IO) [BusPost] [OBusPost
 data Seat = Seat
   { seatName :: Text,
     seatNames :: [Text],
-    seatRoot :: FilePath
+    seatRoot :: FilePath,
+    seatAgentRoot :: FilePath
   }
   deriving (Eq, Show, Generic)
 
@@ -174,20 +179,21 @@ closeSeatChannel channel = (seatChannelHandle channel, channel {seatChannelHandl
 data RuntimeLegs m h = RuntimeLegs
   { runtimeLegMarker :: FilePath -> m Bool,
     runtimeLegPid :: m CPid,
-    runtimeLegAcquireSeat :: FilePath -> BusState -> Text -> CPid -> m (Either Text (Either CPid BusState)),
+    runtimeLegAcquireSeat :: FilePath -> SeatState -> Text -> CPid -> m (Either Text (Either CPid SeatState)),
     runtimeLegReleaseSeat :: FilePath -> Text -> CPid -> m (Either Text ()),
-    runtimeLegSetBusRoot :: FilePath -> m (),
+    runtimeLegSetBusRoot :: FilePath -> FilePath -> m (),
     runtimeLegOpenSession :: Backend -> m h,
     runtimeLegCloseSession :: h -> m (),
     runtimeLegLoadLog :: FilePath -> m (Stamper UTCTime),
-    runtimeLegCheckpoint :: BusState -> m (Either Text ()),
+    runtimeLegCheckpoint :: BoardState -> m (Either Text ()),
+    runtimeLegSeatCheckpoint :: FilePath -> SeatState -> m (Either Text ()),
     runtimeLegMeter :: m (Either Text Int),
-    runtimeLegArchive :: BusState -> Text -> FilePath -> RefreshRequest -> m Text,
+    runtimeLegArchive :: BoardState -> Text -> FilePath -> RefreshRequest -> m Text,
     runtimeLegHandoff :: FilePath -> Stamper UTCTime -> [OBusPost] -> m (Stamper UTCTime)
   }
 
 data RuntimeAgents = RuntimeAgents
-  { runtimeCheckpoint :: Step (,) (,) () () (K IO) BusState (Either Text ()),
+  { runtimeCheckpoint :: Step (,) (,) () () (K IO) BoardState (Either Text ()),
     runtimeReport :: Agent (K IO) () RuntimeEvent ()
   }
   deriving (Generic)
@@ -218,6 +224,7 @@ type RefreshMachine =
 
 data RuntimeState = RuntimeState
   { runtimePipeline :: Pipeline (Stamper UTCTime) Session,
+    runtimeSeatState :: SeatState,
     runtimeRequested :: Maybe RefreshRequest,
     runtimeNote :: Maybe Text,
     runtimeFlow :: Flow,
@@ -233,11 +240,12 @@ data StartupInput = StartupInput
     startupLog :: Stamper UTCTime,
     startupTip :: Int,
     startupSession :: Session,
+    startupSeatState :: SeatState,
     startupRefreshState :: Maybe RefreshState
   }
   deriving (Generic)
 
-data SeatResult = SeatResult (Maybe RefreshRequest) (Maybe Text) BusState (Maybe RefreshState)
+data SeatResult = SeatResult (Maybe RefreshRequest) (Maybe Text) BoardState SeatState (Maybe RefreshState)
   deriving (Generic)
 
 data RuntimeContext = RuntimeContext
@@ -268,7 +276,7 @@ releaseSeatResource legs channel = case closeSeatChannel channel of
 data RefreshHandoffPlan = RefreshHandoffPlan
   { refreshHandoffRequest :: RefreshRequest,
     refreshHandoffNote :: Maybe Text,
-    refreshHandoffBus :: BusState,
+    refreshHandoffBus :: BoardState,
     refreshHandoffState :: RefreshState
   }
   deriving (Eq, Show)
@@ -278,7 +286,7 @@ data RefreshDecision
   | RefreshHandoff RefreshHandoffPlan
   deriving (Eq, Show)
 
-refreshDecision :: RefreshState -> Maybe RefreshRequest -> Maybe Text -> BusState -> Maybe RefreshState -> RefreshDecision
+refreshDecision :: RefreshState -> Maybe RefreshRequest -> Maybe Text -> BoardState -> Maybe RefreshState -> RefreshDecision
 refreshDecision _ Nothing _ _ _ = RefreshComplete
 refreshDecision fallback (Just request) note nextBus nextState =
   RefreshHandoff
@@ -322,12 +330,16 @@ ioRuntimeLegsWithMeter agents meter =
       runtimeLegAcquireSeat = \root initial name self ->
         acquireSeat root initial name self (fmap (== Just True) . probePid),
       runtimeLegReleaseSeat = \root name self ->
-        modifyBusState root (releaseSeat name self),
-      runtimeLegSetBusRoot = \root -> setEnv "FREE_AGENT_BUS_ROOT" root,
+        modifySeatState root (releaseSeat name self),
+      runtimeLegSetBusRoot = \boardRoot agentRoot -> do
+        setEnv "BUS_PATH" boardRoot
+        setEnv "FREE_AGENT_PATH" agentRoot
+        setEnv "FREE_AGENT_BUS_ROOT" boardRoot,
       runtimeLegOpenSession = openBackend,
       runtimeLegCloseSession = closeSession,
       runtimeLegLoadLog = loadLog,
       runtimeLegCheckpoint = \bus -> snd <$> runK (step (runtimeCheckpoint agents)) ((), bus),
+      runtimeLegSeatCheckpoint = saveSeatState,
       runtimeLegMeter = meter,
       runtimeLegArchive = preserveForRefresh,
       runtimeLegHandoff = \root committed posts ->
@@ -337,39 +349,40 @@ ioRuntimeLegsWithMeter agents meter =
 ioRuntimeLegs :: RuntimeAgents -> RuntimeLegs IO Session
 ioRuntimeLegs agents = ioRuntimeLegsWithMeter agents (pure (Left "refresh meter not configured"))
 
-runSeat :: RuntimeAgents -> Either Text BusState -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
+runSeat :: RuntimeAgents -> Either Text (BoardState, SeatState) -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
 runSeat agents loaded seat backend agent = do
   root <- makeAbsolute (seatRoot seat)
   case loaded of
     Left why -> pure (Left (RuntimeLoadError why))
-    Right initial -> void <$> runSeatResult agents root seat backend agent initial Nothing
+    Right (initialBoard, initialSeat) -> void <$> runSeatResult agents root seat backend agent initialBoard initialSeat Nothing
 
-runSeatResult :: RuntimeAgents -> FilePath -> Seat -> Backend -> SeatAgent -> BusState -> Maybe RefreshMachine -> IO (Either RuntimeError SeatResult)
+runSeatResult :: RuntimeAgents -> FilePath -> Seat -> Backend -> SeatAgent -> BoardState -> SeatState -> Maybe RefreshMachine -> IO (Either RuntimeError SeatResult)
 runSeatResult agents =
   runSeatResultWith (ioRuntimeLegs agents) agents
 
-runSeatResultWith :: RuntimeLegs IO Session -> RuntimeAgents -> FilePath -> Seat -> Backend -> SeatAgent -> BusState -> Maybe RefreshMachine -> IO (Either RuntimeError SeatResult)
-runSeatResultWith legs agents root seat backend agent initialBus refreshMachine = do
+runSeatResultWith :: RuntimeLegs IO Session -> RuntimeAgents -> FilePath -> Seat -> Backend -> SeatAgent -> BoardState -> SeatState -> Maybe RefreshMachine -> IO (Either RuntimeError SeatResult)
+runSeatResultWith legs agents root seat backend agent initialBus initialSeat refreshMachine = do
   let marker = root </> "stopped"
+      agentRoot = seatAgentRoot seat
   stopped <- runtimeLegMarker legs marker
   if stopped
     then pure (Left (RuntimeStopped marker))
     else do
       self <- runtimeLegPid legs
-      acquired <- runtimeLegAcquireSeat legs root initialBus (seatName seat) self
+      acquired <- runtimeLegAcquireSeat legs agentRoot initialSeat (seatName seat) self
       case acquired of
         Left why -> pure (Left (RuntimeCheckpointError why))
         Right (Left pid) -> pure (Left (RuntimeSeatLive (seatName seat) pid))
-        Right (Right current) -> do
+        Right (Right currentSeat) -> do
           stoppedAfterAcquire <- runtimeLegMarker legs marker
           if stoppedAfterAcquire
             then do
               -- A stop that landed after acquireSeat wrote our PID must not
               -- leave that stale PID behind; release only our own entry.
-              _ <- runtimeLegReleaseSeat legs root (seatName seat) self
+              _ <- runtimeLegReleaseSeat legs agentRoot (seatName seat) self
               pure (Left (RuntimeStopped marker))
             else do
-              runtimeLegSetBusRoot legs root
+              runtimeLegSetBusRoot legs root agentRoot
               bracket
                 (acquireSeatResource legs backend)
                 (releaseSeatResource legs)
@@ -378,21 +391,23 @@ runSeatResultWith legs agents root seat backend agent initialBus refreshMachine 
                   Just session -> case sessionStartupFailure session of
                     Just outcome -> pure (Left (RuntimeBackendStartup outcome))
                     Nothing ->
-                      runSession (RuntimeContext agents root seat agent refreshMachine legs) session current
+                      runSession (RuntimeContext agents root seat agent refreshMachine legs) session initialBus currentSeat
 
-runSession :: RuntimeContext -> Session -> BusState -> IO (Either RuntimeError SeatResult)
-runSession context session initialBus = do
-  (cursor, initial) <- initialiseRuntime context session initialBus
+runSession :: RuntimeContext -> Session -> BoardState -> SeatState -> IO (Either RuntimeError SeatResult)
+runSession context session initialBus initialSeat = do
+  (cursor, initial) <- initialiseRuntime context session initialBus initialSeat
   (checked, ()) <- runK (step (checkpoint (contextLegs context))) (initial, ())
-  case runtimeError checked of
+  (seatChecked, ()) <- runK (step (checkpointSeats context)) (checked, ())
+  case runtimeError seatChecked of
     Just err -> pure (Left err)
     Nothing -> do
-      (final, _) <- tailLog (contextRoot context) (seatNames (contextSeat context)) cursor (batchAgent context) (checked, runtimeLog checked)
+      (final, _) <- tailLog (contextRoot context) (seatNames (contextSeat context)) cursor (batchAgent context) (seatChecked, runtimeLog seatChecked)
       (retired, ()) <- runK (step (checkpoint (contextLegs context))) (retireRuntime (contextSeat context) final, ())
-      pure (seatResult retired)
+      (seatRetired, ()) <- runK (step (checkpointSeats context)) (retired, ())
+      pure (seatResult seatRetired)
 
-initialiseRuntime :: RuntimeContext -> Session -> BusState -> IO (Int, RuntimeState)
-initialiseRuntime context session initialBus = do
+initialiseRuntime :: RuntimeContext -> Session -> BoardState -> SeatState -> IO (Int, RuntimeState)
+initialiseRuntime context session initialBus initialSeat = do
   let legs = contextLegs context
   pid <- runtimeLegPid legs
   committed <- runtimeLegLoadLog legs (contextRoot context)
@@ -405,38 +420,39 @@ initialiseRuntime context session initialBus = do
             startupLog = committed,
             startupTip = tip,
             startupSession = session,
+            startupSeatState = initialSeat,
             startupRefreshState = fmap snd (contextRefreshMachine context)
           }
       (initial, (cursor, events)) = step startup (initialBus, input)
   traverse_ (report context) events
   pure (cursor, initial)
 
-startup :: Step (,) (,) BusState RuntimeState (->) StartupInput (Int, [RuntimeEvent])
+startup :: Step (,) (,) BoardState RuntimeState (->) StartupInput (Int, [RuntimeEvent])
 startup = Step $ \(initialBus, input) ->
   let seat = startupSeat input
       agentName = seatName seat
       recovered = recoverBus agentName initialBus
       cursor = readCursor (startupTip input) recovered agentName
-      bus = startupBus agentName (seatNames seat) (startupPid input) cursor recovered
-      state = initialRuntimeState (startupRefreshState input) bus (startupLog input) (startupSession input)
+      bus = startupBoard agentName (seatNames seat) cursor recovered
+      seats = clearRetirement agentName (startupSeatState input)
+      state = initialRuntimeState (startupRefreshState input) bus seats (startupLog input) (startupSession input)
    in (state, (cursor, startupEvents (startupRoot input) (seatNames seat) (startupPid input) cursor))
 
-recoverBus :: Text -> BusState -> BusState
+recoverBus :: Text -> BoardState -> BoardState
 recoverBus agentName initialBus =
   maybe initialBus (\recoveredCursor -> writeCursor agentName recoveredCursor initialBus) $
     recoverTransaction (readTransaction initialBus agentName) (readCursorMaybe initialBus agentName)
 
-startupBus :: Text -> [Text] -> CPid -> Int -> BusState -> BusState
-startupBus agentName names pid cursor =
-  clearRetirement agentName
-    . recordPid agentName pid
-    . writeCursor agentName cursor
+startupBoard :: Text -> [Text] -> Int -> BoardState -> BoardState
+startupBoard agentName names cursor =
+  writeCursor agentName cursor
     . registerAgent agentName (Set.fromList names)
 
-initialRuntimeState :: Maybe RefreshState -> BusState -> Stamper UTCTime -> Session -> RuntimeState
-initialRuntimeState refreshState bus shared session =
+initialRuntimeState :: Maybe RefreshState -> BoardState -> SeatState -> Stamper UTCTime -> Session -> RuntimeState
+initialRuntimeState refreshState bus seats shared session =
   RuntimeState
     { runtimePipeline = Pipeline shared bus session,
+      runtimeSeatState = seats,
       runtimeRequested = Nothing,
       runtimeNote = Nothing,
       runtimeFlow = Continue,
@@ -444,7 +460,7 @@ initialRuntimeState refreshState bus shared session =
       runtimeRefresh = refreshState
     }
 
-runtimeBus :: RuntimeState -> BusState
+runtimeBus :: RuntimeState -> BoardState
 runtimeBus = pipelineBus . runtimePipeline
 
 runtimeLog :: RuntimeState -> Stamper UTCTime
@@ -457,7 +473,7 @@ setRuntimeLog committed state =
 runtimeSession :: RuntimeState -> Session
 runtimeSession = pipelineSession . runtimePipeline
 
-overRuntimeBus :: (BusState -> BusState) -> RuntimeState -> RuntimeState
+overRuntimeBus :: (BoardState -> BoardState) -> RuntimeState -> RuntimeState
 overRuntimeBus f current =
   current {runtimePipeline = (runtimePipeline current) {pipelineBus = f (runtimeBus current)}}
 
@@ -474,16 +490,21 @@ startupEvents root names pid cursor =
 
 retireRuntime :: Seat -> RuntimeState -> RuntimeState
 retireRuntime seat final =
-  overRuntimeBus (writeRetirement (seatName seat)) final
+  final {runtimeSeatState = writeRetirement (seatName seat) (runtimeSeatState final)}
 
 seatResult :: RuntimeState -> Either RuntimeError SeatResult
 seatResult retired = case runtimeError retired of
   Just err -> Left err
-  Nothing -> Right (SeatResult (runtimeRequested retired) (runtimeNote retired) (runtimeBus retired) (runtimeRefresh retired))
+  Nothing -> Right (SeatResult (runtimeRequested retired) (runtimeNote retired) (runtimeBus retired) (runtimeSeatState retired) (runtimeRefresh retired))
 
 checkpoint :: RuntimeLegs IO Session -> Step (,) (,) RuntimeState RuntimeState (K IO) () ()
 checkpoint legs = Step $ K $ \(state, ()) -> do
   saved <- runtimeLegCheckpoint legs (runtimeBus state)
+  pure (checkpointResult state saved, ())
+
+checkpointSeats :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) () ()
+checkpointSeats context = Step $ K $ \(state, ()) -> do
+  saved <- runtimeLegSeatCheckpoint (contextLegs context) (seatAgentRoot (contextSeat context)) (runtimeSeatState state)
   pure (checkpointResult state saved, ())
 
 report :: RuntimeContext -> RuntimeEvent -> IO ()
@@ -495,15 +516,15 @@ checkpointResult state saved = case (runtimeError state, saved) of
   (Nothing, Left why) -> state {runtimeFlow = Halt, runtimeError = Just (RuntimeCheckpointError why)}
   (Nothing, Right ()) -> state
 
-batchAgent :: RuntimeContext -> Agent (K IO) (RuntimeState, Stamper UTCTime) [BPost'] Flow
+batchAgent :: RuntimeContext -> Agent (K IO) RuntimeState [BPost'] Flow
 batchAgent context =
   Channel
-    ( K $ \((state, committed), posts) -> do
-        (next, ()) <- runK (step (runBatch context)) (setRuntimeLog committed state, posts)
+    ( K $ \(state, posts) -> do
+        (next, ()) <- runK (step (runBatch context)) (state, posts)
         (checked, ()) <- runK (step (checkpoint (contextLegs context))) (next, ())
-        pure (checked, runtimeLog checked)
+        pure checked
     )
-    (K (\(state, committed) -> pure ((state, committed), runtimeFlow state)))
+    (K (\state -> pure (state, runtimeFlow state)))
 
 publish :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) [OBusPost] ()
 publish context = Step $ K $ \(state, posts) -> do
@@ -535,7 +556,7 @@ batchIdText = T.intercalate "," . map (T.pack . show) . batchIds
 completedAfter :: RuntimeContext -> Step (,) (,) RuntimeState RuntimeState (K IO) UTCTime CompletedTurn
 completedAfter context = Step $ K $ \(current, ended) -> case (contextRefreshMachine context, runtimeRefresh current) of
   (Just (machine, _), Just machineState) -> do
-    (next, (completed, observation)) <- runK (step machine) (machineState, (ended, readRefreshPolicy (seatName (contextSeat context)) (runtimeBus current), ()))
+    (next, (completed, observation)) <- runK (step machine) (machineState, (ended, readRefreshPolicy (seatName (contextSeat context)) (runtimeSeatState current), ()))
     let (completed', events) = applyRefreshObservation (seatName (contextSeat context)) completed observation
     traverse_ (report context) events
     pure (current {runtimeRefresh = Just next}, completed')
@@ -742,7 +763,7 @@ drainNote context batch = Step $ K $ \(noteState, chunks) -> do
             "pre-reboot prompt did not complete: " <> take 200 (show outcome) <> "; restarting without a note"
           pure (next, Nothing)
 
-runRefreshedSeat :: RuntimeAgents -> Either Text BusState -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
+runRefreshedSeat :: RuntimeAgents -> Either Text (BoardState, SeatState) -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
 runRefreshedSeat agents loaded rebootConfig seat backend agent =
   runRefreshedSeatWithMeter
     (fmap snd <$> readHermesUsage (rebootSessionFile rebootConfig))
@@ -755,12 +776,12 @@ runRefreshedSeat agents loaded rebootConfig seat backend agent =
 
 -- | Refreshed seat with an explicit exact-token meter. The meter is the
 -- refresh token source; backend occupancy evidence is never substituted.
-runRefreshedSeatWithMeter :: IO (Either Text Int) -> RuntimeAgents -> Either Text BusState -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
+runRefreshedSeatWithMeter :: IO (Either Text Int) -> RuntimeAgents -> Either Text (BoardState, SeatState) -> RebootConfig -> Seat -> Backend -> SeatAgent -> IO (Either RuntimeError ())
 runRefreshedSeatWithMeter meter agents loaded rebootConfig seat backend agent = do
   root <- makeAbsolute (seatRoot seat)
   case loaded of
     Left why -> pure (Left (RuntimeLoadError why))
-    Right initial -> supervise root initial initialRefreshState
+    Right (initialBoard, initialSeat) -> supervise root initialBoard initialSeat initialRefreshState
   where
     legs = ioRuntimeLegsWithMeter agents meter
     measure = actionAgent (const (runtimeLegMeter legs))
@@ -768,23 +789,23 @@ runRefreshedSeatWithMeter meter agents loaded rebootConfig seat backend agent = 
     mainAgent = actionAgent (const (runK (emit agent) ()))
     refreshAgent = refresh measure mainAgent
 
-    supervise root bus initial = do
-      result <- runSeatResultWith legs agents root seat backend agent bus (Just (refreshAgent, initial))
+    supervise root bus seats initial = do
+      result <- runSeatResultWith legs agents root seat backend agent bus seats (Just (refreshAgent, initial))
       case result of
         Left err -> pure (Left err)
-        Right (SeatResult request note nextBus nextState) ->
+        Right (SeatResult request note nextBus nextSeats nextState) ->
           case refreshDecision initial request note nextBus nextState of
             RefreshComplete -> pure (Right ())
             RefreshHandoff plan -> do
               _ <- applyRefreshHandoff legs root (seatName seat) (rebootSessionFile rebootConfig) plan
-              supervise root (refreshHandoffBus plan) (refreshHandoffState plan)
+              supervise root (refreshHandoffBus plan) nextSeats (refreshHandoffState plan)
 
 readBatchFootprint :: Stamper UTCTime -> Text -> [Int] -> [Int]
 readBatchFootprint committed agentName ids =
   [ identity
   | stored <- stamperPosts committed,
-    Just identity <- [node (snd stored)],
     let post = snd stored,
     agentName `elem` from post,
-    any (`elem` ids) (edge post)
+    any (`elem` ids) (edge post),
+    Just identity <- [node (snd stored)]
   ]

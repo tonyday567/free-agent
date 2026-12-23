@@ -14,6 +14,17 @@ where
 
 import Axioma.Run (check)
 import Axioma.Test (tempRoot)
+import Bus.Log (BPost', OBusPost, Stamper, loadLog, readLogStrict)
+import Bus.Post (Post (..), unStamped)
+import Bus.State
+  ( BoardState,
+    defaultBoardState,
+    loadBoardState,
+    readCursorAll,
+    readTransaction,
+    saveBoardState,
+    writeCursor,
+  )
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Circuit.Parser.Json (Json (..), decodeJson)
@@ -31,19 +42,7 @@ import FreeAgent.Agent (actionAgent)
 import FreeAgent.Backend
 import FreeAgent.Backend.Acp (AcpConfig (..), defaultAcpConfig, dshAcpProfile)
 import FreeAgent.Backend.Usage (readDshSessionUsage, readHermesUsage)
-import FreeAgent.Bus (BPost', OBusPost, Stamper)
-import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
-import FreeAgent.Bus.State
-  ( BusState,
-    RefreshPolicy (..),
-    defaultBusState,
-    loadBusState,
-    readCursorAll,
-    readTransaction,
-    saveBusState,
-    writeCursor,
-    writeRefreshPolicy,
-  )
+import FreeAgent.Bus.Log (commitPost)
 import FreeAgent.Protocol.Refresh (RefreshObservation (..), RefreshRequest (..), initialRefreshState, refresh)
 import FreeAgent.Protocol.Runtime
   ( AfterTurn (..),
@@ -55,7 +54,7 @@ import FreeAgent.Protocol.Runtime
     runRefreshedSeatWithMeter,
     runSeat,
   )
-import Bus.Post (Post (..), unStamped)
+import FreeAgent.SeatState (RefreshPolicy (..), defaultSeatState, writeRefreshPolicy)
 import System.Directory (createDirectoryIfMissing, doesFileExist, removePathForcibly)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>))
@@ -491,7 +490,7 @@ commitOne root state open = runK (step (commitPost root)) (state, open)
 parityRuntimeAgents :: FilePath -> RuntimeAgents
 parityRuntimeAgents root =
   RuntimeAgents
-    { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> saveBusState root bus)),
+    { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> saveBoardState root bus)),
       runtimeReport =
         Channel
           (K (\((), _) -> pure ()))
@@ -515,19 +514,19 @@ parityRunAgent =
     (K (\(_, posts) -> pure (T.intercalate "\n" (map post posts))))
     (K (\() -> pure (CarryOn, [])))
 
-prepareSeatRoot :: FilePath -> Text -> IO BusState
+prepareSeatRoot :: FilePath -> Text -> IO BoardState
 prepareSeatRoot root promptText = do
   TIO.writeFile (root </> "log.jsonl") ""
   initial <- loadLog root
   _ <- commitOne root initial (unStamped ["probe"] ["seat"] [] promptText)
-  pure (writeCursor "seat" 0 defaultBusState)
+  pure (writeCursor "seat" 0 defaultBoardState)
 
-runSeatOnce :: FilePath -> Backend -> Text -> IO (Either RuntimeError (), [BPost'], Either Text BusState)
+runSeatOnce :: FilePath -> Backend -> Text -> IO (Either RuntimeError (), [BPost'], Either Text BoardState)
 runSeatOnce root backend promptText = do
   initialBus <- prepareSeatRoot root promptText
-  result <- runSeat (parityRuntimeAgents root) (Right initialBus) (Seat "seat" ["seat"] root) backend parityStopAgent
+  result <- runSeat (parityRuntimeAgents root) (Right (initialBus, defaultSeatState)) (Seat "seat" ["seat"] root root) backend parityStopAgent
   posts <- readLogStrict (root </> "log.jsonl")
-  state <- loadBusState root
+  state <- loadBoardState root
   pure (result, posts, state)
 
 -- ---------------------------------------------------------------------------
@@ -1053,7 +1052,8 @@ runRefreshSeat root backend meter sessionFile promptText = do
   _ <- commitOne root initialLog (unStamped ["probe"] ["seat"] [] promptText)
   checks <- newIORef (0 :: Int)
   let policy = RefreshPolicy 150000 400000 (Just "PRE") (Just "POST")
-      initialBus = writeCursor "seat" 0 (writeRefreshPolicy (Just policy) defaultBusState)
+      initialBus = writeCursor "seat" 0 defaultBoardState
+      initialSeats = writeRefreshPolicy (Just policy) defaultSeatState
       baseAgents = parityRuntimeAgents root
       checkpointAfterHandoff =
         Step
@@ -1061,15 +1061,15 @@ runRefreshSeat root backend meter sessionFile promptText = do
               n <- atomicModifyIORef' checks (\count -> let next = count + 1 in (next, next))
               if n >= 4
                 then ioError (userError "parity refresh handoff observed")
-                else ((),) <$> saveBusState root bus
+                else ((),) <$> saveBoardState root bus
           )
       agents = baseAgents {runtimeCheckpoint = checkpointAfterHandoff}
-      seat = Seat "seat" ["seat"] root
+      seat = Seat "seat" ["seat"] root root
       reboot = RebootConfig sessionFile
   _ <-
     timeout 10_000_000 $
       try @SomeException
-        (runRefreshedSeatWithMeter meter agents (Right initialBus) reboot seat backend parityRunAgent)
+        (runRefreshedSeatWithMeter meter agents (Right (initialBus, initialSeats)) reboot seat backend parityRunAgent)
   readLogStrict (root </> "log.jsonl")
 
 scenarioExactRefresh :: IO [Bool]

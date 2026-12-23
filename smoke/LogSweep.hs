@@ -8,12 +8,12 @@
 -- > runghc smoke/LogSweep.hs ~/storage/bus/bus5/log.jsonl
 module Main (main) where
 
+import Bus.Log (decodeLogStrict, encodeLog, loadStamper, stamperGraph)
+import Bus.Post (nextStamp, node)
+import Control.Monad (unless)
 import qualified Data.ByteString as BS
-import Data.List (sort)
 import Data.Maybe (mapMaybe)
 import qualified Data.Text.Encoding as TE
-import FreeAgent.Bus (decodeLogStrict, encodeLog, loadStamper, stamperGraph)
-import Bus.Post (nextStamp, node)
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 
@@ -38,15 +38,13 @@ sweep path = do
           encoded = TE.encodeUtf8 (encodeLog stored)
           identical = encoded == bytes
           tip = fmap (nextStamp . stamperGraph) (either (const Nothing) Just (loadStamper bytes))
-          tipMatches = maybe False (== storedCount) tip
+          tipMatches = Just storedCount == tip
       verdict True ("decoded rows: " ++ show storedCount)
       verdict (length ids == storedCount) ("every row carries a stamp: " ++ show (length ids))
       verdict dense ("ids sorted and dense 0.." ++ show (storedCount - 1))
       verdict identical ("re-encode is byte identical: " ++ show (BS.length encoded) ++ " bytes")
       verdict tipMatches ("store tip equals the row count: " ++ show tip)
-      if dense && identical && tipMatches && length ids == storedCount
-        then pure ()
-        else exitFailure
+      unless (dense && identical && tipMatches && length ids == storedCount) exitFailure
 
 verdict :: Bool -> String -> IO ()
 verdict ok label = putStrLn ((if ok then "PASS " else "FAIL ") ++ label)

@@ -7,6 +7,9 @@ where
 
 import Axioma.Run (check)
 import Axioma.Test (tempRoot)
+import Bus.Log (BPost', BusPost, OBusPost, Stamper, deliversTo, fromCommitted, loadLog, readFileStrict, readLogStrict, stamperGraph, stamperPosts)
+import Bus.Post (Post (..), nextStamp, stamp, unStamped)
+import Bus.State (BoardState (..), defaultBoardState, loadBoardState, readCursorAll, readTransaction, saveBoardState)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Control.Concurrent (newChan, readChan, writeChan)
@@ -15,15 +18,14 @@ import Control.Exception (bracket)
 import Data.Functor.Identity (Identity, runIdentity)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Map qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), fromGregorian, getCurrentTime)
 import FreeAgent.Backend (BackendAgent, BackendEvent (..), BackendEvidence (..), BackendOutcome (..), BackendOutput (..), BackendSession (..), FailureKind (..), OutputChannel (..), SendError (..), closeSession, commandBackend, openBackend)
-import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, deliversTo, fromCommitted, stamperGraph, stamperPosts)
 import FreeAgent.Bus.File (Flow (..))
-import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
-import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, readTransaction, saveBusState)
+import FreeAgent.Bus.Log (commitPost, commitPosts)
 import FreeAgent.Protocol.Conversion
   ( AttemptStatus (..),
     TerminalKind (..),
@@ -75,8 +77,8 @@ import FreeAgent.Protocol.Runtime
     runSeat,
     seatChannelClosed,
   )
+import FreeAgent.SeatState (SeatState (..), defaultSeatState)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
-import Bus.Post (Post (..), nextStamp, stamp, unStamped)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, hFlush, hSetEncoding, stderr, utf8, withFile)
@@ -116,13 +118,14 @@ scriptedRuntimeLegs =
   RuntimeLegs
     { runtimeLegMarker = const (pure False),
       runtimeLegPid = pure (fromIntegral (4242 :: Int)),
-      runtimeLegAcquireSeat = \_ _ _ _ -> pure (Right (Right defaultBusState)),
+      runtimeLegAcquireSeat = \_ _ _ _ -> pure (Right (Right defaultSeatState)),
       runtimeLegReleaseSeat = \_ _ _ -> pure (Right ()),
-      runtimeLegSetBusRoot = const (pure ()),
+      runtimeLegSetBusRoot = \_ _ -> pure (),
       runtimeLegOpenSession = const (pure "scripted-session"),
       runtimeLegCloseSession = const (pure ()),
       runtimeLegLoadLog = const (pure emptyStamper),
       runtimeLegCheckpoint = const (pure (Right ())),
+      runtimeLegSeatCheckpoint = \_ _ -> pure (Right ()),
       runtimeLegMeter = pure (Right 150000),
       runtimeLegArchive = \_ _ _ _ -> pure "archive facts",
       runtimeLegHandoff = \_ stamper _ -> pure stamper
@@ -133,13 +136,14 @@ recordingRuntimeLegs orderRef =
   RuntimeLegs
     { runtimeLegMarker = const (pure False),
       runtimeLegPid = pure (fromIntegral (4242 :: Int)),
-      runtimeLegAcquireSeat = \_ _ _ _ -> pure (Right (Right defaultBusState)),
+      runtimeLegAcquireSeat = \_ _ _ _ -> pure (Right (Right defaultSeatState)),
       runtimeLegReleaseSeat = \_ _ _ -> pure (Right ()),
-      runtimeLegSetBusRoot = const (pure ()),
+      runtimeLegSetBusRoot = \_ _ -> pure (),
       runtimeLegOpenSession = const (pure "recorded-session"),
       runtimeLegCloseSession = const (pure ()),
       runtimeLegLoadLog = \_ -> modifyIORef' orderRef (<> ["load"]) >> pure emptyStamper,
       runtimeLegCheckpoint = const (pure (Right ())),
+      runtimeLegSeatCheckpoint = \_ _ -> pure (Right ()),
       runtimeLegMeter = pure (Right 150000),
       runtimeLegArchive = \_ _ _ _ -> modifyIORef' orderRef (<> ["archive"]) >> pure "archive facts",
       runtimeLegHandoff = \_ stamper _ -> modifyIORef' orderRef (<> ["handoff"]) >> pure stamper
@@ -299,8 +303,8 @@ runtimeTopic = do
   let thirdPost = Post ["carol"] ["seat"] (Just 2) [] "three"
       selfPost = Post ["seat"] ["seat"] (Just 3) [] "self"
       selectionPosts = [("first", firstPost), ("third", thirdPost), ("self", selfPost)] :: [(T.Text, BusPost)]
-      selectionState = defaultBusState
-      occupiedState = defaultBusState {busCursors = Map.singleton "seat" 7}
+      selectionState = defaultBoardState
+      occupiedState = defaultBoardState {boardCursors = Map.singleton "seat" 7}
   selectionCheck <-
     check "batch selection excludes self-posts and advances past the examined tail" $
       step (selectBatch "seat") (selectionState, selectionPosts)
@@ -320,13 +324,13 @@ runtimeTopic = do
             Output (BackendOutput ThoughtOutput "note"),
             Settled outcome
           ]
-      input = TurnInput "seat" [maybe 0 id (node seedPost)] 1 (commit conversion ((), entryPosts seedEntries)) AutomaticSession
+      input = TurnInput "seat" [fromMaybe 0 (node seedPost)] 1 (commit conversion ((), entryPosts seedEntries)) AutomaticSession
       turnAgents = pureAgents "generated" scriptedAgent
-      initialPipeline = Pipeline seedLog defaultBusState session
+      initialPipeline = Pipeline seedLog defaultBoardState session
       pureResult = runPureTurn input turnAgents initialPipeline
       channel = turnChannel turnAgents
       channelResult = do
-        acceptedStart <- runK (commit channel) (Pipeline seedLog defaultBusState session, input)
+        acceptedStart <- runK (commit channel) (Pipeline seedLog defaultBoardState session, input)
         finished <- runK (emit channel) acceptedStart
         pure (acceptedStart, finished)
   pipelineCheck <-
@@ -349,7 +353,7 @@ runtimeTopic = do
       case channelResult of
         Right ((accepted, Right returnedInput), ((finished, Right _), result)) ->
           returnedInput == input
-            && pipelineBus accepted == defaultBusState
+            && pipelineBus accepted == defaultBoardState
             && Right (finished, result) == pureResult
         _ -> False
   agentEdgesCheck <-
@@ -365,13 +369,13 @@ runtimeTopic = do
           ("green", Post ["seat"] ["assembled"] (Just 4) [0] "🟢")
         ]
       expectedBus =
-        defaultBusState
-          { busCursors = Map.singleton "seat" 1,
-            busTransactions = Map.singleton "seat" 1
+        defaultBoardState
+          { boardCursors = Map.singleton "seat" 1,
+            boardTransactions = Map.singleton "seat" 1
           }
-      greenResult = runPureTurn input (pureAgents "green" greenAgent) (Pipeline seedLog defaultBusState False)
+      greenResult = runPureTurn input (pureAgents "green" greenAgent) (Pipeline seedLog defaultBoardState False)
   pureSmokeCheck <-
-    check "a const green backend produces the complete expected pure log and BusState" $
+    check "a const green backend produces the complete expected pure log and BoardState" $
       case greenResult of
         Right (Pipeline stored bus emitted, Right (TurnResult observed SettlementCompleted (Just ()))) ->
           stamperPosts stored == expectedEntries
@@ -386,7 +390,7 @@ runtimeTopic = do
           fanoutEntries = [("seed", fanoutSeed)] :: [(T.Text, BusPost)]
           fanoutLog = either (error . show) id (fromCommitted fanoutEntries)
           idleRun name (logState, count) =
-            case runPureTurn (TurnInput name [0] 1 "idle" AutomaticSession) (pureAgents "green" greenAgent) (Pipeline logState defaultBusState False) of
+            case runPureTurn (TurnInput name [0] 1 "idle" AutomaticSession) (pureAgents "green" greenAgent) (Pipeline logState defaultBoardState False) of
               Right (Pipeline nextLog _ _, Right (TurnResult _ SettlementCompleted _)) -> (nextLog, count + 1 :: Int)
               _ -> (logState, count)
           (fanoutFinal, invocations) = foldl (\acc name -> idleRun name acc) (fanoutLog, 0) fanoutSeats
@@ -399,7 +403,7 @@ runtimeTopic = do
             && all (\p -> to p `elem` [["started"], ["reply"], ["completed"], ["assembled"]]) newPosts
   refusalCheck <-
     check "a pure refused send leaves the batch unsettled" $
-      case runPureTurn input (pureAgents "generated" scriptedAgent) (Pipeline seedLog defaultBusState (ScriptedSession [] [])) of
+      case runPureTurn input (pureAgents "generated" scriptedAgent) (Pipeline seedLog defaultBoardState (ScriptedSession [] [])) of
         Right (Pipeline _ bus _, Left (TurnRefused SendClosed)) ->
           readCursorAll bus "seat" == 0
             && readTransaction bus "seat" == Nothing
@@ -415,7 +419,7 @@ runtimeTopic = do
           (Unavailable "offline", SettlementUnavailable "offline")
         ]
       checkSettlement (terminal, expected) =
-        case runPureTurn input (pureAgents "generated" scriptedAgent) (Pipeline seedLog defaultBusState (ScriptedSession [] [Settled terminal])) of
+        case runPureTurn input (pureAgents "generated" scriptedAgent) (Pipeline seedLog defaultBoardState (ScriptedSession [] [Settled terminal])) of
           Right (Pipeline _ bus _, Right (TurnResult _ actual _)) ->
             actual == expected
               && readCursorAll bus "seat" == 1
@@ -438,7 +442,7 @@ runtimeTopic = do
               pure (state, (if settlement == SettlementCompleted then Just () else Nothing, []))
           }
   (Pipeline _ ioBus ioSession, ioResult) <-
-    runTurn input ioAgents (Pipeline initialEquivalence defaultBusState session)
+    runTurn input ioAgents (Pipeline initialEquivalence defaultBoardState session)
   storedEquivalence <- readLogStrict (equivalenceRoot </> "log.jsonl")
   equivalenceCheck <-
     check "pure and JSONL agent interpretations observe the same canonical turn" $
@@ -463,7 +467,7 @@ runtimeTopic = do
                 (K (\((), _) -> ioError (userError "report called before startup")))
                 (K (\() -> pure ((), ())))
           }
-      seat = Seat "seat" ["seat"] root
+      seat = Seat "seat" ["seat"] root root
       backend = commandBackend "/bin/echo" []
       agent = Channel (K (\_ -> pure "")) (K (const (pure (CarryOn, []))))
   (result, errorOutput) <- captureStderr root (runSeat agents (Left "bad snapshot") seat backend agent)
@@ -479,7 +483,7 @@ runtimeTopic = do
           { runtimeCheckpoint =
               Step
                 ( K $ \((), bus) -> do
-                    saved <- saveBusState deliveryRoot bus
+                    saved <- saveBoardState deliveryRoot bus
                     writeChan checkpoints bus
                     pure ((), saved)
                 ),
@@ -488,7 +492,7 @@ runtimeTopic = do
                 (K (\((), _) -> pure ()))
                 (K (\() -> pure ((), ())))
           }
-      deliverySeat = Seat "seat" ["seat"] deliveryRoot
+      deliverySeat = Seat "seat" ["seat"] deliveryRoot deliveryRoot
       deliveryBackend = commandBackend "/bin/echo" []
       deliveryAgent =
         Channel
@@ -497,7 +501,7 @@ runtimeTopic = do
       awaitCursor wanted = do
         bus <- readChan checkpoints
         if readCursorAll bus "seat" == wanted then pure bus else awaitCursor wanted
-      runDelivery = runRefreshedSeat deliveryAgents (Right defaultBusState) (RebootConfig (deliveryRoot </> "unused.sid")) deliverySeat deliveryBackend deliveryAgent
+      runDelivery = runRefreshedSeat deliveryAgents (Right (defaultBoardState, defaultSeatState)) (RebootConfig (deliveryRoot </> "unused.sid")) deliverySeat deliveryBackend deliveryAgent
   observed <- timeout 5_000_000 $ withAsync runDelivery $ \running -> do
     link running
     _ <- awaitCursor 0
@@ -549,18 +553,18 @@ runtimeTopic = do
   TIO.writeFile (restartRoot </> "log.jsonl") ""
   initialRestart <- loadLog restartRoot
   (restartNext, (_, restartInput)) <- commitOne restartRoot initialRestart (unStamped ["probe"] ["seat"] [] "already answered")
-  (restartStarted, _) <- commitOne restartRoot restartNext (attemptStarted "seat" [maybe 0 id (node restartInput)])
-  (restartCompleted, _) <- commitOne restartRoot restartStarted (unStamped ["seat"] ["completed"] [maybe 0 id (node restartInput)] "")
-  _ <- commitOne restartRoot restartCompleted (unStamped ["seat"] [] [maybe 0 id (node restartInput)] "malformed derived addressing")
+  (restartStarted, _) <- commitOne restartRoot restartNext (attemptStarted "seat" [fromMaybe 0 (node restartInput)])
+  (restartCompleted, _) <- commitOne restartRoot restartStarted (unStamped ["seat"] ["completed"] [fromMaybe 0 (node restartInput)] "")
+  _ <- commitOne restartRoot restartCompleted (unStamped ["seat"] [] [fromMaybe 0 (node restartInput)] "malformed derived addressing")
   let restartAgents =
         RuntimeAgents
-          { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> saveBusState restartRoot bus)),
+          { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> saveBoardState restartRoot bus)),
             runtimeReport =
               Channel
                 (K (\((), _) -> pure ()))
                 (K (\() -> pure ((), ())))
           }
-      restartSeat = Seat "seat" ["seat"] restartRoot
+      restartSeat = Seat "seat" ["seat"] restartRoot restartRoot
       invocationMarker = restartRoot </> "backend-invoked"
       restartBackend = commandBackend "/bin/sh" ["-c", "printf invoked > '" <> invocationMarker <> "'; printf should-not-run"]
       restartAgent =
@@ -570,10 +574,10 @@ runtimeTopic = do
               ended <- getCurrentTime
               pure (StopAfter (RefreshRequest ended 0 (RefreshPolicy 0 0 Nothing Nothing)), [])
           )
-      restartBus = defaultBusState {busCursors = Map.singleton "seat" 0}
-  _ <- timeout 5_000_000 (runSeat restartAgents (Right restartBus) restartSeat restartBackend restartAgent)
+      restartBus = defaultBoardState {boardCursors = Map.singleton "seat" 0}
+  _ <- timeout 5_000_000 (runSeat restartAgents (Right (restartBus, defaultSeatState)) restartSeat restartBackend restartAgent)
   invoked <- doesFileExist invocationMarker
-  restartState <- loadBusState restartRoot
+  restartState <- loadBoardState restartRoot
   restartVerdict <-
     check "reselecting prior activity continues in a new round and settles without refusal" $
       invoked
@@ -597,7 +601,7 @@ runtimeTopic = do
       now = UTCTime (fromGregorian 2026 1 1) 0
       refreshRequest = RefreshRequest now 150000 requestPolicyVal
       refreshState = RefreshState (Just (Right 150000)) (Just refreshRequest)
-      nextBusState = defaultBusState {busCursors = Map.singleton "seat" 7}
+      nextBusState = defaultBoardState {boardCursors = Map.singleton "seat" 7}
       acceptedDecision = refreshDecision initialRefreshState (Just refreshRequest) (Just "note") nextBusState (Just refreshState)
       plannedState = refreshState {refreshPending = Nothing}
       acceptedPlan = RefreshHandoffPlan refreshRequest (Just "note") nextBusState plannedState
@@ -629,13 +633,13 @@ runtimeTopic = do
   _ <- applyRefreshHandoff mutantLegs "/tmp/root" "seat" "/tmp/seat.sid" acceptedPlan
   mutantHandoffOrder <- readIORef mutantOrder
   let handoffOrderWitness order = order == ["archive", "load", "handoff"]
-      baseState = initialRuntimeState Nothing defaultBusState emptyStamper resourceSession
+      baseState = initialRuntimeState Nothing defaultBoardState defaultSeatState emptyStamper resourceSession
       checkpointWitness f =
         runtimeError (f baseState (Left "checkpoint failed")) == Just (RuntimeCheckpointError "checkpoint failed")
           && runtimeFlow (f baseState (Left "checkpoint failed")) == Halt
       mutantSkipCheckpoint state _ = state
-      resourceSeat = Seat "seat" ["seat"] "/tmp/seat"
-      retireWitness f = "seat" `Set.member` busRetirements (pipelineBus (runtimePipeline (f resourceSeat baseState)))
+      resourceSeat = Seat "seat" ["seat"] "/tmp/seat" "/tmp/seat"
+      retireWitness f = "seat" `Set.member` seatRetirements (runtimeSeatState (f resourceSeat baseState))
       mutantSkipRetire _ state = state
   resourceChecks <-
     sequence

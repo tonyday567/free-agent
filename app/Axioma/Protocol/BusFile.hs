@@ -8,6 +8,26 @@ where
 
 import Axioma.Run (check)
 import Axioma.Test (tempRoot)
+import Bus.Log (BPost', OBusPost, Stamper, loadLog, logPath, readSince, stamperPosts, syncLog, syncLogPoll)
+import Bus.Post (Post (..), unStamped)
+import Bus.State
+  ( BoardState (..),
+    checkpointBoardState,
+    decodeBoardState,
+    defaultBoardState,
+    encodeBoardState,
+    loadBoardState,
+    modifyBoardState,
+    readCursor,
+    readCursorAll,
+    readTransaction,
+    recoverTransaction,
+    registerAgent,
+    registerNames,
+    saveBoardState,
+    writeCursor,
+    writeTransaction,
+  )
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Control.Concurrent (forkIO, killThread, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, threadDelay)
@@ -18,34 +38,22 @@ import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (UTCTime)
-import FreeAgent.Bus (BPost', OBusPost, Stamper, readSince, stamperPosts)
 import FreeAgent.Bus.File (Flow (..), tailLog)
-import FreeAgent.Bus.Log (commitPost, loadLog, logPath, syncLog, syncLogPoll)
-import FreeAgent.Bus.State
-  ( BusState (..),
-    RefreshPolicy (..),
-    checkpointBusState,
+import FreeAgent.Bus.Log (commitPost)
+import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
+import FreeAgent.SeatState
+  ( RefreshPolicy (..),
+    SeatState (..),
     clearRefreshOverride,
-    decodeBusState,
-    defaultBusState,
-    encodeBusState,
-    loadBusState,
-    modifyBusState,
-    readCursor,
-    readCursorAll,
+    decodeSeatState,
+    defaultSeatState,
+    encodeSeatState,
+    loadSeatState,
     readRefreshPolicy,
-    readTransaction,
-    recoverTransaction,
-    registerAgent,
-    registerNames,
-    saveBusState,
-    writeCursor,
+    saveSeatState,
     writeRefreshOverride,
     writeRefreshPolicy,
-    writeTransaction,
   )
-import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
-import Bus.Post (Post (..), unStamped)
 import System.Directory (listDirectory, removePathForcibly)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
 import System.FilePath ((<.>))
@@ -54,27 +62,20 @@ import System.Timeout (timeout)
 commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')
 commitOne root state open = runK (step (commitPost root)) (state, open)
 
-seatWitness :: Int -> Text -> BusState -> BusState
+seatWitness :: Int -> Text -> BoardState -> BoardState
 seatWitness n name base =
-  writeRefreshOverride name (Just policy)
-    . recordPid name (fromIntegral (1000 + n))
-    . writeTransaction name (fromIntegral (100 + n))
+  writeTransaction name (fromIntegral (100 + n))
     . writeCursor name (fromIntegral (10 + n))
     . registerAgent name (Set.singleton (name <> "-topic"))
     $ base
-  where
-    policy = RefreshPolicy (100000 + n) (400000 + n) (Just ("pre-" <> name)) (Just ("post-" <> name))
 
-seatWitnessMatches :: Int -> Text -> BusState -> Bool
+seatWitnessMatches :: Int -> Text -> BoardState -> Bool
 seatWitnessMatches n name actual =
-  let expected = seatWitness n name defaultBusState
-   in Map.lookup name (busAgents actual) == Map.lookup name (busAgents expected)
-        && Set.isSubsetOf (busNames expected) (busNames actual)
-        && Map.lookup name (busCursors actual) == Map.lookup name (busCursors expected)
-        && Map.lookup name (busTransactions actual) == Map.lookup name (busTransactions expected)
-        && Map.lookup name (busPids actual) == Map.lookup name (busPids expected)
-        && Set.member name (busRetirements actual) == Set.member name (busRetirements expected)
-        && Map.lookup name (busRefreshOverrides actual) == Map.lookup name (busRefreshOverrides expected)
+  let expected = seatWitness n name defaultBoardState
+   in Map.lookup name (boardAgents actual) == Map.lookup name (boardAgents expected)
+        && Set.isSubsetOf (boardNames expected) (boardNames actual)
+        && Map.lookup name (boardCursors actual) == Map.lookup name (boardCursors expected)
+        && Map.lookup name (boardTransactions actual) == Map.lookup name (boardTransactions expected)
 
 busFileTopic :: IO [Bool]
 busFileTopic = do
@@ -83,11 +84,11 @@ busFileTopic = do
   initial <- loadLog root
   collected <- newMVar []
   let batchAgent = Channel (K commitBatch) (K emitBatch)
-      commitBatch (((n, _), committed), storedBatch) = do
+      commitBatch ((n, _), storedBatch) = do
         modifyMVar_ collected (pure . ((n, storedBatch) :))
-        pure ((n + 1, storedBatch), committed)
-      emitBatch ((n, storedBatch), committed) =
-        pure (((n, storedBatch), committed), if any ((== "halt") . post . snd) storedBatch then Halt else Continue)
+        pure (n + 1, storedBatch)
+      emitBatch (n, storedBatch) =
+        pure ((n, storedBatch), if any ((== "halt") . post . snd) storedBatch then Halt else Continue)
       bodies batches = map (post . snd) (concatMap snd batches)
       await wanted = do
         batches <- readMVar collected
@@ -164,8 +165,8 @@ busFileTopic = do
   idleSeeded <- loadLog idleRoot
   let oneShot =
         Channel
-          (K (\((seen, st), batch) -> pure (seen <> map (post . snd) batch, st)))
-          (K (\(seen, st) -> pure ((seen, st), if null seen then Continue else Halt)))
+          (K (\(seen, batch) -> pure (seen <> map (post . snd) batch)))
+          (K (\seen -> pure (seen, if null seen then Continue else Halt)))
       startIdle = do
         out <- newEmptyMVar
         _ <- forkIO $ tailLog idleRoot ["test"] 0 oneShot ([], idleSeeded) >>= putMVar out
@@ -197,20 +198,22 @@ busFileTopic = do
         check "an older transaction cannot rewind a newer cursor" $
           recoverTransaction (Just 3) (Just 4) == Nothing
       ]
-  putStrLn "pure bus state and whole snapshots"
-  let missingMail = readCursorAll defaultBusState "seat"
-      coldCursor = readCursor 4 defaultBusState "seat"
-      state1 = writeCursor "seat" 2 defaultBusState
+  putStrLn "pure board/seat state and whole snapshots"
+  let missingMail = readCursorAll defaultBoardState "seat"
+      coldCursor = readCursor 4 defaultBoardState "seat"
+      state1 = writeCursor "seat" 2 defaultBoardState
       state2 = writeTransaction "seat" 4 state1
       state6 = registerAgent "agent-1" (Set.fromList ["a-topic", "b-topic"]) state2
-      state7 = registerNames ["direct"] state6
+      boardSnapshot = registerNames ["direct"] state6
       policy = RefreshPolicy 150000 400000 (Just "pre") (Just "post")
-      state8 = writeRefreshPolicy (Just policy) state7
+      state8 = writeRefreshPolicy (Just policy) defaultSeatState
       state9 = writeRefreshOverride "custom" (Just policy {policyTokens = 200000}) state8
       state10 = writeRefreshOverride "disabled" Nothing state9
-      snapshot = writeRetirement "retired" (recordPid "seat" 123 state10)
-  saved <- saveBusState root snapshot
-  loaded <- loadBusState root
+      seatSnapshot = writeRetirement "retired" (recordPid "seat" 123 state10)
+  savedBoard <- saveBoardState root boardSnapshot
+  savedSeats <- saveSeatState root seatSnapshot
+  loadedBoard <- loadBoardState root
+  loadedSeats <- loadSeatState root
   entries <- sort <$> listDirectory root
   stateChecks <-
     sequence
@@ -219,52 +222,56 @@ busFileTopic = do
         check "cursor writes are pure channel transitions" $ readCursorAll state1 "seat" == 2,
         check "transaction writes are pure channel transitions" $ readTransaction state2 "seat" == Just 4,
         check "topics need no agent and agent identity need not be addressable" $
-          busNames state7 == Set.fromList ["a-topic", "b-topic", "direct"]
-            && Map.lookup "agent-1" (busAgents state7) == Just (Set.fromList ["a-topic", "b-topic"])
-            && Map.notMember "a-topic" (busAgents state7)
-            && Set.notMember "agent-1" (busNames state6),
+          boardNames boardSnapshot == Set.fromList ["a-topic", "b-topic", "direct"]
+            && Map.lookup "agent-1" (boardAgents boardSnapshot) == Just (Set.fromList ["a-topic", "b-topic"])
+            && Map.notMember "a-topic" (boardAgents boardSnapshot)
+            && Set.notMember "agent-1" (boardNames state6),
         check "refresh policy selects defaults, overrides, disablement, and inheritance" $
-          readRefreshPolicy "other" snapshot == Just policy
-            && readRefreshPolicy "custom" snapshot == Just policy {policyTokens = 200000}
-            && readRefreshPolicy "disabled" snapshot == Nothing
-            && readRefreshPolicy "disabled" (clearRefreshOverride "disabled" snapshot) == Just policy,
-        check "the complete state codec round-trips every field" $
-          decodeBusState (encodeBusState snapshot) == Right snapshot,
-        check "a snapshot without refresh state keeps refresh disabled" $
-          decodeBusState "{\"names\":[],\"agents\":{},\"cursors\":{},\"transactions\":{},\"pids\":{},\"retired\":[],\"active\":{}}" == Right defaultBusState,
-        check "one whole snapshot loads on a later runner" $
-          saved == Right () && loaded == Right snapshot && entries == ["log.jsonl", "log.jsonl.lock", "state.json", "state.json.lock"]
+          readRefreshPolicy "other" seatSnapshot == Just policy
+            && readRefreshPolicy "custom" seatSnapshot == Just policy {policyTokens = 200000}
+            && readRefreshPolicy "disabled" seatSnapshot == Nothing
+            && readRefreshPolicy "disabled" (clearRefreshOverride "disabled" seatSnapshot) == Just policy,
+        check "the complete board codec round-trips every board field" $
+          decodeBoardState (encodeBoardState boardSnapshot) == Right boardSnapshot,
+        check "the complete seat codec round-trips every seat field" $
+          decodeSeatState (encodeSeatState seatSnapshot) == Right seatSnapshot,
+        check "a legacy combined snapshot without refresh state keeps seat refresh disabled" $
+          decodeSeatState "{\"names\":[],\"agents\":{},\"cursors\":{},\"transactions\":{},\"pids\":{},\"retired\":[],\"active\":{}}" == Right defaultSeatState,
+        check "board and seat snapshots load independently on a later runner" $
+          savedBoard == Right ()
+            && savedSeats == Right ()
+            && loadedBoard == Right boardSnapshot
+            && loadedSeats == Right seatSnapshot
+            && entries == ["log.jsonl", "log.jsonl.lock", "seat-state.json", "seat-state.json.lock", "state.json", "state.json.lock"]
       ]
-  putStrLn "concurrent bus-state checkpoints"
+  putStrLn "concurrent board-state checkpoints"
   concurrentRoot <- tempRoot "free-agent-concurrent-state"
-  let defaultPolicy = RefreshPolicy 50000 400000 (Just "default-pre") (Just "default-post")
-      base = writeRefreshPolicy (Just defaultPolicy) defaultBusState
+  let base = defaultBoardState
       seats = ["checkfold", "chusem", "emitobs"]
       numberedSeats = zip [0 ..] seats
-  baseSaved <- saveBusState concurrentRoot base
+  baseSaved <- saveBoardState concurrentRoot base
   let completeState iteration results loadedState =
         baseSaved == Right ()
           && all (== Right ()) results
           && case loadedState of
             Left _ -> False
             Right current ->
-              busRefreshDefault current == Just defaultPolicy
-                && all (\(n, name) -> seatWitnessMatches (iteration + n) name current) numberedSeats
+              all (\(n, name) -> seatWitnessMatches (iteration + n) name current) numberedSeats
   controlledSaved <- forM numberedSeats $ \(n, name) ->
-    checkpointBusState concurrentRoot name (seatWitness n name base)
-  controlledLoaded <- loadBusState concurrentRoot
+    checkpointBoardState concurrentRoot name (seatWitness n name base)
+  controlledLoaded <- loadBoardState concurrentRoot
   controlledCheck <-
-    check "stale concurrent checkpoints preserve every independent seat field" $
+    check "stale concurrent checkpoints preserve every independent board field" $
       completeState 0 controlledSaved controlledLoaded
   stressChecks <- forM [1 .. 30] $ \iteration -> do
     results <- forConcurrently numberedSeats $ \(n, name) ->
       if even iteration
-        then checkpointBusState concurrentRoot name (seatWitness (iteration + n) name base)
-        else modifyBusState concurrentRoot (seatWitness (iteration + n) name)
-    loadedState <- loadBusState concurrentRoot
+        then checkpointBoardState concurrentRoot name (seatWitness (iteration + n) name base)
+        else modifyBoardState concurrentRoot (seatWitness (iteration + n) name)
+    loadedState <- loadBoardState concurrentRoot
     pure (completeState iteration results loadedState)
   stressCheck <-
-    check "thirty concurrent checkpoint and command-transition rounds retain every seat and the refresh default" $
+    check "thirty concurrent checkpoint and command-transition rounds retain every board seat" $
       and stressChecks
   removePathForcibly concurrentRoot
   removePathForcibly root

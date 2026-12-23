@@ -9,17 +9,21 @@ where
 
 import Axioma.Run (check)
 import Axioma.Test (tempRoot)
+import Bus.Cli (BusCommand (..), busParser)
+import Bus.Log (BPost', OBusPost, Stamper, loadLog)
+import Bus.Post (Post (..), unStamped)
+import Bus.State (defaultBoardState, loadBoardState, saveBoardState, writeCursor, writeTransaction)
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
 import Control.Concurrent (forkIO, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay, throwTo)
 import Control.Exception (AsyncException (UserInterrupt))
 import Control.Monad (foldM)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Time (UTCTime)
-import FreeAgent.Bus (BPost', OBusPost, Stamper)
 import FreeAgent.Bus.File (Flow (..))
-import FreeAgent.Bus.Log (commitPost, loadLog)
+import FreeAgent.Bus.Log (commitPost)
 import FreeAgent.Bus.Runner
   ( CallbackResult (..),
     RunnerNotification (..),
@@ -28,10 +32,7 @@ import FreeAgent.Bus.Runner
     RunnerTail (..),
     runRunnerTail,
   )
-import FreeAgent.Bus.State (defaultBusState, loadBusState, saveBusState, writeCursor, writeTransaction)
-import FreeAgent.Cli.Bus (BusCommand (..), busParser)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info)
-import Bus.Post (Post (..), unStamped)
 import System.Timeout (timeout)
 
 commitOne :: FilePath -> Stamper UTCTime -> OBusPost -> IO (Stamper UTCTime, BPost')
@@ -54,7 +55,7 @@ recorded seen decide notification = do
   pure (decide notification)
 
 notificationId :: RunnerNotification -> Int
-notificationId = maybe 0 id . node . snd . notificationEntry
+notificationId = fromMaybe 0 . node . snd . notificationEntry
 
 notificationBody :: RunnerNotification -> T.Text
 notificationBody = post . snd . notificationEntry
@@ -78,15 +79,15 @@ tipWitness = do
   (withHistory, _) <- commitOne root empty (unStamped ["human"] ["runner"] [] "history")
   (withOther, _) <- commitOne root withHistory (unStamped ["human"] ["other"] [] "unaddressed")
   (_, fresh) <- commitOne root withOther (unStamped ["alice"] ["runner", "audit"] [0] "fresh")
-  let before = writeTransaction "runner" 41 (writeCursor "runner" 0 defaultBusState)
-  saved <- saveBusState root before
+  let before = writeTransaction "runner" 41 (writeCursor "runner" 0 defaultBoardState)
+  saved <- saveBoardState root before
   seen <- newIORef []
   result <-
     timeout 5_000_000 $
       runRunnerTail root ["runner"] RunnerTip withHistory $
         recorded seen (const (CallbackAccepted Halt))
   observed <- readIORef seen
-  after <- loadBusState root
+  after <- loadBoardState root
   sequence
     [ check "the default cursor skips history and unaddressed posts" $
         observed == [RunnerNotification fresh],

@@ -7,6 +7,8 @@ where
 
 import Axioma.Run (check)
 import Axioma.Test (tempRoot)
+import Bus.Post (unStamped)
+import Bus.State (defaultBoardState, readCursorAll, writeCursor)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel), Step (..))
 import Data.IORef (modifyIORef', newIORef, readIORef)
@@ -15,7 +17,6 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
 import FreeAgent.Agent (Agent, actionAgent)
-import FreeAgent.Bus.State (RefreshPolicy (..), defaultBusState, readCursorAll, writeCursor)
 import FreeAgent.Protocol.Refresh
   ( RefreshLegs (..),
     RefreshObservation (..),
@@ -32,7 +33,7 @@ import FreeAgent.Protocol.Refresh
     standardCodePolicyWith,
     standardDshPolicy,
   )
-import Bus.Post (unStamped)
+import FreeAgent.SeatState (RefreshPolicy (..))
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removePathForcibly)
 import System.FilePath ((</>))
 
@@ -122,7 +123,7 @@ refreshTopic = do
   let sessionFile = root </> ".sessions" </> "seat.sid"
   createDirectoryIfMissing True (root </> ".sessions")
   TIO.writeFile sessionFile "old-session\n"
-  let bus = writeCursor "seat" 41 defaultBusState
+  let bus = writeCursor "seat" 41 defaultBoardState
   archiveFacts <- preserveForRefresh bus "seat" sessionFile request
   sessionGone <- not <$> doesFileExist sessionFile
   requestAbsent <- not <$> doesFileExist (root </> ".refresh-seat")

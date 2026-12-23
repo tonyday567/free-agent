@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | Fresh process-liveness observations over pids held in pure 'BusState'.
+-- | Fresh process-liveness observations over pids held in pure 'SeatState'.
 -- The OS probe and zombie lookup are named legs; 'heartbeatProbeTransition'
 -- is the pure observation transition shared by scripted witnesses and the
 -- production 'probePid'. Retirement remains separate pure state.
@@ -27,7 +27,7 @@ import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import FreeAgent.Bus.State (BusState, busPids, busRetirements)
+import FreeAgent.SeatState (SeatState, seatPids, seatRetirements)
 import System.Exit (ExitCode (ExitSuccess))
 import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.Posix.Signals (nullSignal, signalProcess)
@@ -93,14 +93,14 @@ probePidWith legs pid = do
 probePid :: CPid -> IO (Maybe Bool)
 probePid = probePidWith ioHeartbeatLegs
 
-recordPid :: Text -> CPid -> BusState -> BusState
-recordPid name pid state = state {busPids = Map.insert name pid (busPids state)}
+recordPid :: Text -> CPid -> SeatState -> SeatState
+recordPid name pid state = state {seatPids = Map.insert name pid (seatPids state)}
 
-readHeartbeatWith :: (Monad m) => HeartbeatLegs m -> BusState -> Text -> m (Maybe Heartbeat)
+readHeartbeatWith :: (Monad m) => HeartbeatLegs m -> SeatState -> Text -> m (Maybe Heartbeat)
 readHeartbeatWith legs state name =
-  traverse (\pid -> Heartbeat pid <$> probePidWith legs pid) (Map.lookup name (busPids state))
+  traverse (\pid -> Heartbeat pid <$> probePidWith legs pid) (Map.lookup name (seatPids state))
 
-readHeartbeat :: BusState -> Text -> IO (Maybe Heartbeat)
+readHeartbeat :: SeatState -> Text -> IO (Maybe Heartbeat)
 readHeartbeat = readHeartbeatWith ioHeartbeatLegs
 
 isZombie :: CPid -> IO Bool
@@ -111,11 +111,11 @@ isZombie pid = do
     Right _ -> False
     Left _ -> False
 
-readRetirement :: BusState -> Text -> Bool
-readRetirement state name = Set.member name (busRetirements state)
+readRetirement :: SeatState -> Text -> Bool
+readRetirement state name = Set.member name (seatRetirements state)
 
-writeRetirement :: Text -> BusState -> BusState
-writeRetirement name state = state {busRetirements = Set.insert name (busRetirements state)}
+writeRetirement :: Text -> SeatState -> SeatState
+writeRetirement name state = state {seatRetirements = Set.insert name (seatRetirements state)}
 
-clearRetirement :: Text -> BusState -> BusState
-clearRetirement name state = state {busRetirements = Set.delete name (busRetirements state)}
+clearRetirement :: Text -> SeatState -> SeatState
+clearRetirement name state = state {seatRetirements = Set.delete name (seatRetirements state)}
