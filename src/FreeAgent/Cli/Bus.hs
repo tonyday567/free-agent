@@ -90,7 +90,7 @@ import FreeAgent.Bus.State
 import FreeAgent.Cli.Config (busRootOpt)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)
 import Options.Applicative
-import Post (Post (..), nextStamp, unStamped)
+import Bus.Post (Post (..), nextStamp, unStamped)
 import System.Directory (createDirectoryIfMissing, doesFileExist, getCurrentDirectory)
 import System.Environment (lookupEnv)
 import System.Exit (exitFailure)

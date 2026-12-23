@@ -28,7 +28,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import FreeAgent.Backend (BackendEvent (..), BackendOutcome (..), BackendOutput (..), OutputChannel (..))
 import FreeAgent.Bus (BPost, BusPost, OBusPost)
-import Post (Post (..), unStamped)
+import Bus.Post (Post (..), unStamped)
 
 -- | Postal prompt encoding and total backend-event conversion.
 type BusConversion =

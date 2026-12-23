@@ -66,7 +66,7 @@ import FreeAgent.Bus.State
     writeTransaction,
   )
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)
-import Post (Post (..), unStamped)
+import Bus.Post (Post (..), unStamped)
 import System.Directory (doesFileExist, makeAbsolute, removeFile)
 import System.FilePath ((</>))
 import System.IO.Error (isDoesNotExistError, isPermissionError)

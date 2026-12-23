@@ -14,7 +14,7 @@ import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
 import Data.Vector qualified as V
 import FreeAgent.Bus
-import Post (Post (..), stamp)
+import Bus.Post (Post (..), stamp)
 
 codecTopic :: IO [Bool]
 codecTopic = traverse (\(name, verdict) -> check name verdict) codecCases

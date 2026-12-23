@@ -45,7 +45,7 @@ import FreeAgent.Bus.State
     writeTransaction,
   )
 import FreeAgent.Protocol.Heartbeat (recordPid, writeRetirement)
-import Post (Post (..), unStamped)
+import Bus.Post (Post (..), unStamped)
 import System.Directory (listDirectory, removePathForcibly)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
 import System.FilePath ((<.>))

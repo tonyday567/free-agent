@@ -122,7 +122,7 @@ import FreeAgent.Protocol.Refresh
     refresh,
   )
 import GHC.Generics (Generic)
-import Post (Post (..), nextStamp, unStamped)
+import Bus.Post (Post (..), nextStamp, unStamped)
 import System.Directory (doesFileExist, makeAbsolute)
 import System.Environment (setEnv)
 import System.FilePath ((</>))

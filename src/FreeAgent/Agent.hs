@@ -18,7 +18,7 @@ import Circuit.Channel (Body, Channel (Channel), Step (..), fuse)
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import FreeAgent.Bus (BusPost, OBusPost, deliversTo)
-import Post (Post (..), replyFrom, stamp)
+import Bus.Post (Post (..), replyFrom, stamp)
 
 -- | A body with explicit state and interface.
 type Agent arr s i o = Body (,) (,) s s arr i o

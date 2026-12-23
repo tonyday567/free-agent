@@ -29,7 +29,7 @@ import FreeAgent.Backend (BackendAgent, BackendOutcome (..), BackendSession (..)
 import FreeAgent.Bus (BPost, OBusPost, Stamper, StamperError, commitStamper)
 import FreeAgent.Bus.State (BusState, readCursorAll, writeCursor, writeTransaction)
 import FreeAgent.Protocol.Conversion (attemptStarted, busConversion, derivedReplies)
-import Post (Post (..))
+import Bus.Post (Post (..))
 
 -- | Storage, durable bus state, and the backend session used to interpret them.
 data Pipeline log session = Pipeline

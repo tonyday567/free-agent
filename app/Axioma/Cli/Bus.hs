@@ -27,7 +27,7 @@ import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (.
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, recordPid, writeRetirement)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info, renderFailure)
-import Post (Post (..), stamp, unStamped)
+import Bus.Post (Post (..), stamp, unStamped)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, hFlush, hSetEncoding, openFile, stdout, utf8, withFile)

@@ -32,7 +32,7 @@ import FreeAgent.Protocol.Refresh
     standardCodePolicyWith,
     standardDshPolicy,
   )
-import Post (unStamped)
+import Bus.Post (unStamped)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removePathForcibly)
 import System.FilePath ((</>))
 
