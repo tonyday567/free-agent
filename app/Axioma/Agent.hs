@@ -7,13 +7,13 @@ module Axioma.Agent
 where
 
 import Axioma.Run (check)
+import Bus.Post (Post (..), replyAll, stamp, unStamped)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel))
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Text qualified as T
 import FreeAgent.Agent (PostAgent, circuitAgent, meeting, runPosts, tape)
 import FreeAgent.Bus (BusPost)
-import Bus.Post (Post (..), replyAll, stamp, unStamped)
 
 agentTopic :: IO [Bool]
 agentTopic = do
