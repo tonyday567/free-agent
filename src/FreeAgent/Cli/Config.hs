@@ -22,6 +22,7 @@ module FreeAgent.Cli.Config
     swallowedSeatOption,
     parseAcpConfig,
     rootOpt,
+    busRootOpt,
     namesOpt,
     sessionOpt,
     modelOpt,
@@ -164,6 +165,20 @@ rootOpt =
         <> value "bus/"
         <> showDefault
         <> help "Bus root directory containing log.jsonl"
+    )
+
+-- | @bus@-executable root: the default is the current directory, resolved by
+-- walking up to the nearest @log.jsonl@. Seats keep the historical @bus/@
+-- default in 'rootOpt'; the two executables want different working
+-- directories, which is the point of the split.
+busRootOpt :: Parser FilePath
+busRootOpt =
+  strOption
+    ( long "root"
+        <> short 'r'
+        <> metavar "ROOT"
+        <> value "."
+        <> help "Bus root directory (default: current directory, walking up to the nearest log.jsonl)"
     )
 
 namesOpt :: Parser [Text]

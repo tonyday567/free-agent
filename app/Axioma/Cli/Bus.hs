@@ -23,7 +23,7 @@ import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
 import FreeAgent.Bus (BPost', OBusPost, Stamper, decodeRow, deliversTo, encodeRow)
 import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
 import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, saveBusState, writeCursor)
-import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), WatchSpec (..), applyEdgeFlag, busParser, checkEdgeId, newBusRefusal, runBusCommand, runStatus, seatCircle, threadComponents)
+import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), WatchSpec (..), applyEdgeFlag, busForward, busParser, checkEdgeId, newBusRefusal, runBusCommand, runStatus, seatCircle, threadComponents)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, recordPid, writeRetirement)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info, renderFailure)
@@ -318,7 +318,18 @@ cliBusTopic = do
   putStrLn "bus watch read-only observation"
   watchChecks <- watchWitnesses
 
-  pure (concat [decodeChecks, newChecks, heartbeatChecks, statusChecks, threadChecks, flagChecks, glyphChecks, watchChecks])
+  putStrLn "bus/free-agent census parity through the alias"
+  forwardChecks <-
+    sequence
+      [ check "free-agent bus status forwards verbatim to bus status for the same root" $
+          busForward ["bus", "status", "--root", "/home/tony/coffee/bus"] == Just ["status", "--root", "/home/tony/coffee/bus"],
+        check "the bare alias forwards to bus unchanged" $ busForward ["bus"] == Just [],
+        check "a non-bus invocation does not forward" $
+          busForward ["status", "--root", "x"] == Nothing
+            && busForward ["refresh"] == Nothing
+      ]
+
+  pure (concat [decodeChecks, newChecks, heartbeatChecks, statusChecks, threadChecks, flagChecks, glyphChecks, watchChecks, forwardChecks])
 
 -- ---------------------------------------------------------------------------
 -- watch witnesses

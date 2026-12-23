@@ -40,6 +40,7 @@ module FreeAgent.Cli.Bus
     Depth (..),
     SeatCircle (..),
     applyEdgeFlag,
+    busForward,
     busParser,
     checkEdgeId,
     depthOpt,
@@ -86,18 +87,25 @@ import FreeAgent.Bus.State
     registerNames,
     writeCursor,
   )
-import FreeAgent.Cli.Config (rootOpt)
+import FreeAgent.Cli.Config (busRootOpt)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)
 import Options.Applicative
 import Post (Post (..), nextStamp, unStamped)
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist, getCurrentDirectory)
 import System.Environment (lookupEnv)
 import System.Exit (exitFailure)
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.IO (hFlush, hIsTerminalDevice, stderr, stdin, stdout)
 
 wirePost :: BPost' -> BusPost
 wirePost = snd
+
+-- | The one-generation deprecation alias: @free-agent bus …@ forwards to the
+-- standalone @bus@ executable. Returns the arguments to hand to @bus@ when the
+-- first argument is @bus@, and 'Nothing' otherwise.
+busForward :: [String] -> Maybe [String]
+busForward ("bus" : rest) = Just rest
+busForward _ = Nothing
 
 -- | Cascade depth: 0 is a census, 1 adds rows, 2 adds verbatim evidence.
 newtype Depth = Depth Int
@@ -207,7 +215,7 @@ checkEdgeId root' eid = do
 newCmd :: Parser BusCommand
 newCmd =
   NewCommand
-    <$> rootOpt
+    <$> busRootOpt
     <*> optional
       ( option
           (T.pack <$> str)
@@ -227,7 +235,7 @@ newCmd =
 postCmd :: Parser BusCommand
 postCmd =
   PostCommand
-    <$> rootOpt
+    <$> busRootOpt
     <*> optional
       ( option
           (T.pack <$> str)
@@ -247,7 +255,7 @@ postCmd =
 
 watchCmd :: Parser BusCommand
 watchCmd = do
-  root <- rootOpt
+  root <- busRootOpt
   names <- many (argument (T.pack <$> str) (metavar "NAME..." <> help "Subscriber name(s) for the legacy registering form"))
   toNames <-
     many
@@ -280,7 +288,7 @@ watchCmd = do
 notifyCmd :: Parser BusCommand
 notifyCmd =
   NotifyCommand
-    <$> rootOpt
+    <$> busRootOpt
     <*> namesArg
     <*> optional
       ( option
@@ -293,7 +301,7 @@ notifyCmd =
 
 readCmd :: Parser BusCommand
 readCmd = do
-  root <- rootOpt
+  root <- busRootOpt
   names <- many (argument (T.pack <$> str) (metavar "NAME..." <> help "Subscriber name(s)"))
   since <- optional sinceParser
   edgeId <- edgeOpt
@@ -302,7 +310,7 @@ readCmd = do
 
 inboxCmd :: Parser BusCommand
 inboxCmd = do
-  root <- rootOpt
+  root <- busRootOpt
   name <- nameArg
   markRead <-
     switch
@@ -313,7 +321,7 @@ inboxCmd = do
   pure (InboxCommand root name markRead depth)
 
 retireCmd :: Parser BusCommand
-retireCmd = RetireCommand <$> rootOpt <*> nameArg
+retireCmd = RetireCommand <$> busRootOpt <*> nameArg
 
 -- | @--since@ and @--cursor@ are two independent options, and the parser
 -- cannot accept them together: @option auto@ claims the token after
@@ -340,10 +348,10 @@ sinceParser =
         )
 
 cursorGetCmd :: Parser BusCommand
-cursorGetCmd = CursorGetCommand <$> rootOpt <*> nameArg
+cursorGetCmd = CursorGetCommand <$> busRootOpt <*> nameArg
 
 cursorSetCmd :: Parser BusCommand
-cursorSetCmd = CursorSetCommand <$> rootOpt <*> nameArg <*> idArg
+cursorSetCmd = CursorSetCommand <$> busRootOpt <*> nameArg <*> idArg
   where
     idArg = argument auto (metavar "ID" <> help "Cursor value (next post id)")
 
@@ -355,7 +363,7 @@ cursorCmd =
     )
 
 statusCmd :: Parser BusCommand
-statusCmd = StatusCommand <$> rootOpt <*> depthOpt (Depth 1)
+statusCmd = StatusCommand <$> busRootOpt <*> depthOpt (Depth 1)
 
 busParser :: Parser BusCommand
 busParser =
@@ -432,14 +440,38 @@ isTerminal = hIsTerminalDevice stdin
 -- act: post
 -- ---------------------------------------------------------------------------
 
--- | Resolve the bus root: @FREE_AGENT_BUS_ROOT@ wins when @--root@ is the
--- default @bus/@, so a shell in ~/coffee never grows a stray log.
+-- | Resolve a bus root.
+--
+-- * An explicit @--root@ (anything but the default) is used unchanged.
+-- * The default is the current directory, which walks up to the nearest
+--   ancestor holding @log.jsonl@, so a bare @bus status@ in or below a board
+--   directory needs no flags.
+-- * The historical @FREE_AGENT_BUS_ROOT@ override still applies to the old
+--   literal default @bus/@ and, so the crew's bare-invocation recipes keep
+--   working through the alias, to the new cwd default as well.
 resolveRoot :: FilePath -> IO FilePath
 resolveRoot root = do
   envRoot <- lookupEnv "FREE_AGENT_BUS_ROOT"
-  pure $ case envRoot of
-    Just r | root == "bus/" -> r
-    _ -> root
+  case envRoot of
+    Just r | root == "bus/" || root == "." -> pure r
+    _
+      | root == "." -> walkUpToLog =<< getCurrentDirectory
+      | otherwise -> pure root
+
+-- | Walk up from a directory to the nearest ancestor holding @log.jsonl@.
+-- When no board is found anywhere up the tree the starting directory is
+-- returned, so the caller's @requireBus@ refusal names the directory the user
+-- actually started from rather than the filesystem root.
+walkUpToLog :: FilePath -> IO FilePath
+walkUpToLog start = go start
+  where
+    go dir = do
+      here <- doesFileExist (dir </> "log.jsonl")
+      if here
+        then pure dir
+        else do
+          let parent = takeDirectory dir
+          if parent == dir then pure start else go parent
 
 -- | Post to a root, refusing loudly when there is no bus there.
 postChecked :: FilePath -> OBusPost -> IO BPost'
@@ -692,16 +724,18 @@ renderWirePostWith label (Depth d) stored
 
 runCursorGet :: FilePath -> Text -> IO ()
 runCursorGet root name = do
-  requireBus root
-  state <- loadState root
-  posts <- loadPosts (root </> "log.jsonl")
+  root' <- resolveRoot root
+  requireBus root'
+  state <- loadState root'
+  posts <- loadPosts (root' </> "log.jsonl")
   let tip = if null posts then 0 else highestId posts + 1
   TIO.putStrLn (T.pack (show (readCursor tip state name)))
 
 runCursorSet :: FilePath -> Text -> Int -> IO ()
 runCursorSet root name pid = do
-  requireBus root
-  modifyState root (writeCursor name pid)
+  root' <- resolveRoot root
+  requireBus root'
+  modifyState root' (writeCursor name pid)
 
 -- ---------------------------------------------------------------------------
 -- status
@@ -844,6 +878,7 @@ statusEvidence row =
 -- seat rows, and depth 2 adds the pid, retirement, cursor, and last-post evidence.
 runStatus :: FilePath -> Depth -> IO ()
 runStatus root depth = do
-  state <- loadState root
-  snapshot <- readStatus root state
+  root' <- resolveRoot root
+  state <- loadState root'
+  snapshot <- readStatus root' state
   TIO.putStr (renderStatus depth snapshot)
