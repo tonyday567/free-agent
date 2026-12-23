@@ -13,12 +13,12 @@ module FreeAgent.Agent
   )
 where
 
+import Bus.Log (BusPost, OBusPost, deliversTo)
+import Bus.Post (Post (..), replyFrom, stamp)
 import Circuit.Category (K (..))
 import Circuit.Channel (Body, Channel (Channel), Step (..), fuse)
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
-import FreeAgent.Bus (BusPost, OBusPost, deliversTo)
-import Bus.Post (Post (..), replyFrom, stamp)
 
 -- | A body with explicit state and interface.
 type Agent arr s i o = Body (,) (,) s s arr i o

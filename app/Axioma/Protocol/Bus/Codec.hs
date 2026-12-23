@@ -7,14 +7,14 @@ module Axioma.Protocol.Bus.Codec
 where
 
 import Axioma.Run (check)
+import Bus.Log
+import Bus.Post (Post (..), stamp)
 import Circuit.Parser.Json (Json (..), decodeJson, encodeJson)
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
 import Data.Vector qualified as V
-import FreeAgent.Bus
-import Bus.Post (Post (..), stamp)
 
 codecTopic :: IO [Bool]
 codecTopic = traverse (\(name, verdict) -> check name verdict) codecCases

@@ -1,15 +1,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 
--- | The red stop button: stop every live seat under a bus root, cancel its
--- in-flight batch, and leave a marker that blocks relaunch until cleared.
---
--- Pure 'StopPlan'/'StopTransition' transitions own candidates, in-flight ids,
--- cancelled evidence, cursor/transaction advances and retirement. The stop
--- lifecycle is explicit in 'StopState'/'StopPhase'; named 'StopLegs' supply
--- only marker, clock, probe, signal, log/commit, state-update and timeout
--- effects. Production uses 'ioStopLegs' and scripted witnesses substitute legs
--- without rewriting callers.
+-- | The red stop button. The stopped marker and log evidence belong to the
+-- board root; pids and retirement belong to the independent seat-state root.
+-- Board cursor/transaction settlement is saved before seat retirement.
 module FreeAgent.Cli.Stop
   ( StopReport (..),
     stopMarkerPath,
@@ -31,6 +25,8 @@ module FreeAgent.Cli.Stop
     stopEffectiveSeats,
     planStopTransition,
     applyStopTransition,
+    applyBoardStopTransition,
+    applySeatStopTransition,
     stopSignalTargets,
     negatePid,
     stopBegin,
@@ -42,6 +38,16 @@ module FreeAgent.Cli.Stop
   )
 where
 
+import Bus.Log (BPost', BusPost, OBusPost, Stamper, loadLog, stamperPosts)
+import Bus.Post (Post (..), unStamped)
+import Bus.State
+  ( BoardState (..),
+    loadBoardState,
+    modifyBoardState,
+    readCursorAll,
+    writeCursor,
+    writeTransaction,
+  )
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
 import Control.Concurrent (threadDelay)
@@ -54,19 +60,9 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time.Clock (UTCTime, getCurrentTime)
-import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, stamperPosts)
-import FreeAgent.Bus.Log (commitPost, loadLog)
-import FreeAgent.Bus.State
-  ( BusState (..),
-    decodeBusState,
-    defaultBusState,
-    modifyBusState,
-    readCursorAll,
-    writeCursor,
-    writeTransaction,
-  )
+import FreeAgent.Bus.Log (commitPost)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, writeRetirement)
-import Bus.Post (Post (..), unStamped)
+import FreeAgent.SeatState (SeatState (..), defaultSeatState, modifySeatState, readSeatState)
 import System.Directory (doesFileExist, makeAbsolute, removeFile)
 import System.FilePath ((</>))
 import System.IO.Error (isDoesNotExistError, isPermissionError)
@@ -84,16 +80,12 @@ data StopReport = StopReport
 stopMarkerPath :: FilePath -> FilePath
 stopMarkerPath root = root </> "stopped"
 
--- | Pure candidate and probe selection from the unlocked state snapshot.
 data StopPlan = StopPlan
   { stopCandidates :: [Text],
     stopProbeSeats :: [Text]
   }
   deriving (Eq, Show)
 
--- | Pure evidence/cursor/retirement plan. 'stopCancelEvidence' pairs each
--- cancelled seat with the evidence row to append; 'stopNextCursors' only
--- contains seats with a non-empty in-flight batch.
 data StopTransition = StopTransition
   { stopStoppedSeats :: [Text],
     stopInFlights :: Map Text [Int],
@@ -111,11 +103,11 @@ data StopPhase
   | StopStateSaved
   deriving (Eq, Show)
 
--- | Explicit stop lifecycle state threaded by the runner and pure witnesses.
 data StopState = StopState
   { stopPhase :: StopPhase,
     stopTarget :: Maybe Text,
-    stopBusState :: BusState,
+    stopBoardState :: BoardState,
+    stopSeatState :: SeatState,
     stopPlan :: StopPlan,
     stopProbes :: Map Text (Maybe Heartbeat),
     stopTransitionPlan :: Maybe StopTransition,
@@ -126,18 +118,18 @@ data StopState = StopState
 data StopSignal = StopTERM | StopKILL
   deriving (Eq, Show)
 
--- | Named effect legs for stop/heartbeat operations.
 data StopLegs m = StopLegs
   { stopClock :: m UTCTime,
     stopWriteMarker :: FilePath -> Text -> m (Either Text ()),
-    stopReadStateNoLock :: FilePath -> m (Either Text BusState),
-    stopProbe :: BusState -> Text -> m (Maybe Heartbeat),
+    stopReadStateNoLock :: FilePath -> FilePath -> m (Either Text (BoardState, SeatState)),
+    stopProbe :: SeatState -> Text -> m (Maybe Heartbeat),
     stopDelay :: Int -> m (),
     stopSendSignal :: StopSignal -> CPid -> m (),
     stopPidAlive :: CPid -> m Bool,
     stopLoadLog :: FilePath -> m (Stamper UTCTime),
     stopCommit :: FilePath -> Stamper UTCTime -> OBusPost -> m (Stamper UTCTime, BPost'),
-    stopUpdateState :: FilePath -> (BusState -> BusState) -> m (Either Text ()),
+    stopUpdateBoardState :: FilePath -> (BoardState -> BoardState) -> m (Either Text ()),
+    stopUpdateSeatState :: FilePath -> (SeatState -> SeatState) -> m (Either Text ()),
     stopTimeout :: forall a. Int -> m a -> m (Maybe a)
   }
 
@@ -150,7 +142,7 @@ ioStopLegs =
         pure $ case result of
           Left err -> Left ("could not write " <> T.pack path <> ": " <> T.pack (show err))
           Right () -> Right (),
-      stopReadStateNoLock = readStateNoLock,
+      stopReadStateNoLock = readStatesNoLock,
       stopProbe = readHeartbeat,
       stopDelay = threadDelay,
       stopSendSignal = \sig pid -> do
@@ -159,29 +151,26 @@ ioStopLegs =
       stopPidAlive = pidAlive,
       stopLoadLog = loadLog,
       stopCommit = \root state open -> runK (step (commitPost root)) (state, open),
-      stopUpdateState = modifyBusState,
+      stopUpdateBoardState = modifyBoardState,
+      stopUpdateSeatState = modifySeatState,
       stopTimeout = timeout
     }
 
--- ---------------------------------------------------------------------------
--- Pure stop planning and transitions
--- ---------------------------------------------------------------------------
-
-planStop :: Maybe Text -> BusState -> StopPlan
-planStop target bus =
+planStop :: Maybe Text -> SeatState -> StopPlan
+planStop target seats =
   let candidates = case target of
         Just name -> [name]
-        Nothing -> Map.keys (busPids bus)
+        Nothing -> Map.keys (seatPids seats)
       probes =
         [ name
         | name <- candidates,
-          not (readRetirement bus name),
-          Map.member name (busPids bus)
+          not (readRetirement seats name),
+          Map.member name (seatPids seats)
         ]
    in StopPlan candidates probes
 
-stopInFlightIds :: BusState -> [BusPost] -> Text -> [Int]
-stopInFlightIds bus posts name =
+stopInFlightIds :: BoardState -> [BusPost] -> Text -> [Int]
+stopInFlightIds board posts name =
   [ cursor'
   | p <- posts,
     Just cursor' <- [node p],
@@ -190,21 +179,21 @@ stopInFlightIds bus posts name =
     any (`elem` Set.toList subscriptions) (to p)
   ]
   where
-    cursor = readCursorAll bus name
-    subscriptions = Map.findWithDefault (Set.singleton name) name (busAgents bus)
+    cursor = readCursorAll board name
+    subscriptions = Map.findWithDefault (Set.singleton name) name (boardAgents board)
 
-stopEffectiveSeats :: BusState -> StopPlan -> Map Text (Maybe Heartbeat) -> [Text]
-stopEffectiveSeats bus plan probes =
+stopEffectiveSeats :: SeatState -> StopPlan -> Map Text (Maybe Heartbeat) -> [Text]
+stopEffectiveSeats seats plan probes =
   [ name
   | name <- stopCandidates plan,
-    not (readRetirement bus name),
+    not (readRetirement seats name),
     case Map.lookup name probes of
       Just (Just hb) | heartbeatAlive hb == Just True -> True
       _ -> False
   ]
 
-planStopTransition :: BusState -> [Text] -> [BusPost] -> StopTransition
-planStopTransition bus stopped posts =
+planStopTransition :: BoardState -> [Text] -> [BusPost] -> StopTransition
+planStopTransition board stopped posts =
   StopTransition
     { stopStoppedSeats = stopped,
       stopInFlights = inFlights,
@@ -213,7 +202,7 @@ planStopTransition bus stopped posts =
       stopRetireSeats = stopped
     }
   where
-    inFlights = Map.fromList [(name, stopInFlightIds bus posts name) | name <- stopped]
+    inFlights = Map.fromList [(name, stopInFlightIds board posts name) | name <- stopped]
     evidence =
       [ (name, unStamped [name] ["cancelled"] (dedupe ids) "")
       | name <- stopped,
@@ -227,14 +216,19 @@ planStopTransition bus stopped posts =
           not (null ids)
         ]
 
-applyStopTransition :: BusState -> StopTransition -> BusState
-applyStopTransition bus transition = foldr step bus (stopRetireSeats transition)
+applyBoardStopTransition :: StopTransition -> BoardState -> BoardState
+applyBoardStopTransition transition board =
+  foldr settle board (Map.toList (stopNextCursors transition))
   where
-    step name state =
-      writeRetirement name $
-        case Map.lookup name (stopNextCursors transition) of
-          Nothing -> state
-          Just cursor -> writeTransaction name cursor (writeCursor name cursor state)
+    settle (name, cursor) = writeTransaction name cursor . writeCursor name cursor
+
+applySeatStopTransition :: StopTransition -> SeatState -> SeatState
+applySeatStopTransition transition seats =
+  foldr writeRetirement seats (stopRetireSeats transition)
+
+applyStopTransition :: (BoardState, SeatState) -> StopTransition -> (BoardState, SeatState)
+applyStopTransition (board, seats) transition =
+  (applyBoardStopTransition transition board, applySeatStopTransition transition seats)
 
 stopSignalTargets :: CPid -> [CPid]
 stopSignalTargets pid = [negatePid pid, pid]
@@ -242,25 +236,21 @@ stopSignalTargets pid = [negatePid pid, pid]
 negatePid :: CPid -> CPid
 negatePid pid = fromIntegral (negate (fromIntegral pid :: Integer))
 
--- ---------------------------------------------------------------------------
--- Explicit stop lifecycle transitions
--- ---------------------------------------------------------------------------
-
-stopBegin :: Maybe Text -> BusState -> StopState
-stopBegin target bus =
+stopBegin :: Maybe Text -> BoardState -> SeatState -> StopState
+stopBegin target board seats =
   StopState
     { stopPhase = StopSelected,
       stopTarget = target,
-      stopBusState = bus,
-      stopPlan = planStop target bus,
+      stopBoardState = board,
+      stopSeatState = seats,
+      stopPlan = planStop target seats,
       stopProbes = Map.empty,
       stopTransitionPlan = Nothing,
       stopEvidenceIds = []
     }
 
 stopRecordProbes :: Map Text (Maybe Heartbeat) -> StopState -> StopState
-stopRecordProbes probes state =
-  state {stopPhase = StopProbed, stopProbes = probes}
+stopRecordProbes probes state = state {stopPhase = StopProbed, stopProbes = probes}
 
 stopMarkTerminated :: StopState -> StopState
 stopMarkTerminated state = state {stopPhase = StopTerminated}
@@ -269,15 +259,10 @@ stopRecordTransition :: StopTransition -> StopState -> StopState
 stopRecordTransition transition state = state {stopTransitionPlan = Just transition}
 
 stopRecordEvidence :: [Int] -> StopState -> StopState
-stopRecordEvidence ids state =
-  state {stopPhase = StopEvidenceCommitted, stopEvidenceIds = ids}
+stopRecordEvidence ids state = state {stopPhase = StopEvidenceCommitted, stopEvidenceIds = ids}
 
 stopMarkSaved :: StopState -> StopState
 stopMarkSaved state = state {stopPhase = StopStateSaved}
-
--- ---------------------------------------------------------------------------
--- Generic runners over the stop legs
--- ---------------------------------------------------------------------------
 
 stopMarkerText :: UTCTime -> Text
 stopMarkerText now = "stopped at " <> T.pack (show now) <> "\n"
@@ -287,12 +272,12 @@ stopMarkStopWith legs root = do
   now <- stopClock legs
   stopWriteMarker legs (stopMarkerPath root) (stopMarkerText now)
 
-probeStopSeats :: (Monad m) => StopLegs m -> BusState -> [Text] -> m (Map Text (Maybe Heartbeat))
-probeStopSeats legs bus names =
-  Map.fromList <$> traverse (\name -> (,) name <$> stopProbe legs bus name) names
+probeStopSeats :: (Monad m) => StopLegs m -> SeatState -> [Text] -> m (Map Text (Maybe Heartbeat))
+probeStopSeats legs seats names =
+  Map.fromList <$> traverse (\name -> (,) name <$> stopProbe legs seats name) names
 
-terminateSeatWith :: (Monad m) => StopLegs m -> BusState -> Text -> m ()
-terminateSeatWith legs bus name = case Map.lookup name (busPids bus) of
+terminateSeatWith :: (Monad m) => StopLegs m -> SeatState -> Text -> m ()
+terminateSeatWith legs seats name = case Map.lookup name (seatPids seats) of
   Nothing -> pure ()
   Just pid -> do
     signal StopTERM pid
@@ -315,53 +300,54 @@ commitStopEvidence legs root logState ((_, open) : rest) = do
   (final, ids) <- commitStopEvidence legs root next rest
   pure (final, maybe ids (: ids) (node (snd stored)))
 
--- | Write the marker, terminate the selected seats and their process groups
--- (TERM then KILL), publish a cancelled event for each in-flight batch, advance
--- the stopped seats past it, and retire them. The initial state read takes no
--- lock so a stuck state lock cannot block the button.
-stopBus :: FilePath -> Maybe Text -> IO (Either Text StopReport)
-stopBus root mname = do
-  rootAbs <- makeAbsolute root
-  marked <- stopMarkStopWith ioStopLegs rootAbs
+stopBus :: FilePath -> FilePath -> Maybe Text -> IO (Either Text StopReport)
+stopBus boardRoot seatRoot mname = do
+  boardAbs <- makeAbsolute boardRoot
+  seatAbs <- makeAbsolute seatRoot
+  marked <- stopMarkStopWith ioStopLegs boardAbs
   case marked of
     Left why -> pure (Left why)
-    Right () -> stopMarkedBus rootAbs mname
+    Right () -> stopMarkedBus boardAbs seatAbs mname
 
-stopMarkedBus :: FilePath -> Maybe Text -> IO (Either Text StopReport)
-stopMarkedBus rootAbs mname = stopMarkedWith ioStopLegs rootAbs mname
+stopMarkedBus :: FilePath -> FilePath -> Maybe Text -> IO (Either Text StopReport)
+stopMarkedBus boardRoot seatRoot mname = stopMarkedWith ioStopLegs boardRoot seatRoot mname
 
-stopMarkedWith :: (Monad m) => StopLegs m -> FilePath -> Maybe Text -> m (Either Text StopReport)
-stopMarkedWith legs root mname = do
-  busResult <- stopReadStateNoLock legs root
-  case busResult of
+stopMarkedWith :: (Monad m) => StopLegs m -> FilePath -> FilePath -> Maybe Text -> m (Either Text StopReport)
+stopMarkedWith legs boardRoot seatRoot mname = do
+  stateResult <- stopReadStateNoLock legs boardRoot seatRoot
+  case stateResult of
     Left why -> pure (Left why)
-    Right bus -> do
-      let state0 = stopBegin mname bus
-      probes <- probeStopSeats legs bus (stopProbeSeats (stopPlan state0))
+    Right (board, seats) -> do
+      let state0 = stopBegin mname board seats
+      probes <- probeStopSeats legs seats (stopProbeSeats (stopPlan state0))
       let state1 = stopRecordProbes probes state0
-          stopped = stopEffectiveSeats bus (stopPlan state1) probes
-      mapM_ (terminateSeatWith legs bus) stopped
+          stopped = stopEffectiveSeats seats (stopPlan state1) probes
+      mapM_ (terminateSeatWith legs seats) stopped
       let state2 = stopMarkTerminated state1
-      committed <- stopLoadLog legs root
+      committed <- stopLoadLog legs boardRoot
       let posts = map snd (stamperPosts committed)
-          transition = planStopTransition bus stopped posts
+          transition = planStopTransition board stopped posts
           state3 = stopRecordTransition transition state2
-      (_, evidenceIds) <- commitStopEvidence legs root committed (stopCancelEvidence transition)
+      (_, evidenceIds) <- commitStopEvidence legs boardRoot committed (stopCancelEvidence transition)
       let state4 = stopRecordEvidence evidenceIds state3
-      saved <- stopTimeout legs 5_000_000 (stopUpdateState legs root (\current -> applyStopTransition current transition))
-      pure $ case saved of
-        Nothing -> Left "stop: seats killed and marker written, but state update timed out on the state lock"
-        Just (Left why) -> Left ("stop: seats killed and marker written, but state update failed: " <> why)
-        Just (Right ()) ->
-          let state5 = stopMarkSaved state4
-           in Right
-                StopReport
-                  { stoppedSeats = stopStoppedSeats transition,
-                    cancelledPosts = stopEvidenceIds state5,
-                    stopMarker = stopMarkerPath root
-                  }
+      boardSaved <- stopTimeout legs 5_000_000 (stopUpdateBoardState legs boardRoot (applyBoardStopTransition transition))
+      case boardSaved of
+        Nothing -> pure (Left "stop: seats killed and marker written, but board settlement timed out on the state lock")
+        Just (Left why) -> pure (Left ("stop: seats killed and marker written, but board settlement failed: " <> why))
+        Just (Right ()) -> do
+          seatsSaved <- stopTimeout legs 5_000_000 (stopUpdateSeatState legs seatRoot (applySeatStopTransition transition))
+          pure $ case seatsSaved of
+            Nothing -> Left "stop: board settled and seats killed, but seat-state update timed out on the state lock"
+            Just (Left why) -> Left ("stop: board settled and seats killed, but seat-state update failed: " <> why)
+            Just (Right ()) ->
+              let state5 = stopMarkSaved state4
+               in Right
+                    StopReport
+                      { stoppedSeats = stopStoppedSeats transition,
+                        cancelledPosts = stopEvidenceIds state5,
+                        stopMarker = stopMarkerPath boardRoot
+                      }
 
--- | Clear the stop marker. A later explicit launch resumes the bus.
 resumeBus :: FilePath -> IO (Either Text ())
 resumeBus root = do
   rootAbs <- makeAbsolute root
@@ -378,17 +364,16 @@ resumeBus root = do
 dedupe :: [Int] -> [Int]
 dedupe = foldr (\x acc -> if x `elem` acc then acc else x : acc) []
 
-readStateNoLock :: FilePath -> IO (Either Text BusState)
-readStateNoLock root = do
-  let path = root </> "state.json"
-  exists <- doesFileExist path
-  if not exists
-    then pure (Right defaultBusState)
-    else do
-      content <- try @IOException (TIO.readFile path)
-      pure $ case content of
-        Left err -> Left ("could not read " <> T.pack path <> ": " <> T.pack (show err))
-        Right raw -> decodeBusState raw
+readStatesNoLock :: FilePath -> FilePath -> IO (Either Text (BoardState, SeatState))
+readStatesNoLock boardRoot seatRoot = do
+  board <- loadBoardState boardRoot
+  case board of
+    Left why -> pure (Left why)
+    Right boardState -> do
+      seats <- readSeatState seatRoot
+      pure $ case seats of
+        Left why -> Left why
+        Right seatState -> Right (boardState, seatState)
 
 signalCode :: StopSignal -> Signal
 signalCode StopTERM = sigTERM

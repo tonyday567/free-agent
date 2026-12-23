@@ -8,6 +8,9 @@ where
 
 import Axioma.Run (check)
 import Axioma.Test (tempRoot)
+import Bus.Log (BPost', BusPost, OBusPost, Stamper, commitStamper, fromCommitted, loadLog, readLogStrict, stamperPosts)
+import Bus.Post (Post (..), unStamped)
+import Bus.State (BoardState (..), defaultBoardState, loadBoardState, readCursorAll, readTransaction, saveBoardState)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..))
 import Control.Concurrent (threadDelay)
@@ -22,13 +25,11 @@ import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime (..))
 import Data.Time.Calendar (fromGregorian)
 import FreeAgent.Backend (commandBackend)
-import FreeAgent.Bus (BPost', BusPost, OBusPost, Stamper, commitStamper, fromCommitted, stamperPosts)
-import FreeAgent.Bus.Log (commitPost, loadLog, readLogStrict)
-import FreeAgent.Bus.State (BusState (..), acquireSeat, defaultBusState, loadBusState, readCursorAll, readTransaction, releaseSeat, saveBusState)
+import FreeAgent.Bus.Log (commitPost)
 import FreeAgent.Cli.Stop
 import FreeAgent.Protocol.Heartbeat
 import FreeAgent.Protocol.Runtime (AfterTurn (..), RuntimeAgents (..), RuntimeError (..), Seat (..), runSeat)
-import Bus.Post (Post (..), unStamped)
+import FreeAgent.SeatState (SeatState (..), acquireSeat, defaultSeatState, loadSeatState, releaseSeat, saveSeatState)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.Posix.Signals (nullSignal, signalProcess)
@@ -69,10 +70,16 @@ stopTestPosts =
     Post ["active"] ["active"] (Just 2) [] "self"
   ]
 
-stopTestBus :: BusState
-stopTestBus =
-  defaultBusState
-    { busPids =
+stopTestBoard :: BoardState
+stopTestBoard =
+  defaultBoardState
+    { boardCursors = Map.fromList [("active", 0), ("dead", 0), ("idle", 0), ("retired", 0), ("zombie", 0)]
+    }
+
+stopTestSeats :: SeatState
+stopTestSeats =
+  defaultSeatState
+    { seatPids =
         Map.fromList
           [ ("active", 1001 :: CPid),
             ("dead", 1004 :: CPid),
@@ -80,8 +87,7 @@ stopTestBus =
             ("retired", 1003 :: CPid),
             ("zombie", 1005 :: CPid)
           ],
-      busCursors = Map.fromList [("active", 0), ("dead", 0), ("idle", 0), ("retired", 0), ("zombie", 0)],
-      busRetirements = Set.singleton "retired"
+      seatRetirements = Set.singleton "retired"
     }
 
 stopTestHeartbeats :: Map Text (Maybe Heartbeat)
@@ -95,7 +101,8 @@ stopTestHeartbeats =
     ]
 
 data StopTestWorld = StopTestWorld
-  { swBus :: BusState,
+  { swBus :: BoardState,
+    swSeats :: SeatState,
     swMarkerText :: Maybe Text,
     swMarkerFail :: Maybe Text,
     swHeartbeats :: Map Text (Maybe Heartbeat),
@@ -107,7 +114,8 @@ data StopTestWorld = StopTestWorld
     swDelays :: [Int],
     swTimeout :: Bool,
     swUpdateFail :: Maybe Text,
-    swUpdatedBus :: Maybe BusState
+    swUpdatedBus :: Maybe BoardState,
+    swUpdatedSeats :: Maybe SeatState
   }
 
 stopTestLegs :: StopLegs (Script StopTestWorld)
@@ -118,8 +126,9 @@ stopTestLegs =
         case swMarkerFail w of
           Just err -> (Left err, w {swOps = ("markerFail:" <> path) : swOps w})
           Nothing -> (Right (), w {swMarkerText = Just content, swOps = ("marker:" <> path) : swOps w}),
-      stopReadStateNoLock = \_root -> Script $ \w -> (Right (swBus w), w {swOps = "readStateNoLock" : swOps w}),
-      stopProbe = \_bus name ->
+      stopReadStateNoLock = \_boardRoot _seatRoot -> Script $ \w ->
+        (Right (swBus w, swSeats w), w {swOps = "readStateNoLock" : swOps w}),
+      stopProbe = \_seats name ->
         Script $ \w ->
           (Map.findWithDefault Nothing name (swHeartbeats w), w {swOps = ("probe:" <> T.unpack name) : swOps w}),
       stopDelay = \micros ->
@@ -148,16 +157,28 @@ stopTestLegs =
                 }
             )
           Left _ -> ((st, (fixedStopClock, Post [] [] (Just 0) [] "invalid")), w),
-      stopUpdateState = \_root transition -> Script $ \w ->
+      stopUpdateBoardState = \_root transition -> Script $ \w ->
         case swUpdateFail w of
-          Just err -> (Left err, w {swOps = "updateFail" : swOps w})
+          Just err -> (Left err, w {swOps = "updateBoardFail" : swOps w})
           Nothing ->
             let next = transition (swBus w)
              in ( Right (),
                   w
                     { swBus = next,
                       swUpdatedBus = Just next,
-                      swOps = "updateState" : swOps w
+                      swOps = "updateBoardState" : swOps w
+                    }
+                ),
+      stopUpdateSeatState = \_root transition -> Script $ \w ->
+        case swUpdateFail w of
+          Just err -> (Left err, w {swOps = "updateSeatFail" : swOps w})
+          Nothing ->
+            let next = transition (swSeats w)
+             in ( Right (),
+                  w
+                    { swSeats = next,
+                      swUpdatedSeats = Just next,
+                      swOps = "updateSeatState" : swOps w
                     }
                 ),
       stopTimeout = \_micros action -> Script $ \w ->
@@ -168,11 +189,11 @@ stopTestLegs =
              in (Just a, w')
     }
 
-stopPlanWitness :: (BusState -> StopPlan -> Map Text (Maybe Heartbeat) -> [Text]) -> Bool
+stopPlanWitness :: (SeatState -> StopPlan -> Map Text (Maybe Heartbeat) -> [Text]) -> Bool
 stopPlanWitness effective =
-  let plan = planStop Nothing stopTestBus
-      targeted = planStop (Just "active") stopTestBus
-      stopped = effective stopTestBus plan stopTestHeartbeats
+  let plan = planStop Nothing stopTestSeats
+      targeted = planStop (Just "active") stopTestSeats
+      stopped = effective stopTestSeats plan stopTestHeartbeats
    in stopCandidates plan == ["active", "dead", "idle", "retired", "zombie"]
         && stopProbeSeats plan == ["active", "dead", "idle", "zombie"]
         && stopCandidates targeted == ["active"]
@@ -180,7 +201,7 @@ stopPlanWitness effective =
         && stopped == ["active", "idle"]
         && "retired" `notElem` stopped
 
-mutantRetireLiveSeat :: BusState -> StopPlan -> Map Text (Maybe Heartbeat) -> [Text]
+mutantRetireLiveSeat :: SeatState -> StopPlan -> Map Text (Maybe Heartbeat) -> [Text]
 mutantRetireLiveSeat _ plan probes =
   [ name
   | name <- stopCandidates plan,
@@ -189,10 +210,10 @@ mutantRetireLiveSeat _ plan probes =
       _ -> False
   ]
 
-stopTransitionWitness :: (BusState -> [Text] -> [BusPost] -> StopTransition) -> Bool
+stopTransitionWitness :: (BoardState -> [Text] -> [BusPost] -> StopTransition) -> Bool
 stopTransitionWitness planTransition =
   let stopped = ["active", "idle"]
-      transition = planTransition stopTestBus stopped stopTestPosts
+      transition = planTransition stopTestBoard stopped stopTestPosts
       advanced = Map.keysSet (stopNextCursors transition)
       evidenced = Set.fromList (map fst (stopCancelEvidence transition))
    in stopStoppedSeats transition == stopped
@@ -202,27 +223,27 @@ stopTransitionWitness planTransition =
         && stopRetireSeats transition == stopped
         && advanced == evidenced
 
-mutantMissInFlight :: BusState -> [Text] -> [BusPost] -> StopTransition
+mutantMissInFlight :: BoardState -> [Text] -> [BusPost] -> StopTransition
 mutantMissInFlight bus stopped _posts = planStopTransition bus stopped []
 
-mutantAdvanceCursorWithoutEvidence :: BusState -> [Text] -> [BusPost] -> StopTransition
+mutantAdvanceCursorWithoutEvidence :: BoardState -> [Text] -> [BusPost] -> StopTransition
 mutantAdvanceCursorWithoutEvidence bus stopped posts =
   let transition = planStopTransition bus stopped posts
    in transition {stopCancelEvidence = []}
 
-stopApplyWitness :: (BusState -> StopTransition -> BusState) -> Bool
+stopApplyWitness :: ((BoardState, SeatState) -> StopTransition -> (BoardState, SeatState)) -> Bool
 stopApplyWitness apply =
-  let transition = planStopTransition stopTestBus ["active", "idle"] stopTestPosts
-      bus = apply stopTestBus transition
-   in readCursorAll bus "active" == 1
-        && readTransaction bus "active" == Just 1
-        && readCursorAll bus "idle" == 0
-        && readTransaction bus "idle" == Nothing
-        && Set.member "active" (busRetirements bus)
-        && Set.member "idle" (busRetirements bus)
-        && Set.member "retired" (busRetirements bus)
-        && not (Set.member "dead" (busRetirements bus))
-        && Map.lookup "active" (busPids bus) == Just 1001
+  let transition = planStopTransition stopTestBoard ["active", "idle"] stopTestPosts
+      (board, seats) = apply (stopTestBoard, stopTestSeats) transition
+   in readCursorAll board "active" == 1
+        && readTransaction board "active" == Just 1
+        && readCursorAll board "idle" == 0
+        && readTransaction board "idle" == Nothing
+        && Set.member "active" (seatRetirements seats)
+        && Set.member "idle" (seatRetirements seats)
+        && Set.member "retired" (seatRetirements seats)
+        && not (Set.member "dead" (seatRetirements seats))
+        && Map.lookup "active" (seatPids seats) == Just 1001
 
 stopSignalWitness :: (CPid -> [CPid]) -> Bool
 stopSignalWitness targets =
@@ -237,11 +258,11 @@ mutantWrongProcessGroup pid = [pid]
 
 stopLifecycleWitness :: Bool
 stopLifecycleWitness =
-  let state0 = stopBegin Nothing stopTestBus
+  let state0 = stopBegin Nothing stopTestBoard stopTestSeats
       state1 = stopRecordProbes stopTestHeartbeats state0
-      stopped = stopEffectiveSeats stopTestBus (stopPlan state1) (stopProbes state1)
+      stopped = stopEffectiveSeats stopTestSeats (stopPlan state1) (stopProbes state1)
       state2 = stopMarkTerminated state1
-      transition = planStopTransition stopTestBus stopped stopTestPosts
+      transition = planStopTransition stopTestBoard stopped stopTestPosts
       state3 = stopRecordTransition transition state2
       state4 = stopRecordEvidence [3] state3
       state5 = stopMarkSaved state4
@@ -260,7 +281,8 @@ stopScriptedWitness =
     Right stamper ->
       let world =
             StopTestWorld
-              { swBus = stopTestBus,
+              { swBus = stopTestBoard,
+                swSeats = stopTestSeats,
                 swMarkerText = Nothing,
                 swMarkerFail = Nothing,
                 swHeartbeats = stopTestHeartbeats,
@@ -272,9 +294,10 @@ stopScriptedWitness =
                 swDelays = [],
                 swTimeout = False,
                 swUpdateFail = Nothing,
-                swUpdatedBus = Nothing
+                swUpdatedBus = Nothing,
+                swUpdatedSeats = Nothing
               }
-          (result, final) = runScript (stopMarkedWith stopTestLegs "/script-stop" Nothing) world
+          (result, final) = runScript (stopMarkedWith stopTestLegs "/script-stop" "/script-seats" Nothing) world
           ops = reverse (swOps final)
           signals = reverse (swSignals final)
           expectedSignals =
@@ -298,17 +321,17 @@ stopScriptedWitness =
                 && cancelledPosts report == [3]
                 && stopMarker report == stopMarkerPath "/script-stop"
             Left _ -> False
-          stateOk = case swUpdatedBus final of
-            Nothing -> False
-            Just bus ->
-              readCursorAll bus "active" == 1
-                && readTransaction bus "active" == Just 1
-                && readCursorAll bus "idle" == 0
-                && readTransaction bus "idle" == Nothing
-                && Set.member "active" (busRetirements bus)
-                && Set.member "idle" (busRetirements bus)
-                && not (Set.member "dead" (busRetirements bus))
-                && not (Set.member "zombie" (busRetirements bus))
+          stateOk = case (swUpdatedBus final, swUpdatedSeats final) of
+            (Just board, Just seats) ->
+              readCursorAll board "active" == 1
+                && readTransaction board "active" == Just 1
+                && readCursorAll board "idle" == 0
+                && readTransaction board "idle" == Nothing
+                && Set.member "active" (seatRetirements seats)
+                && Set.member "idle" (seatRetirements seats)
+                && not (Set.member "dead" (seatRetirements seats))
+                && not (Set.member "zombie" (seatRetirements seats))
+            _ -> False
        in reportOk
             && evidenceOk
             && stateOk
@@ -318,7 +341,7 @@ stopScriptedWitness =
             && "probe:active" `elem` ops
             && "probe:dead" `elem` ops
             && "loadLog" `elem` ops
-            && "updateState" `elem` ops
+            && take 2 (dropWhile (/= "updateBoardState") ops) == ["updateBoardState", "updateSeatState"]
             && not (swTimeout final)
 
 stopScriptedTimeoutWitness :: Bool
@@ -328,7 +351,8 @@ stopScriptedTimeoutWitness =
     Right stamper ->
       let world =
             StopTestWorld
-              { swBus = stopTestBus,
+              { swBus = stopTestBoard,
+                swSeats = stopTestSeats,
                 swMarkerText = Nothing,
                 swMarkerFail = Nothing,
                 swHeartbeats = stopTestHeartbeats,
@@ -340,13 +364,15 @@ stopScriptedTimeoutWitness =
                 swDelays = [],
                 swTimeout = True,
                 swUpdateFail = Nothing,
-                swUpdatedBus = Nothing
+                swUpdatedBus = Nothing,
+                swUpdatedSeats = Nothing
               }
-          (result, final) = runScript (stopMarkedWith stopTestLegs "/script-stop" Nothing) world
+          (result, final) = runScript (stopMarkedWith stopTestLegs "/script-stop" "/script-seats" Nothing) world
        in case result of
             Left why ->
-              why == "stop: seats killed and marker written, but state update timed out on the state lock"
+              why == "stop: seats killed and marker written, but board settlement timed out on the state lock"
                 && swUpdatedBus final == Nothing
+                && swUpdatedSeats final == Nothing
                 && "timeout" `elem` swOps final
             Right _ -> False
 
@@ -357,7 +383,8 @@ stopScriptedMarkerWitness =
     Right stamper ->
       let baseWorld =
             StopTestWorld
-              { swBus = stopTestBus,
+              { swBus = stopTestBoard,
+                swSeats = stopTestSeats,
                 swMarkerText = Nothing,
                 swMarkerFail = Nothing,
                 swHeartbeats = stopTestHeartbeats,
@@ -369,7 +396,8 @@ stopScriptedMarkerWitness =
                 swDelays = [],
                 swTimeout = False,
                 swUpdateFail = Nothing,
-                swUpdatedBus = Nothing
+                swUpdatedBus = Nothing,
+                swUpdatedSeats = Nothing
               }
           (okResult, okWorld) = runScript (stopMarkStopWith stopTestLegs "/script-stop") baseWorld
           failWorld = baseWorld {swMarkerFail = Just "disk full"}
@@ -390,11 +418,14 @@ stopTopic = do
   TIO.writeFile sessionFile "session-1\n"
   TIO.writeFile cardFile "card\n"
   (handle, pid, childPid) <- spawnSleeping (root </> "pid") (root </> "childpid")
-  let bus = recordPid "seat" pid defaultBusState {busCursors = Map.singleton "seat" 0}
-  _ <- saveBusState root bus
-  stopped <- stopBus root Nothing
+  let board = defaultBoardState {boardCursors = Map.singleton "seat" 0}
+      seats = recordPid "seat" pid defaultSeatState
+  _ <- saveBoardState root board
+  _ <- saveSeatState root seats
+  stopped <- stopBus root root Nothing
   _ <- timeout 2_000_000 (waitForProcess handle)
-  stoppedAt <- loadBusState root
+  stoppedBoard <- loadBoardState root
+  stoppedSeatsState <- loadSeatState root
   stored <- readLogStrict (root </> "log.jsonl")
   alive <- pidAlive pid
   childAlive <- pidAlive childPid
@@ -411,12 +442,12 @@ stopTopic = do
           stoppedSeats report == ["seat"]
             && length (cancelledPosts report) == 1
         Left _ -> False
-      stateOk = case stoppedAt of
-        Right state ->
+      stateOk = case (stoppedBoard, stoppedSeatsState) of
+        (Right state, Right seatState) ->
           readCursorAll state "seat" >= 1
             && readTransaction state "seat" == Just (readCursorAll state "seat")
-            && Set.member "seat" (busRetirements state)
-        Left _ -> False
+            && Set.member "seat" (seatRetirements seatState)
+        _ -> False
       evidenceOk = case cancelled of
         [p] -> from p == ["seat"] && edge p == maybe [] pure (node input)
         _ -> False
@@ -434,7 +465,7 @@ stopTopic = do
         && length (stamperPosts committed) == 1
 
   let blockedBackend = commandBackend "/bin/sh" ["-c", "printf invoked > '" <> root </> "invoked'"]
-  blocked <- timeout 5_000_000 (runSeat (runtimeAgents root) (Right bus) (Seat "seat" ["seat"] root) blockedBackend unitPromptAgent)
+  blocked <- timeout 5_000_000 (runSeat (runtimeAgents root) (Right (board, seats)) (Seat "seat" ["seat"] root root) blockedBackend unitPromptAgent)
   invoked <- doesFileExist (root </> "invoked")
   markerBlockCheck <-
     check "the stop marker blocks seat startup before any backend invocation" $
@@ -449,7 +480,7 @@ stopTopic = do
   committedAfter <- loadLog root
   _ <- commitOne root committedAfter (unStamped ["probe"] ["other"] [] "peer backlog")
   let restartBackend = commandBackend "/bin/sh" ["-c", "printf invoked > '" <> root </> "restart-invoked'"]
-  restarted <- timeout 800_000 (runSeat (runtimeAgents root) stoppedAt (Seat "seat" ["seat"] root) restartBackend unitPromptAgent)
+  restarted <- timeout 800_000 (runSeat (runtimeAgents root) ((,) <$> stoppedBoard <*> stoppedSeatsState) (Seat "seat" ["seat"] root root) restartBackend unitPromptAgent)
   restartInvoked <- doesFileExist (root </> "restart-invoked")
   restartCheck <-
     check "restart after stop does not replay peer-only backlog into a model turn" $
@@ -459,12 +490,12 @@ stopTopic = do
   liveRoot <- tempRoot "free-agent-single-live-seat"
   TIO.writeFile (liveRoot </> "log.jsonl") ""
   (liveHandle, livePid, _liveChild) <- spawnSleeping (liveRoot </> "pid") (liveRoot </> "childpid")
-  let liveState = recordPid "seat" livePid defaultBusState
-  _ <- saveBusState liveRoot liveState
+  let liveState = recordPid "seat" livePid defaultSeatState
+  _ <- saveSeatState liveRoot liveState
   let liveBackend = commandBackend "/bin/sh" ["-c", "printf invoked > '" <> liveRoot </> "invoked'"]
-  liveRefused <- timeout 5_000_000 (runSeat (runtimeAgents liveRoot) (Right liveState) (Seat "seat" ["seat"] liveRoot) liveBackend unitPromptAgent)
+  liveRefused <- timeout 5_000_000 (runSeat (runtimeAgents liveRoot) (Right (defaultBoardState, liveState)) (Seat "seat" ["seat"] liveRoot liveRoot) liveBackend unitPromptAgent)
   liveInvoked <- doesFileExist (liveRoot </> "invoked")
-  liveStateAfter <- loadBusState liveRoot
+  liveStateAfter <- loadSeatState liveRoot
   singleLiveCheck <-
     check "a second start with a live pid refuses without invoking the backend or writing state" $
       case liveRefused of
@@ -477,7 +508,7 @@ stopTopic = do
 
   raceRoot <- tempRoot "free-agent-seat-acquisition-race"
   raceResults <- forConcurrently [1, 2] $ \candidatePid ->
-    acquireSeat raceRoot defaultBusState "seat" candidatePid (const (pure True))
+    acquireSeat raceRoot defaultSeatState "seat" candidatePid (const (pure True))
   acquisitionRaceCheck <-
     check "simultaneous seat acquisition has exactly one winner" $
       length [() | Right (Right _) <- raceResults] == 1
@@ -486,13 +517,13 @@ stopTopic = do
 
   let pidA = 4242 :: CPid
       pidB = 4243 :: CPid
-      acquiredState = recordPid "seat" pidA defaultBusState
+      acquiredState = recordPid "seat" pidA defaultSeatState
   releaseChecks <-
     sequence
       [ check "releaseSeat removes the caller's own recorded pid" $
-          Map.lookup "seat" (busPids (releaseSeat "seat" pidA acquiredState)) == Nothing,
+          Map.lookup "seat" (seatPids (releaseSeat "seat" pidA acquiredState)) == Nothing,
         check "releaseSeat leaves a pid re-acquired by another process alone" $
-          Map.lookup "seat" (busPids (releaseSeat "seat" pidB acquiredState)) == Just pidA
+          Map.lookup "seat" (seatPids (releaseSeat "seat" pidB acquiredState)) == Just pidA
       ]
 
   settledRoot <- tempRoot "free-agent-stop-settled"
@@ -500,15 +531,17 @@ stopTopic = do
   settledLog <- loadLog settledRoot
   _ <- commitOne settledRoot settledLog (unStamped ["probe"] ["seat"] [] "question")
   (settledHandle, settledPid, _) <- spawnSleeping (settledRoot </> "pid") (settledRoot </> "childpid")
-  let settledState =
-        (recordPid "seat" settledPid defaultBusState)
-          { busCursors = Map.singleton "seat" 1,
-            busTransactions = Map.singleton "seat" 1
+  let settledBoard =
+        defaultBoardState
+          { boardCursors = Map.singleton "seat" 1,
+            boardTransactions = Map.singleton "seat" 1
           }
-  _ <- saveBusState settledRoot settledState
-  settledStop <- stopBus settledRoot Nothing
+      settledSeats = recordPid "seat" settledPid defaultSeatState
+  _ <- saveBoardState settledRoot settledBoard
+  _ <- saveSeatState settledRoot settledSeats
+  settledStop <- stopBus settledRoot settledRoot Nothing
   _ <- timeout 2_000_000 (waitForProcess settledHandle)
-  settledAfter <- loadBusState settledRoot
+  settledAfter <- loadBoardState settledRoot
   settledStored <- readLogStrict (settledRoot </> "log.jsonl")
   settledCheck <-
     check "stop with no in-flight batch leaves cursor, transaction and log untouched" $
@@ -524,9 +557,9 @@ stopTopic = do
   retiredRoot <- tempRoot "free-agent-stop-retired"
   TIO.writeFile (retiredRoot </> "log.jsonl") ""
   (retiredHandle, retiredPid, _) <- spawnSleeping (retiredRoot </> "pid") (retiredRoot </> "childpid")
-  let retiredState = writeRetirement "seat" (recordPid "seat" retiredPid defaultBusState)
-  _ <- saveBusState retiredRoot retiredState
-  retiredStop <- stopBus retiredRoot Nothing
+  let retiredState = writeRetirement "seat" (recordPid "seat" retiredPid defaultSeatState)
+  _ <- saveSeatState retiredRoot retiredState
+  retiredStop <- stopBus retiredRoot retiredRoot Nothing
   retiredAlive <- pidAlive retiredPid
   retiredCheck <-
     check "stop leaves a retired seat's live PID untouched" $
@@ -587,7 +620,7 @@ commitOne root state open = runK (step (commitPost root)) (state, open)
 runtimeAgents :: FilePath -> RuntimeAgents
 runtimeAgents root =
   RuntimeAgents
-    { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> saveBusState root bus)),
+    { runtimeCheckpoint = Step (K (\((), bus) -> ((),) <$> saveBoardState root bus)),
       runtimeReport =
         Channel
           (K (\((), _) -> pure ()))

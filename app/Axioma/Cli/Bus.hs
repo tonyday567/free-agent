@@ -8,26 +8,28 @@ where
 
 import Axioma.Run (check)
 import Axioma.Test (tempRoot)
+import Bus.Cli (BusCommand (..), Depth (..), Since (..), WatchSpec (..), applyEdgeFlag, busParser, checkEdgeId, newBusRefusal, runBusCommand)
+import Bus.Log (BPost', OBusPost, Stamper, decodeRow, deliversTo, encodeRow, loadLog, readFileStrict, readLogStrict)
+import Bus.Post (Post (..), stamp, unStamped)
+import Bus.State (BoardState (..), defaultBoardState, loadBoardState, readCursorAll, saveBoardState, writeCursor)
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
 import Control.Concurrent (forkIO, killThread, newEmptyMVar, takeMVar, threadDelay, tryPutMVar)
 import Control.Exception (SomeException, bracket, displayException, try)
 import Data.ByteString qualified as BS
 import Data.Either (isLeft)
-import Data.Maybe (listToMaybe, mapMaybe)
+import Data.Maybe (isJust, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, parseTimeM)
-import FreeAgent.Bus (BPost', OBusPost, Stamper, decodeRow, deliversTo, encodeRow)
-import FreeAgent.Bus.Log (commitPost, commitPosts, loadLog, readFileStrict, readLogStrict)
-import FreeAgent.Bus.State (BusState (..), defaultBusState, loadBusState, readCursorAll, saveBusState, writeCursor)
-import FreeAgent.Cli.Bus (BusCommand (..), Depth (..), SeatCircle (..), Since (..), WatchSpec (..), applyEdgeFlag, busForward, busParser, checkEdgeId, newBusRefusal, runBusCommand, runStatus, seatCircle, threadComponents)
+import FreeAgent.Bus.Log (commitPost, commitPosts)
+import FreeAgent.Cli.Bus (SeatCircle (..), busForward, runStatus, seatCircle, threadComponents)
 import FreeAgent.Protocol.Heartbeat (Heartbeat (..), readHeartbeat, readRetirement, recordPid, writeRetirement)
+import FreeAgent.SeatState (defaultSeatState, loadSeatState, saveSeatState)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, info, renderFailure)
-import Bus.Post (Post (..), stamp, unStamped)
 import System.Directory (doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hClose, hFlush, hSetEncoding, openFile, stdout, utf8, withFile)
@@ -88,7 +90,7 @@ cliBusTopic = do
                   && post p == "post 0 names this bus"
               _ -> False,
           check "newBusRefusal accepts an empty log" (newBusRefusal 0 == Nothing),
-          check "newBusRefusal refuses a root that already has rows" (newBusRefusal 1 /= Nothing)
+          check "newBusRefusal refuses a root that already has rows" (isJust (newBusRefusal 1))
         ]
       )
 
@@ -124,29 +126,33 @@ cliBusTopic = do
           ]
         )
     pid <- getProcessID
-    let baseState =
+    let boardState =
           writeCursor "busy" 3
             . writeCursor "unknown" 0
-            . writeRetirement "retired"
+            $ defaultBoardState
+        baseSeatState =
+          writeRetirement "retired"
             . recordPid "busy" pid
             . recordPid "idle" pid
-            $ defaultBusState
+            $ defaultSeatState
     (_, _, _, ph) <- createProcess (proc "sleep" ["0.01"])
     mpid <- getPid ph
     _ <- waitForProcess ph
     pidChecks <- case mpid of
       Nothing -> (: []) <$> check "status oracle acquired a child pid" False
       Just _ -> pure []
-    let state = maybe baseState (\deadPid -> recordPid "crashed" deadPid baseState) mpid
-    saved <- saveBusState root state
+    let seatState = maybe baseSeatState (\deadPid -> recordPid "crashed" deadPid baseSeatState) mpid
+    savedBoard <- saveBoardState root boardState
+    savedSeats <- saveSeatState root seatState
     before <- readFileStrict (root </> "log.jsonl")
-    let cursorBefore = readCursorAll state "busy"
+    let cursorBefore = readCursorAll boardState "busy"
     plain <- captureStatus root (Depth 1)
     census <- captureStatus root (Depth 0)
     detailed <- captureStatus root (Depth 2)
     after <- readFileStrict (root </> "log.jsonl")
-    loadedAfter <- loadBusState root
-    let cursorAfter = readCursorAll state "busy"
+    loadedBoardAfter <- loadBoardState root
+    loadedSeatsAfter <- loadSeatState root
+    let cursorAfter = readCursorAll boardState "busy"
     let header = "🟣 2 🔴 1 ⚫ 1 ⚪ 3 | last [#3]"
     snapshotChecks <-
       sequence
@@ -176,11 +182,15 @@ cliBusTopic = do
               && any ("    log: " `T.isPrefixOf`) (T.lines detailed)
               && not (any ("    hb: " `T.isPrefixOf`) (T.lines detailed)),
           check "status reads leave the log untouched" $ before == after,
-          check "status reloads state without changing it" $
-            saved == Right () && loadedAfter == Right state && cursorBefore == cursorAfter
+          check "status reloads both states without changing them" $
+            savedBoard == Right ()
+              && savedSeats == Right ()
+              && loadedBoardAfter == Right boardState
+              && loadedSeatsAfter == Right seatState
+              && cursorBefore == cursorAfter
         ]
-    let retired = readRetirement state "retired"
-    retiredHeartbeat <- readHeartbeat state "retired"
+    let retired = readRetirement seatState "retired"
+    retiredHeartbeat <- readHeartbeat seatState "retired"
     retiredCheck <-
       check "status leaves independent retirement evidence untouched and invents no pid" $
         retired && retiredHeartbeat == Nothing
@@ -279,12 +289,12 @@ cliBusTopic = do
     deliveryCheck <-
       check "post delivers to its audience and not to its sender" $
         deliversTo replyPost ["ops"] && not (deliversTo replyPost ["seat"])
-    state <- loadBusState root
+    state <- loadBoardState root
     namesCheck <-
       check "post registers addresses without inventing agents" $
         case state of
           Left _ -> False
-          Right current -> busNames current == Set.fromList ["ops", "seat"] && busAgents current == mempty
+          Right current -> boardNames current == Set.fromList ["ops", "seat"] && boardAgents current == mempty
     present <- checkEdgeId root 0
     missing <- checkEdgeId root 99
     validationCheck <-
@@ -430,8 +440,8 @@ watchReadOnlyWitness = do
   initial <- loadLog root
   (h1, _) <- commitOne root initial (unStamped ["deep"] ["hermes-tui"] [] "old deep match")
   (h2, _) <- commitOne root h1 (unStamped ["other"] ["hermes-tui"] [] "old other match")
-  let seeded = writeCursor "spectator" 7 defaultBusState
-  saved <- saveBusState root seeded
+  let seeded = writeCursor "spectator" 7 defaultBoardState
+  saved <- saveBoardState root seeded
   beforeBytes <- BS.readFile (root </> "state.json")
   let spec = WatchSpec [] ["hermes-tui"] ["deep"] True Nothing
       out = root </> "watch.out"
@@ -451,7 +461,7 @@ watchReadOnlyWitness = do
       finalOut <- watchLines out
       pure (afterFirst, quiet, finalOut, n5)
   afterBytes <- BS.readFile (root </> "state.json")
-  afterState <- loadBusState root
+  afterState <- loadBoardState root
   stored <- readLogStrict (root </> "log.jsonl")
   let newMatches = [s | s <- stored, post (snd s) `elem` ["new deep match", "second deep match"]]
       (afterFirst, quiet, finalOut, _) = mid
@@ -536,14 +546,14 @@ watchMalformedWitness = do
   TIO.writeFile
     (root </> "log.jsonl")
     "{\"id\":0,\"ts\":\"BROKEN\",\"from\":[\"a\"],\"to\":[\"b\"],\"edge\":[],\"post\":\"x\"}\n"
-  let seeded = writeCursor "spectator" 3 defaultBusState
-  saved <- saveBusState root seeded
+  let seeded = writeCursor "spectator" 3 defaultBoardState
+  saved <- saveBoardState root seeded
   beforeBytes <- BS.readFile (root </> "state.json")
   let spec = WatchSpec [] ["b"] [] True Nothing
   (_, outcome, content) <-
     captureWatch root (WatchCommand root spec) (threadDelay 200_000)
   afterBytes <- BS.readFile (root </> "state.json")
-  check <-
+  malformedCheck <-
     check "a malformed log makes read-only watch fail loudly without output or state writes" $
       saved == Right ()
         && ( case outcome of
@@ -553,7 +563,7 @@ watchMalformedWitness = do
         && T.null (T.strip content)
         && beforeBytes == afterBytes
   removePathForcibly root
-  pure [check]
+  pure [malformedCheck]
 
 watchLegacyWitness :: IO [Bool]
 watchLegacyWitness = do
@@ -566,10 +576,10 @@ watchLegacyWitness = do
     captureWatch root (WatchCommand root spec) $ do
       let awaitRegistered 0 = pure ()
           awaitRegistered n = do
-            loaded <- loadBusState root
+            loaded <- loadBoardState root
             case loaded of
               Right st
-                | Set.fromList ["listener", "topic"] `Set.isSubsetOf` busNames st -> pure ()
+                | Set.fromList ["listener", "topic"] `Set.isSubsetOf` boardNames st -> pure ()
               _ -> threadDelay 10_000 >> awaitRegistered (n - 1)
       awaitRegistered (500 :: Int)
       threadDelay 300_000
@@ -578,10 +588,10 @@ watchLegacyWitness = do
       _ <- pollWatchLines out (\ls -> length ls >= 1)
       threadDelay 100_000
       pure ()
-  afterState <- loadBusState root
+  afterState <- loadBoardState root
   stored <- readLogStrict (root </> "log.jsonl")
   let registeredNames = case afterState of
-        Right st -> Just (busNames st)
+        Right st -> Just (boardNames st)
         Left _ -> Nothing
   checks <-
     sequence

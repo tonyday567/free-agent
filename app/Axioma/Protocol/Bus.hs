@@ -10,6 +10,9 @@ where
 import Axioma.Protocol.Bus.Codec (codecTopic)
 import Axioma.Run (check)
 import Axioma.Test (tempRoot)
+import Bus.Log
+import Bus.Post (Post (..), unStamped)
+import Bus.State
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
@@ -27,10 +30,21 @@ import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime (..))
 import Data.Time.Calendar (fromGregorian)
 import Data.Word (Word64)
-import FreeAgent.Bus
-import FreeAgent.Bus.Log
-import FreeAgent.Bus.State
-import Bus.Post (Post (..), unStamped)
+import FreeAgent.Bus.Log (commitPost, commitPosts)
+import FreeAgent.SeatState
+  ( RefreshPolicy (..),
+    SeatAcquireDecision (..),
+    SeatState (..),
+    acquireSeat,
+    clearRefreshOverride,
+    defaultSeatState,
+    loadSeatState,
+    readRefreshPolicy,
+    saveSeatState,
+    seatAcquireDecision,
+    writeRefreshOverride,
+    writeRefreshPolicy,
+  )
 import System.Directory (removePathForcibly)
 import System.FileLock (SharedExclusive (..))
 import System.FilePath ((</>))
@@ -348,7 +362,7 @@ stateScriptedTimeoutWitness =
       (result, final) = runScript (acquireStateLockLegs stateTestLegs root Exclusive) world
    in case result of
         Left lockPath ->
-          lockPath == busStatePath root <> ".lock"
+          lockPath == boardStatePath root <> ".lock"
             && length (stwDelays final) == stateLockMaxAttempts
             && all (== stateLockRetryMicros) (stwDelays final)
             && length (filter (== "busy") (stwOps final)) == stateLockMaxAttempts
@@ -360,48 +374,46 @@ kernelPolicy = RefreshPolicy 50_000 400_000 (Just "pre") (Just "post")
 kernelSeatPolicy :: RefreshPolicy
 kernelSeatPolicy = kernelPolicy {policyTokens = 60_000}
 
-kernelBaseState :: BusState
-kernelBaseState = writeRefreshPolicy (Just kernelPolicy) defaultBusState
+kernelBaseState :: BoardState
+kernelBaseState = defaultBoardState
 
-kernelLocalSeat :: Text -> Int -> BusState
+kernelLocalSeat :: Text -> Int -> BoardState
 kernelLocalSeat name cursor =
   registerAgent name (Set.singleton (name <> "-topic")) $
-    writeRefreshOverride name (Just kernelSeatPolicy) $
-      writeTransaction name (fromIntegral (cursor + 100)) $
-        writeCursor name (fromIntegral cursor) kernelBaseState
+    writeTransaction name (fromIntegral (cursor + 100)) $
+      writeCursor name (fromIntegral cursor) kernelBaseState
 
-mergeCheckpointWitness :: (Text -> BusState -> BusState -> BusState) -> Bool
+mergeCheckpointWitness :: (Text -> BoardState -> BoardState -> BoardState) -> Bool
 mergeCheckpointWitness merge =
   let other =
-        ( registerAgent "other" (Set.singleton "other-topic") $
-            writeRefreshOverride "other" (Just kernelSeatPolicy) $
-              writeTransaction "other" 70 $
-                writeCursor "other" 40 kernelBaseState
-        )
-          { busNames = Set.insert "other" (busNames kernelBaseState),
-            busPids = Map.insert "other" 4242 (busPids kernelBaseState),
-            busRetirements = Set.insert "other" (busRetirements kernelBaseState)
-          }
+        registerAgent "other" (Set.singleton "other-topic") $
+          writeTransaction "other" 70 $
+            writeCursor "other" 40 kernelBaseState
       local = kernelLocalSeat "seat" 9
       merged = merge "seat" local other
       cleared = merge "seat" (registerAgent "seat" (Set.singleton "seat-topic") kernelBaseState) merged
-   in busRefreshDefault merged == Just kernelPolicy
-        && busNames merged == Set.union (busNames other) (busNames local)
+   in boardNames merged == Set.union (boardNames other) (boardNames local)
         && readCursorAll merged "other" == 40
         && readCursorAll merged "seat" == 9
-        && Map.lookup "other" (busPids merged) == Just 4242
-        && Map.lookup "other" (busAgents merged) == Just (Set.singleton "other-topic")
-        && Map.lookup "seat" (busAgents merged) == Just (Set.singleton "seat-topic")
-        && Set.member "other" (busRetirements merged)
-        && readRefreshPolicy "seat" merged == Just kernelSeatPolicy
+        && Map.lookup "other" (boardAgents merged) == Just (Set.singleton "other-topic")
+        && Map.lookup "seat" (boardAgents merged) == Just (Set.singleton "seat-topic")
         && readCursorAll cleared "seat" == 0
         && readCursorAll cleared "other" == 40
+
+seatPolicyWitness :: Bool
+seatPolicyWitness =
+  let base = writeRefreshPolicy (Just kernelPolicy) defaultSeatState
+      local = writeRefreshOverride "seat" (Just kernelSeatPolicy) base
+      cleared = clearRefreshOverride "seat" local
+   in seatRefreshDefault local == Just kernelPolicy
+        && readRefreshPolicy "seat" local == Just kernelSeatPolicy
+        && readRefreshPolicy "other" local == Just kernelPolicy
         && readRefreshPolicy "seat" cleared == Just kernelPolicy
 
-mutantMergeClobbers :: Text -> BusState -> BusState -> BusState
+mutantMergeClobbers :: Text -> BoardState -> BoardState -> BoardState
 mutantMergeClobbers _ local _current = local
 
-rmwTraceWitness :: (BusState -> [(Text, BusState)] -> BusState) -> Bool
+rmwTraceWitness :: (BoardState -> [(Text, BoardState)] -> BoardState) -> Bool
 rmwTraceWitness run =
   let final = run kernelBaseState [("a", kernelLocalSeat "a" 11), ("b", kernelLocalSeat "b" 22)]
    in readCursorAll final "a" == 11
@@ -409,19 +421,19 @@ rmwTraceWitness run =
         && readTransaction final "a" == Just 111
         && readTransaction final "b" == Just 122
 
-lockedRmwTrace :: BusState -> [(Text, BusState)] -> BusState
+lockedRmwTrace :: BoardState -> [(Text, BoardState)] -> BoardState
 lockedRmwTrace = foldl (\current (name, local) -> mergeCheckpoint name local current)
 
-mutantLocklessRmw :: BusState -> [(Text, BusState)] -> BusState
+mutantLocklessRmw :: BoardState -> [(Text, BoardState)] -> BoardState
 mutantLocklessRmw base = foldl (\_ (name, local) -> mergeCheckpoint name local base) base
 
 stateScriptedUpdateWitness ::
-  (StateLegs (Script StateTestWorld) String -> FilePath -> (BusState -> BusState) -> Script StateTestWorld (Either StateKernelError BusState)) ->
+  (StateLegs (Script StateTestWorld) String -> FilePath -> (BoardState -> BoardState) -> Script StateTestWorld (Either StateKernelError BoardState)) ->
   Bool
 stateScriptedUpdateWitness update =
   let root = "/script-state-rmw"
-      path = busStatePath root
-      initialText = encodeBusState kernelBaseState <> "\n"
+      path = boardStatePath root
+      initialText = encodeBoardState kernelBaseState <> "\n"
       world = StateTestWorld (Map.singleton path initialText) [] Nothing [] [] []
       action = do
         first <- update stateTestLegs root (mergeCheckpoint "a" (kernelLocalSeat "a" 11))
@@ -443,7 +455,7 @@ stateScriptedUpdateWitness update =
             && readTransaction s2 "b" == Just 122
             && stwViolations final == []
             && stwLocked final == Nothing
-            && decodeBusState (Map.findWithDefault "" path (stwFiles final)) == Right s2
+            && decodeBoardState (Map.findWithDefault "" path (stwFiles final)) == Right s2
             && length (filter (== "read") (stwOps final)) == 2
             && length (filter (== "write") (stwOps final)) == 2
         Nothing -> False
@@ -452,24 +464,24 @@ mutantLocklessUpdate ::
   (Monad m) =>
   StateLegs m h ->
   FilePath ->
-  (BusState -> BusState) ->
-  m (Either StateKernelError BusState)
+  (BoardState -> BoardState) ->
+  m (Either StateKernelError BoardState)
 mutantLocklessUpdate legs root transition = do
-  loaded <- readBusStateWith legs root
+  loaded <- readBoardStateWith legs root
   case loaded of
     Left why -> pure (Left (StateUpdateFailed why))
     Right current -> do
       let next = transition current
-      writeBusStateWith legs root next
+      writeBoardStateWith legs root next
       pure (Right next)
 
-acquireDecisionWitness :: (Text -> CPid -> Maybe Bool -> BusState -> SeatAcquireDecision) -> Bool
+acquireDecisionWitness :: (Text -> CPid -> Maybe Bool -> SeatState -> SeatAcquireDecision) -> Bool
 acquireDecisionWitness decide =
   let holder = 4242 :: CPid
       self = 99 :: CPid
-      state = defaultBusState {busPids = Map.singleton "live" holder}
+      state = defaultSeatState {seatPids = Map.singleton "live" holder}
       installsAs name expected decision = case decision of
-        SeatInstall next -> Map.lookup name (busPids next) == Just expected
+        SeatInstall next -> Map.lookup name (seatPids next) == Just expected
         SeatBlocked _ -> False
    in decide "live" self (Just True) state == SeatBlocked holder
         && installsAs "live" self (decide "live" self (Just False) state)
@@ -477,9 +489,9 @@ acquireDecisionWitness decide =
         && installsAs "free" self (decide "free" self (Just True) state)
         && installsAs "live" holder (decide "live" holder (Just True) state)
 
-mutantAcquireOverwritesLive :: Text -> CPid -> Maybe Bool -> BusState -> SeatAcquireDecision
+mutantAcquireOverwritesLive :: Text -> CPid -> Maybe Bool -> SeatState -> SeatAcquireDecision
 mutantAcquireOverwritesLive name self _probe state =
-  SeatInstall state {busPids = Map.insert name self (busPids state)}
+  SeatInstall state {seatPids = Map.insert name self (seatPids state)}
 
 logLockLifecycleWitness :: Bool
 logLockLifecycleWitness =
@@ -690,34 +702,35 @@ busTopic = do
         check "state lock channel is a visible Nothing -> Just -> Nothing lifecycle" stateLockLifecycleWitness,
         check "scripted state lock contention exposes the handle and releases after the action" stateScriptedLockWitness,
         check "scripted state lock timeout exhausts 20k retries and stops without action" stateScriptedTimeoutWitness,
-        check "checkpoint merge preserves other seats, global policy, names and own-row clearing" (mergeCheckpointWitness mergeCheckpoint),
+        check "checkpoint merge preserves other seats, names and own-row clearing" (mergeCheckpointWitness mergeCheckpoint),
         check "named mutation: merge clobbering other seats fails the checkpoint merge witness" (mergeCheckpointWitness mergeCheckpoint && not (mergeCheckpointWitness mutantMergeClobbers)),
-        check "locked sequential RMW preserves both seats' rows and global policy" (rmwTraceWitness lockedRmwTrace),
+        check "seat refresh policy and overrides remain independent of board checkpoints" seatPolicyWitness,
+        check "locked sequential RMW preserves both seats' board rows" (rmwTraceWitness lockedRmwTrace),
         check "named mutation: lockless stale-snapshot RMW clobbers the first seat" (rmwTraceWitness lockedRmwTrace && not (rmwTraceWitness mutantLocklessRmw)),
-        check "scripted update holds the state lock for read-modify-write and round-trips the snapshot" (stateScriptedUpdateWitness updateBusStateWith),
-        check "named mutation: lockless state RMW fails the locked read/write witness" (stateScriptedUpdateWitness updateBusStateWith && not (stateScriptedUpdateWitness mutantLocklessUpdate)),
+        check "scripted update holds the state lock for read-modify-write and round-trips the snapshot" (stateScriptedUpdateWitness updateBoardStateWith),
+        check "named mutation: lockless state RMW fails the locked read/write witness" (stateScriptedUpdateWitness updateBoardStateWith && not (stateScriptedUpdateWitness mutantLocklessUpdate)),
         check "acquire decision blocks a live recorded PID and installs on dead/absent/self" (acquireDecisionWitness seatAcquireDecision),
         check "named mutation: acquire overwriting a live PID fails the acquisition witness" (acquireDecisionWitness seatAcquireDecision && not (acquireDecisionWitness mutantAcquireOverwritesLive))
       ]
   putStrLn "bus storage kernel acquireSeat IO predicate"
   acquireRoot <- tempRoot "free-agent-bus-kernel-acquire"
-  _ <- saveBusState acquireRoot (defaultBusState {busPids = Map.singleton "seat" 4242})
+  _ <- saveSeatState acquireRoot (defaultSeatState {seatPids = Map.singleton "seat" 4242})
   aliveCalls <- newIORef (0 :: Int)
   let aliveTrue pid = modifyIORef' aliveCalls (+ 1) >> pure (pid == 4242)
       aliveFalse _ = modifyIORef' aliveCalls (+ 1) >> pure False
-  blockedResult <- acquireSeat acquireRoot defaultBusState "seat" 99 aliveTrue
+  blockedResult <- acquireSeat acquireRoot defaultSeatState "seat" 99 aliveTrue
   callsAfterBlocked <- readIORef aliveCalls
-  heldState <- loadBusState acquireRoot
-  recoveredResult <- acquireSeat acquireRoot defaultBusState "seat" 99 aliveFalse
+  heldState <- loadSeatState acquireRoot
+  recoveredResult <- acquireSeat acquireRoot defaultSeatState "seat" 99 aliveFalse
   callsAfterRecovered <- readIORef aliveCalls
   let blockedOk = case blockedResult of
         Right (Left pid) -> pid == 4242
         _ -> False
       heldOk = case heldState of
-        Right state -> Map.lookup "seat" (busPids state) == Just 4242
+        Right state -> Map.lookup "seat" (seatPids state) == Just 4242
         _ -> False
       recoveredOk = case recoveredResult of
-        Right (Right state) -> Map.lookup "seat" (busPids state) == Just 99
+        Right (Right state) -> Map.lookup "seat" (seatPids state) == Just 99
         _ -> False
   blockedCheck <- check "acquireSeat calls the IO alive predicate on a live PID and leaves it recorded" (blockedOk && callsAfterBlocked == 1 && heldOk)
   recoveredCheck <- check "acquireSeat replaces a dead PID when the IO alive predicate returns False" (recoveredOk && callsAfterRecovered == 2)

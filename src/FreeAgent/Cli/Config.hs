@@ -23,6 +23,9 @@ module FreeAgent.Cli.Config
     parseAcpConfig,
     rootOpt,
     busRootOpt,
+    resolveBusRoot,
+    resolveSeatRoot,
+    resolveSeatRoots,
     namesOpt,
     sessionOpt,
     modelOpt,
@@ -31,9 +34,11 @@ module FreeAgent.Cli.Config
   )
 where
 
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Options.Applicative
+import System.Environment (lookupEnv)
 
 -- ---------------------------------------------------------------------------
 -- Backend sum type
@@ -145,7 +150,7 @@ data AcpCliConfig = AcpCliConfig
 defaultLlmConfig :: LlmConfig
 defaultLlmConfig =
   LlmConfig
-    { lcRoot = "bus/",
+    { lcRoot = defaultRootSentinel,
       lcNames = [],
       lcModel = Nothing,
       lcBaseUrl = "https://api.deepseek.com/v1",
@@ -156,14 +161,19 @@ defaultLlmConfig =
 -- Common option parsers
 -- ---------------------------------------------------------------------------
 
+-- | Internal parser default, distinct from every explicit --root value.
+-- The help text still displays the historical bus/ default.
+defaultRootSentinel :: FilePath
+defaultRootSentinel = "__FREE_AGENT_DEFAULT_BUS_ROOT__"
+
 rootOpt :: Parser FilePath
 rootOpt =
   strOption
     ( long "root"
         <> short 'r'
         <> metavar "ROOT"
-        <> value "bus/"
-        <> showDefault
+        <> value defaultRootSentinel
+        <> showDefaultWith (const "bus/")
         <> help "Bus root directory containing log.jsonl"
     )
 
@@ -180,6 +190,30 @@ busRootOpt =
         <> value "."
         <> help "Bus root directory (default: current directory, walking up to the nearest log.jsonl)"
     )
+
+-- | Resolve a seat's board root. An explicit non-default @--root@ wins;
+-- otherwise BUS_PATH precedes the one-generation FREE_AGENT_BUS_ROOT alias.
+resolveBusRoot :: FilePath -> IO FilePath
+resolveBusRoot root
+  | root /= defaultRootSentinel = pure root
+  | otherwise = do
+      busPath <- lookupEnv "BUS_PATH"
+      case busPath of
+        Just path -> pure path
+        Nothing -> do
+          legacy <- lookupEnv "FREE_AGENT_BUS_ROOT"
+          pure (fromMaybe "bus/" legacy)
+
+-- | FREE_AGENT_PATH is independent of the board root and defaults to the
+-- already-resolved board root for one compatibility generation.
+resolveSeatRoot :: FilePath -> IO FilePath
+resolveSeatRoot boardRoot = fromMaybe boardRoot <$> lookupEnv "FREE_AGENT_PATH"
+
+resolveSeatRoots :: FilePath -> IO (FilePath, FilePath)
+resolveSeatRoots root = do
+  boardRoot <- resolveBusRoot root
+  seatRoot <- resolveSeatRoot boardRoot
+  pure (boardRoot, seatRoot)
 
 namesOpt :: Parser [Text]
 namesOpt =

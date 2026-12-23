@@ -7,13 +7,14 @@ module Axioma.Agent
 where
 
 import Axioma.Run (check)
+import Bus.Log (BusPost)
 import Bus.Post (Post (..), replyAll, stamp, unStamped)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (Channel))
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import FreeAgent.Agent (PostAgent, circuitAgent, meeting, runPosts, tape)
-import FreeAgent.Bus (BusPost)
 
 agentTopic :: IO [Bool]
 agentTopic = do
@@ -41,7 +42,7 @@ agentTopic = do
     let seed = stamp 0 (unStamped ["human"] ["loop"] [] "start") :: BusPost
         agent = tape $ \case
           [] -> []
-          p : _ -> [unStamped ["loop"] ["loop"] [maybe 0 id (node p)] "again"]
+          p : _ -> [unStamped ["loop"] ["loop"] [fromMaybe 0 (node p)] "again"]
         stream = meeting [("loop", agent)] [seed]
     check "a non-quiescent meeting streams before termination" $
       map node (take 4 stream) == map Just [0, 1, 2, 3]

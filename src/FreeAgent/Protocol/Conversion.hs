@@ -20,6 +20,8 @@ module FreeAgent.Protocol.Conversion
   )
 where
 
+import Bus.Log (BPost, BusPost, OBusPost)
+import Bus.Post (Post (..), unStamped)
 import Circuit.Channel (Channel (..))
 import Data.List (nub)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -27,8 +29,6 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import FreeAgent.Backend (BackendEvent (..), BackendOutcome (..), BackendOutput (..), OutputChannel (..))
-import FreeAgent.Bus (BPost, BusPost, OBusPost)
-import Bus.Post (Post (..), unStamped)
 
 -- | Postal prompt encoding and total backend-event conversion.
 type BusConversion =

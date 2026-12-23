@@ -22,6 +22,9 @@ module FreeAgent.Protocol.Refresh
   )
 where
 
+import Bus.Log (OBusPost)
+import Bus.Post (unStamped)
+import Bus.State (BoardState, readCursorAll)
 import Circuit.Category (K (..))
 import Circuit.Channel (Step (..))
 import Data.Text (Text)
@@ -29,9 +32,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Data.Time (UTCTime, defaultTimeLocale, formatTime)
 import FreeAgent.Agent (Agent, runAgent)
-import FreeAgent.Bus (OBusPost)
-import FreeAgent.Bus.State (BusState, RefreshPolicy (..), readCursorAll)
-import Bus.Post (unStamped)
+import FreeAgent.SeatState (RefreshPolicy (..))
 import System.Directory (renameFile)
 
 data RefreshRequest = RefreshRequest
@@ -128,7 +129,7 @@ ioRefreshLegs =
 
 -- | Canonical accepted-refresh archive transition. Only the archive effect
 -- path is effectful; timestamp, cursor facts and archive content are pure.
-preserveForRefreshWith :: (Monad m) => RefreshLegs m -> BusState -> Text -> FilePath -> RefreshRequest -> m Text
+preserveForRefreshWith :: (Monad m) => RefreshLegs m -> BoardState -> Text -> FilePath -> RefreshRequest -> m Text
 preserveForRefreshWith legs bus name sessionFile request = do
   sid <- T.strip <$> refreshReadSessionFile legs sessionFile
   let cursor = readCursorAll bus name
@@ -148,7 +149,7 @@ preserveForRefreshWith legs bus name sessionFile request = do
 -- | Archive the current session after the protocol has accepted a request.
 -- The archive facts are returned for the supervising protocol's addressed
 -- handoff post. The same bus state continues into the fresh session.
-preserveForRefresh :: BusState -> Text -> FilePath -> RefreshRequest -> IO Text
+preserveForRefresh :: BoardState -> Text -> FilePath -> RefreshRequest -> IO Text
 preserveForRefresh = preserveForRefreshWith ioRefreshLegs
 
 -- | Working groove (soft) and allowed ceiling for refresh policies.

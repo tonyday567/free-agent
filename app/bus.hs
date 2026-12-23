@@ -9,8 +9,8 @@
 -- a bare @bus status@ in or below a board directory needs no flags.
 module Main (main) where
 
+import Bus.Cli (BusCommand, busParser, runBusCommand)
 import Data.Version (showVersion)
-import FreeAgent.Cli.Bus (BusCommand, busParser, runBusCommand)
 import Options.Applicative
 import Paths_free_agent (version)
 import System.IO (hSetEncoding, stderr, stdout, utf8)

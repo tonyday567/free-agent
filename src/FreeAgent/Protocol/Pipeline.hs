@@ -20,21 +20,21 @@ module FreeAgent.Protocol.Pipeline
   )
 where
 
+import Bus.Log (BPost, OBusPost, Stamper, StamperError, commitStamper)
+import Bus.Post (Post (..))
+import Bus.State (BoardState, readCursorAll, writeCursor, writeTransaction)
 import Circuit.Category (K (..))
 import Circuit.Channel (Channel (..), Step (..), emit, fuse)
 import Control.Monad (foldM)
 import Data.Text (Text)
 import Data.Text qualified as T
 import FreeAgent.Backend (BackendAgent, BackendOutcome (..), BackendSession (..), FailureKind, SendError)
-import FreeAgent.Bus (BPost, OBusPost, Stamper, StamperError, commitStamper)
-import FreeAgent.Bus.State (BusState, readCursorAll, writeCursor, writeTransaction)
 import FreeAgent.Protocol.Conversion (attemptStarted, busConversion, derivedReplies)
-import Bus.Post (Post (..))
 
 -- | Storage, durable bus state, and the backend session used to interpret them.
 data Pipeline log session = Pipeline
   { pipelineLog :: log,
-    pipelineBus :: BusState,
+    pipelineBus :: BoardState,
     pipelineSession :: session
   }
   deriving (Eq, Show)
@@ -50,7 +50,7 @@ data Batch meta = Batch
 data BatchSelection meta = SkipBatch Int | DeliverBatch (Batch meta)
   deriving (Eq, Show)
 
-selectBatch :: Text -> Step (,) (,) BusState BusState (->) [BPost meta] (BatchSelection meta)
+selectBatch :: Text -> Step (,) (,) BoardState BoardState (->) [BPost meta] (BatchSelection meta)
 selectBatch agentName = Step $ \(bus, ordinary) ->
   let lastPost = snd (last ordinary)
       deliverable = filter (notElem agentName . from . snd) ordinary
@@ -199,7 +199,7 @@ turnChannelFor mode agents = Channel (K start) (K emitTurn)
 
 -- | Every observed outcome settles the batch's cursor and transaction. There
 -- is no retained claim or manual reconciliation state.
-settleBatch :: Text -> Int -> BusState -> BusState
+settleBatch :: Text -> Int -> BoardState -> BoardState
 settleBatch agentName cursor =
   writeTransaction agentName cursor
     . writeCursor agentName cursor
