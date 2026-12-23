@@ -37,20 +37,22 @@ where
 
 import Circuit.Parser.Json (Json (..), decodeJson)
 import Control.Applicative ((<|>))
+import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (IOException, try)
+import Data.ByteString qualified as BS
 import Data.Kind (Type)
 import Data.List (find, isSuffixOf, sort)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Scientific (toBoundedInteger)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding (encodeUtf8)
-import Data.Text.IO qualified as TIO
+import Data.Text.Encoding (encodeUtf8, decodeUtf8With)
+import Data.Text.Encoding.Error (lenientDecode)
 import Data.Vector qualified as V
 import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import System.Process (proc, readCreateProcessWithExitCode, readProcessWithExitCode)
+import System.Process (proc, createProcess, CreateProcess (..), StdStream (CreatePipe, NoStream), waitForProcess)
 import Text.Printf (printf)
 
 -- | One meter sample: the session identity carried by the source plus the
@@ -317,7 +319,7 @@ ioUsageLegs =
 
 readSessionFileIO :: Text -> FilePath -> IO (Either Text Text)
 readSessionFileIO label path = do
-  result <- try (TIO.readFile path) :: IO (Either IOException Text)
+  result <- try (readFileUtf8 path) :: IO (Either IOException Text)
   pure $
     case result of
       Left err -> Left ("Could not read " <> label <> " file " <> T.pack path <> ": " <> T.pack (show err))
@@ -353,30 +355,60 @@ listDshLogsIO dshHome session = do
 readDshLogIO :: FilePath -> IO (Either Text Text)
 readDshLogIO path
   | ".zstd" `isSuffixOf` path = do
-      result <- try @IOException (readProcessWithExitCode "zstd" ["-dc", path] "")
+      result <- readProcessText (proc "zstd" ["-dc", path])
       pure $ case result of
         Left err -> Left ("Could not decompress DSH session log " <> T.pack path <> ": " <> T.pack (show err))
         Right (ExitFailure code, out, err) ->
-          Left ("zstd exited " <> T.pack (show code) <> " for " <> T.pack path <> ": " <> T.takeEnd 200 (T.pack (out <> err)))
-        Right (ExitSuccess, out, _) -> Right (T.pack out)
+          Left ("zstd exited " <> T.pack (show code) <> " for " <> T.pack path <> ": " <> T.takeEnd 200 (out <> err))
+        Right (ExitSuccess, out, _) -> Right out
   | otherwise = do
-      result <- try @IOException (TIO.readFile path)
-      pure $ either (\err -> Left ("Could not read DSH session log " <> T.pack path <> ": " <> T.pack (show err))) Right result
+      result <- try @IOException (readFileUtf8 path)
+      pure $ case result of
+        Left err -> Left ("Could not read DSH session log " <> T.pack path <> ": " <> T.pack (show err))
+        Right text -> Right text
+
+-- | Run a child and decode both pipes as UTF-8, whatever the process locale is.
+--
+-- The locale-aware readers (@readCreateProcessWithExitCode@ and friends) decode
+-- a child's output with the process's encoding. On a build box started from a
+-- shell without a UTF-8 locale that is ASCII, so a Hermes session export — JSONL
+-- full of prose — fails to decode on its first non-ASCII byte and the meter
+-- reports "refresh usage unavailable" instead of a token count. Decode the bytes
+-- here and the seat's locale stops mattering. Both pipes are drained
+-- concurrently so a child that fills its error buffer cannot deadlock us.
+-- | Read a whole file as UTF-8, whatever the process locale is. The same reason
+-- as 'readProcessText': these files carry prose, and a locale-aware read on an
+-- ASCII box turns a valid row into a decode error.
+readFileUtf8 :: FilePath -> IO Text
+readFileUtf8 path = decodeUtf8With lenientDecode <$> BS.readFile path
+
+readProcessText :: CreateProcess -> IO (Either IOException (ExitCode, Text, Text))
+readProcessText cp = try @IOException $ do
+  (_, mout, merr, ph) <-
+    createProcess cp {std_in = NoStream, std_out = CreatePipe, std_err = CreatePipe}
+  let drain mh = maybe (pure BS.empty) BS.hGetContents mh
+  errVar <- newEmptyMVar
+  _ <- forkIO $ do
+    e <- try @IOException (drain merr)
+    putMVar errVar (either (const BS.empty) id e)
+  out <- drain mout
+  err <- takeMVar errVar
+  code <- waitForProcess ph
+  pure (code, decodeUtf8With lenientDecode out, decodeUtf8With lenientDecode err)
 
 runHermesExportIO :: Text -> IO (Either Text Text)
 runHermesExportIO session = do
   result <-
-    try (readCreateProcessWithExitCode (proc "hermes" ["sessions", "export", "--session-id", T.unpack session, "--format", "jsonl", "-"]) "") ::
-      IO (Either IOException (ExitCode, String, String))
+    readProcessText (proc "hermes" ["sessions", "export", "--session-id", T.unpack session, "--format", "jsonl", "-"])
   pure $ case result of
     Left err -> Left ("Could not run Hermes session export: " <> T.pack (show err))
     Right (ExitFailure code, out, err) ->
-      Left ("Hermes session export exited " <> T.pack (show code) <> ": " <> T.takeEnd 200 (T.pack (out <> err)))
-    Right (ExitSuccess, out, _) -> Right (T.pack out)
+      Left ("Hermes session export exited " <> T.pack (show code) <> ": " <> T.takeEnd 200 (out <> err))
+    Right (ExitSuccess, out, _) -> Right out
 
 readUsageReportIO :: FilePath -> IO (Either Text Text)
 readUsageReportIO path = do
-  result <- try (TIO.readFile path) :: IO (Either IOException Text)
+  result <- try (readFileUtf8 path) :: IO (Either IOException Text)
   pure $ case result of
     Left err -> Left ("Could not read Hermes usage file " <> T.pack path <> ": " <> T.pack (show err))
     Right raw -> Right raw
