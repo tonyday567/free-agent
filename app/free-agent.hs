@@ -1,18 +1,21 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Unified free-agent CLI.
+-- | The @free-agent@ CLI: agent-instantiated seats.
 --
 -- Default command runs a Hermes-backed bus seat:
 --
 --   free-agent --root ROOT --name NAME
 --
--- Other forms:
+-- Other seat forms:
 --
 --   free-agent --backend kimi --root ROOT --name NAME
 --   free-agent llm --root ROOT --name NAME
 --   free-agent cmd --root ROOT --name NAME --cmd CMD [ARG...]
---   free-agent bus [SUBCOMMAND]
---   free-agent status [ROOT]
+--   free-agent refresh --root ROOT --name NAME
+--   free-agent stop --root ROOT
+--
+-- The board (log) verbs live in the @bus@ executable; @free-agent bus …@ is a
+-- one-generation forwarding alias to it.
 module Main (main) where
 
 import Circuit.Category (K (..))
@@ -30,7 +33,7 @@ import FreeAgent.Backend.Gateway (GatewayConfig (..), defaultGatewayConfig)
 import FreeAgent.Backend.Usage (readDshSessionUsage, readHermesUsage, readUsageIdentity, renderUsageIdentity)
 import FreeAgent.Bus (BusPost, OBusPost)
 import FreeAgent.Bus.State (checkpointBusState, loadBusState)
-import FreeAgent.Cli.Bus (BusCommand, Depth (..), busParser, depthOpt, runBusCommand, runStatus)
+import FreeAgent.Cli.Bus (busForward)
 import FreeAgent.Cli.Config
   ( AcpCliConfig (..),
     BackendConfig (..),
@@ -69,11 +72,12 @@ import FreeAgent.Protocol.Runtime
 import Options.Applicative
 import Paths_free_agent (version)
 import System.Directory (createDirectoryIfMissing, getHomeDirectory, makeAbsolute)
-import System.Environment (lookupEnv)
-import System.Exit (exitFailure)
+import System.Environment (getArgs, lookupEnv)
+import System.Exit (exitFailure, exitWith)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (hSetEncoding, stderr, stdout, utf8)
 import System.Posix.Process (createProcessGroupFor)
+import System.Process (createProcess, proc, waitForProcess)
 
 -- ---------------------------------------------------------------------------
 -- Top-level command type
@@ -81,11 +85,10 @@ import System.Posix.Process (createProcessGroupFor)
 
 data Command
   = AgentCmd BackendConfig
-  | BusCmd BusCommand
-  | StatusCmd FilePath Depth
   | UsageCmd HermesUsageSource
   | RefreshCmd HermesConfig
   | StopCmd FilePath (Maybe Text) Bool
+  | BusForwardCmd
   deriving (Show)
 
 data HermesUsageSource
@@ -149,13 +152,12 @@ defaultAgentParser =
 commandParser :: Parser Command
 commandParser =
   subparser
-    ( command "bus" (info (BusCmd <$> busParser <**> helper) (progDesc "Bus subcommands"))
+    ( command "bus" (info (pure BusForwardCmd <**> helper) (progDesc "Forward to the bus executable (deprecated alias)"))
         <> command "llm" (info (AgentCmd . BackendLlm <$> parseLlmConfig <**> helper) (progDesc "Direct API seat"))
         <> command "cmd" (info (AgentCmd . BackendCommand <$> parseCommandConfig <**> helper) (progDesc "External-command seat"))
         <> command "dsh" (info (AgentCmd . BackendDsh <$> parseDshConfig <**> helper) (progDesc "DSH seat"))
         <> command "dsh-acp" (info (AgentCmd . BackendDshAcp <$> parseDshAcpConfig <**> helper) (progDesc "Persistent DSH ACP seat"))
         <> command "acp" (info (AgentCmd . BackendAcp <$> parseAcpConfig <**> helper) (progDesc "ACP seat (persistent repl)"))
-        <> command "status" (info (StatusCmd <$> rootOpt <*> depthOpt (Depth 1) <**> helper) (progDesc "Unified bus seat census"))
         <> command
           "usage"
           ( info
@@ -219,8 +221,8 @@ opts =
   info
     ((commandParser <**> helper) <**> versionOption)
     ( fullDesc
-        <> progDesc "Unified free-agent CLI"
-        <> header "free-agent - bus, seats, and status"
+        <> progDesc "Agent-instantiated seats: run, refresh, stop, and usage"
+        <> header "free-agent - the seat runtime (bus verbs live in `bus`)"
         <> footer "Post content is plain text: recipients are the --to names, ancestry is --edge."
     )
 
@@ -244,38 +246,52 @@ main = do
   -- is UTF-8, so the handles say so regardless of what the shell inherited.
   hSetEncoding stdout utf8
   hSetEncoding stderr utf8
-  cmd <- execParser opts
-  case cmd of
-    AgentCmd backend -> seatMain (runBackend backend)
-    BusCmd busCmd -> runBusCommand busCmd
-    StatusCmd root depth -> runStatus root depth
-    UsageCmd source -> case source of
-      HermesSessionFile sessionFile ->
-        readHermesUsage sessionFile >>= \case
-          Left err -> TIO.putStrLn ("🔴 " <> err) >> exitFailure
-          Right (sid, tokens) -> TIO.putStrLn ("🟢 session=" <> sid <> " prompt_tokens=" <> T.pack (show tokens))
-      HermesUsageFile usageFile ->
-        readUsageIdentity usageFile >>= \case
-          Left err -> TIO.putStrLn ("🔴 " <> err) >> exitFailure
-          Right identity -> TIO.putStr (renderUsageIdentity identity)
-    RefreshCmd cfg -> seatMain (runHermesRefresh cfg)
-    StopCmd root mname resumeFlag
-      | resumeFlag -> do
-          result <- resumeBus root
-          case result of
-            Left err -> TIO.hPutStrLn stderr ("🔴 " <> err) >> exitFailure
-            Right () -> TIO.putStrLn ("🟢 " <> T.pack root <> " resumed")
-      | otherwise -> do
-          result <- stopBus root mname
-          case result of
-            Left err -> TIO.hPutStrLn stderr ("🔴 " <> err) >> exitFailure
-            Right report -> do
-              TIO.putStrLn $
-                "🔴 stopped "
-                  <> T.intercalate "," (stoppedSeats report)
-                  <> "; marker "
-                  <> T.pack (stopMarker report)
-                  <> (if null (cancelledPosts report) then "" else "; cancelled posts " <> T.intercalate "," (map (T.pack . show) (cancelledPosts report)))
+  argv <- getArgs
+  case busForward argv of
+    Just rest -> forwardToBus rest
+    Nothing -> execParser opts >>= dispatch
+
+-- | The one-generation deprecation alias: @free-agent bus …@ runs the
+-- standalone @bus@ executable instead, with one deprecation line on stderr
+-- and the caller's stdio, environment and working directory inherited.
+forwardToBus :: [String] -> IO a
+forwardToBus rest = do
+  TIO.hPutStrLn stderr "⚠ free-agent bus is deprecated — forwarding to the bus executable (one generation)"
+  (_, _, _, ph) <- createProcess (proc "bus" rest)
+  code <- waitForProcess ph
+  exitWith code
+
+dispatch :: Command -> IO ()
+dispatch = \case
+  AgentCmd backend -> seatMain (runBackend backend)
+  BusForwardCmd -> forwardToBus [] -- unreachable: the alias is intercepted in main
+  UsageCmd source -> case source of
+    HermesSessionFile sessionFile ->
+      readHermesUsage sessionFile >>= \case
+        Left err -> TIO.putStrLn ("🔴 " <> err) >> exitFailure
+        Right (sid, tokens) -> TIO.putStrLn ("🟢 session=" <> sid <> " prompt_tokens=" <> T.pack (show tokens))
+    HermesUsageFile usageFile ->
+      readUsageIdentity usageFile >>= \case
+        Left err -> TIO.putStrLn ("🔴 " <> err) >> exitFailure
+        Right identity -> TIO.putStr (renderUsageIdentity identity)
+  RefreshCmd cfg -> seatMain (runHermesRefresh cfg)
+  StopCmd root mname resumeFlag
+    | resumeFlag -> do
+        result <- resumeBus root
+        case result of
+          Left err -> TIO.hPutStrLn stderr ("🔴 " <> err) >> exitFailure
+          Right () -> TIO.putStrLn ("🟢 " <> T.pack root <> " resumed")
+    | otherwise -> do
+        result <- stopBus root mname
+        case result of
+          Left err -> TIO.hPutStrLn stderr ("🔴 " <> err) >> exitFailure
+          Right report -> do
+            TIO.putStrLn $
+              "🔴 stopped "
+                <> T.intercalate "," (stoppedSeats report)
+                <> "; marker "
+                <> T.pack (stopMarker report)
+                <> (if null (cancelledPosts report) then "" else "; cancelled posts " <> T.intercalate "," (map (T.pack . show) (cancelledPosts report)))
 
 -- | A seat runs its backend children in the seat's own process group, so the
 -- red stop button can TERM/KILL the whole tree together.

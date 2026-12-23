@@ -92,6 +92,19 @@ library
     unix >=2.8 && <2.9,
     vector >=0.12 && <0.14,
 
+executable bus
+  import: ghc-options-stanza
+  default-language: GHC2024
+  hs-source-dirs: app
+  main-is: bus.hs
+  ghc-options: -threaded
+  other-modules: Paths_free_agent
+  autogen-modules: Paths_free_agent
+  build-depends:
+    base >=4.20 && <5,
+    free-agent,
+    optparse-applicative >=0.17 && <0.20,
+
 executable free-agent-axioma
   import: ghc-options-stanza
   default-language: GHC2024
